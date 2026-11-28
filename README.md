@@ -450,6 +450,12 @@ floors:
         x: 25
         y: 378
         to: [[330, 378], [330, 470]]    # luftens vej (pil); flere veje med paths
+      - name: vent.
+        x: 350
+        y: 30
+        entity: select.ventilator_tilstand   # en anden enhed: grøn med bevægelse, når den kører (0.38.1)
+        speed: number.ventilator_hastighed  # valgfri: hastigheden vises i boksen
+        paths: [[[235, 30]], [[470, 30]]]
 ```
 
 Har du en tegning som billede (fx fra en salgsopstilling), så læg den i `/config/www` og angiv `image: /local/stueplan.png` på etagen. Brug billedets mål (cm) som `width` og `height`, og tegn rummene som simple firkanter ovenpå (`room_opacity` styrer gennemsigtigheden). En føler kan placeres med `sensor: [x, y]` på rummet.

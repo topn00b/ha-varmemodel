@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.38.0';
+  const VERSION = '0.38.1';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -544,12 +544,15 @@
     for (const u of f.units || []) {
       const w = u.w || 90, hh2 = u.h || 26;
       const live = o.unit && u.entity && o.unitEntity === u.entity ? o.unit : null;
-      const fill = live ? UC[live] || '#5b9bd5' : '#5b9bd5';
+      // En anden enhed med egen entitet (fx en ventilator): kører den, er den grøn med bevægelse i pilene
+      const oth = u.entity && !live && o.unitEntity !== u.entity ? st(h, u.entity) : null;
+      const othOn = oth ? !['off', 'unavailable', 'unknown', '0'].includes(String(oth.state).toLowerCase()) && (u.speed ? sv(h, u.speed) !== 0 : true) : null;
+      const fill = live ? UC[live] || '#5b9bd5' : oth ? (othOn ? GR : '#8a9198') : '#5b9bd5';
       g += `<rect x="${u.x - w / 2}" y="${u.y - hh2 / 2}" width="${w}" height="${hh2}" rx="4" fill="${fill}" stroke="#2c6aa0" stroke-width="2"${u.entity ? ` data-e="${esc(u.entity)}"` : ''}/>`
-        + `<text x="${u.x}" y="${u.y + 6}" class="pu" text-anchor="middle"${u.entity ? ` data-e="${esc(u.entity)}"` : ''}>${esc(u.name || '')}</text>`;
-      const sc = live === 'heat' ? OR : live === 'defrost' ? BL : live ? '#9aa0a6' : '#2c6aa0';
+        + `<text x="${u.x}" y="${u.y + 6}" class="pu" text-anchor="middle"${u.entity ? ` data-e="${esc(u.entity)}"` : ''}>${esc(u.name || '')}${othOn && u.speed && sv(h, u.speed) !== null ? ' ' + fmt(sv(h, u.speed), 0) : ''}</text>`;
+      const sc = live === 'heat' ? OR : live === 'defrost' ? BL : live ? '#9aa0a6' : oth ? (othOn ? GR : '#9aa0a6') : '#2c6aa0';
       for (const path of u.paths || (u.to ? [u.to] : [])) {
-        if (path.length) g += `<polyline points="${[[u.x, u.y], ...path].map((q) => q.join(',')).join(' ')}" fill="none" stroke="${sc}" stroke-width="5" stroke-dasharray="14,8" class="${live === 'heat' ? 'flow' : ''}" marker-end="url(#vmpil)"/>`;
+        if (path.length) g += `<polyline points="${[[u.x, u.y], ...path].map((q) => q.join(',')).join(' ')}" fill="none" stroke="${sc}" stroke-width="5" stroke-dasharray="14,8" class="${live === 'heat' || othOn ? 'flow' : ''}" marker-end="url(#vmpil)"/>`;
       }
     }
     return `<svg viewBox="-10 -10 ${W + 20} ${H + 20}" class="psvg">`
@@ -1412,11 +1415,22 @@
         const vs = va.ventilation_styring;
         const sel = (k, lbl) => { const e = s.e(k); const s0 = st(h, e); return s0 ? `<div class="sr"><span>${lbl}</span><span>${ctl(e)}</span></div>` : ''; };
         const vctl = vs && vs.styrer;
-        L += `<div class="b"><div class="pvh">Ventilation<span class="mut sm"> · fordeler varmen · ${va.ventilation === 'til' ? 'kører' : 'står'}</span></div>`
+        // Ventilatorens egen tilstand lige nu (ikke kun Varmemodels beslutning): tilstand, hastighed og en temperaturføler
+        // på samme enhed, hvis den har en
+        const ve = va.ventilation_entitet, vse = va.ventilation_hastighed_entitet;
+        const vst = (st(h, ve) || {}).state, vsp = sv(h, vse), vmax = num(at(h, vse).max);
+        const vOff = vst == null || ['off', 'unavailable', 'unknown'].includes(String(vst).toLowerCase()) || vsp === 0;
+        const vMode = vst && !['on', 'off'].includes(String(vst).toLowerCase()) && !vOff ? ` (${esc(String(vst).toLowerCase())})` : '';
+        const vdev = ve && h.entities && h.entities[ve] ? h.entities[ve].device_id : null;
+        const vtE = vdev ? Object.keys(h.entities).find((x) => x.startsWith('sensor.') && h.entities[x].device_id === vdev && at(h, x).device_class === 'temperature') : null;
+        const vNow = ve ? `<div class="sm" style="margin:2px 0 6px"><b>Nu:</b> <span class="v${vOff ? '' : ' green'}" data-e="${esc(ve)}">${vOff ? 'står' : 'kører'}${vMode}</span>`
+          + `${vsp !== null && !vOff ? ` · <span class="v" data-e="${esc(vse)}">hastighed ${fmt(vsp, 0)}${vmax ? ` af ${fmt(vmax, 0)}` : ''}</span>` : ''}`
+          + `${vtE ? ` · ${M(h, vtE, 1, '°C')} ved ventilatoren` : ''}</div>` : '';
+        L += `<div class="b"><div class="pvh">Ventilation<span class="mut sm"> · fordeler varmen · ${ve ? (vOff ? 'står' : 'kører') : (va.ventilation === 'til' ? 'kører' : 'står')}</span></div>${vNow}`
           + sel('air_vent_control', 'Varmemodel styrer ventilationen')
           + (vctl
             ? sel('air_vent_rooms', 'Henter varme til') + sel('air_vent_day', 'Maks. hastighed dag') + sel('air_vent_night', 'Maks. hastighed nat')
-              + `<div class="sm" style="margin-top:4px">${vs.til ? `<b>Til</b> · hastighed ${esc(vs.maks)}` : '<b>Fra</b>'} · maks. nu ${esc(vs.maks)} (${vs.nat ? 'nat' : 'dag'}) · ${esc(da(vs.grund || ''))}</div>`
+              + `<div class="sm" style="margin-top:4px">Varmemodel: ${vs.til ? `<b>til</b> · hastighed ${esc(vs.maks)}` : '<b>fra</b>'} · maks. nu ${esc(vs.maks)} (${vs.nat ? 'nat' : 'dag'}) · ${esc(da(vs.grund || ''))}</div>`
             : `<div class="sr"><span>Tilstand</span><span>${ctl(va.ventilation_entitet)}</span></div>`
               + (va.ventilation_hastighed_entitet ? `<div class="sr"><span>Hastighed</span><span>${ctl(va.ventilation_hastighed_entitet)}</span></div>` : ''))
           + `<div class="sm mut" style="margin-top:4px">${va.ventilation_virkning_pct != null ? `Med ventilation ${va.ventilation_virkning_pct >= 0 ? '+' : ''}${fmt(va.ventilation_virkning_pct, 0)} % varme i rummene pr. kWh el` : 'Virkningen pr. kWh el læres endnu (samme trin med og uden ventilation)'}</div>`
