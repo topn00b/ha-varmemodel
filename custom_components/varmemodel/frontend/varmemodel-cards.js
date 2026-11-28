@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.35.3';
+  const VERSION = '0.36.0';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -425,7 +425,7 @@
       ? `Lært af ${m['lært_af_timer']} timer og ${m['lært_af_opvarmninger']} opvarmninger: taber ${fmt(m.tab_pct_pr_time, 1)} % af overtemperaturen pr. time, varmes ${fmt(m.opvarmning_grader_pr_min, 2)} °C pr. minut for ${fmt(m.kwh_el_pr_grad, 2)} kWh el pr. grad, og varmepumpen går i gang ${fmt(m['startgrænse'], 1)} °C under målet.${top ? ` Størst forbrug ${top}.` : ''}`
       : 'Tanken er ikke lært endnu – planen regner med standardtal, til der er nogle døgns målinger.';
     // Tankens tre temperaturer som synlige dropdowns (hele grader inden for entitetens grænser) – ikke gemt i fold-ud
-    const tSel = ['dhw_min', 'dhw_normal', 'dhw_high'].map((k) => {
+    const tSel = ['dhw_min', 'dhw_normal', 'dhw_high', 'dhw_bath'].map((k) => {
       const e = vm && vm.e(k); const x = st(h, e); if (!x) return '';
       const xa = x.attributes || {}; const cur = num(x.state);
       const lo = Math.ceil(num(xa.min) ?? 25), hi = Math.floor(num(xa.max) ?? 65);
@@ -433,7 +433,7 @@
       return `<select data-svc="number.set_value" data-eid="${esc(e)}">${opts.map((v) => `<option value="${v}"${v === cur ? ' selected' : ''}>${fmt(v, v % 1 ? 1 : 0)} °C</option>`).join('')}</select>`;
     });
     const tRow = tSel[0] && tSel[1] && tSel[2]
-      ? `<div class="sr" style="margin:2px 0 6px"><span>Tanken: mindst ${tSel[0]} · normalt ${tSel[1]} · højt ${tSel[2]}</span><span class="mut sm">højt bruges ved »bad nu« og før lange blokeringer (balance)</span></div>` : '';
+      ? `<div class="sr" style="margin:2px 0 6px"><span>Tanken: mindst ${tSel[0]} · normalt ${tSel[1]}${tSel[3] ? ` · bad nu ${tSel[3]}` : ''} · før lange blokeringer ${tSel[2]}</span><span class="mut sm">bad nu bruges altid, når der trykkes; før lange blokeringer kun på komfort</span></div>` : '';
     const ctl = '';
     // Brugstiden som to dropdowns (hele timer) – synlige i boksen, ikke i fold-ud: fra og til; ens = lær den af forbruget
     const useSel = ['dhw_use_start', 'dhw_use_end'].map((k) => {
@@ -447,7 +447,7 @@
     const det = `<details id="vvPlan"${open ? ' open' : ''}><summary class="sm">Plan, tank og indstillinger</summary>`
       + (runs ? `<div class="wrap"><table><tr><th>opvarmning</th><th class="n">mål</th><th class="n">varer</th><th class="n">el</th><th class="n">pris</th><th class="n">tank efter timen</th></tr>${runs}</table></div>` : '')
       + `<div class="sm mut" style="margin:4px 0">${esc(learned)}</div>${ctl ? `<div class="sg">${ctl}</div>` : ''}`
-      + '<div class="sm mut" style="margin-top:4px">Planen lægger opvarmningerne i de billigste frie timer, så tanken er mindst »mindst«, når en time i brugstiden begynder – og fylder op tæt på en lang blokering. Uden for brugstiden varmes der ikke (kun med »bad nu«) – undtagen i timen lige før brugstiden, så tanken er klar, når den begynder. Økonomi varmer kun til »normalt«; balance må også bruge »højt«; komfort holder desuden tanken tæt på »normalt« i brugstiden og aldrig under »mindst«. Varmeplanen regner med opvarmningerne: i de timer rummer den mindre rumvarme.</div></details>';
+      + '<div class="sm mut" style="margin-top:4px">Planen lægger opvarmningerne i de billigste frie timer, så tanken er mindst »mindst«, når en time i brugstiden begynder – og fylder op tæt på en lang blokering. Uden for brugstiden varmes der ikke (kun med »bad nu«) – undtagen i timen lige før brugstiden, så tanken er klar, når den begynder. Økonomi og balance varmer kun til »normalt«; komfort må også fylde op til »før lange blokeringer« og holder desuden tanken tæt på »normalt« i brugstiden og aldrig under »mindst«. »Bad nu« varmer til sin egen temperatur med det samme, uanset prioritet. Varmeplanen regner med opvarmningerne: i de timer rummer den mindre rumvarme.</div></details>';
     return `<div class="b"><div class="pvh">Varmt vand ${chip} ${sel} ${tog}</div><div style="margin:4px 0 6px;font-size:14px">${esc(line)}</div>${tRow}${useRow}`
       + `<div class="sm">${under}<span class="mut">${esc(`${useTxt}. ${lo}${act}${wr}`)}${a.styrer ? '' : 'Varmemodel skriver ikke til varmepumpen, før styringen slås til.'}</span></div>${det}</div>`;
   }

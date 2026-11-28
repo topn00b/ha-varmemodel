@@ -173,7 +173,7 @@ class DhwHour:
 
 def plan_dhw(hours: list[DhwHour], tank: float, m: TankModel, t_min: float, t_normal: float, t_high: float,
              priority: str = "balance", boost: bool = False, frac0: float = 1.0, use: list[bool] | None = None,
-             running: float | None = None) -> dict[str, Any]:
+             running: float | None = None, t_bath: float | None = None) -> dict[str, Any]:
     """Planen for varmt vand: hvilke timer der varmes og til hvilket mål, så tanken holder ``t_min`` billigst muligt.
 
     Varmepumpen varmer selv tanken, når varmt vand er slået til, og tanken ligger mindst ``m.gap`` under målet – planen
@@ -188,10 +188,10 @@ def plan_dhw(hours: list[DhwHour], tank: float, m: TankModel, t_min: float, t_no
     for om aftenen. Når brugstiden begynder (en time i brugstiden efter en uden for), skal tanken være klar, før timen
     begynder – en opvarmning i selve timen kommer for sent til den, der står først op.
 
-    ``priority``: økonomi varmer kun til »normalt«; balance må også bruge »højt« (fx lige før en blokering, tanken ellers
-    ikke kan holde igennem); komfort holder desuden tanken tæt på »normalt« i brugstiden (grænsen er »normalt« minus
-    varmepumpens startgrænse) og på ``t_min`` resten af døgnet, så der altid er varmt vand.
-    ``boost``: »højt« nu, også i en blokeret time.
+    ``priority``: økonomi og balance varmer kun til »normalt«; komfort må også bruge »højt« (fx lige før en lang blokering,
+    tanken ellers ikke kan holde igennem – komfort, der kan undværes) og holder desuden tanken tæt på »normalt« i
+    brugstiden (grænsen er »normalt« minus varmepumpens startgrænse) og på ``t_min`` resten af døgnet.
+    ``boost``: »bad nu« (``t_bath``, ellers »højt«) med det samme, også i en blokeret time – et behov, uanset prioritet.
     ``frac0``: den del af den første time, der er tilbage.
     Uden for brugstiden varmes der ikke, undtagen i timen lige før brugstiden begynder (og med ``boost``).
     ``running``: målet for en opvarmning, der er i gang lige nu – den regnes færdig i den første time (medmindre timen er
@@ -213,7 +213,8 @@ def plan_dhw(hours: list[DhwHour], tank: float, m: TankModel, t_min: float, t_no
     # først op (og med »bad nu«). Ellers kunne planen varme om aftenen for at ramme varmepumpens startgrænse senere.
     may = [use[h.hour] or use[(h.hour + 1) % 24] or not any(use) for h in hours]
     bar = t_min  # det, der står i tanken over »mindst« ved periodens slutning, har værdi
-    allowed = [t_normal] if priority == "economy" else [t_normal, t_high]
+    allowed = [t_normal, t_high] if priority == "comfort" else [t_normal]
+    bath = t_high if t_bath is None else t_bath
     k = lambda t: int(round((min(max(t, T_LO), T_HI) - T_LO) / GRID))  # noqa: E731
     val = lambda i: T_LO + i * GRID  # noqa: E731
     size = k(T_HI) + 1
@@ -233,7 +234,7 @@ def plan_dhw(hours: list[DhwHour], tank: float, m: TankModel, t_min: float, t_no
 
     def acts(i: int) -> list[float | None]:
         if i == 0 and boost:
-            return [t_high]
+            return [bath]
         if i == 0 and going:
             return [running]
         return [None] if hours[i].blocked or not may[i] else [None, *allowed]
@@ -280,7 +281,8 @@ def plan_dhw(hours: list[DhwHour], tank: float, m: TankModel, t_min: float, t_no
                      "kr": round(kwh * hours[i].price, 2), "start": round(before if ready[i] else avail, 1), "tank": round(t, 1),
                      "blocked": hours[i].blocked, "use": use[hours[i].hour]})
     first = rows[0] if rows else None
-    state = "off" if not first or first["target"] is None else ("high" if first["target"] >= t_high - 1e-9 and t_high > t_normal else "normal")
+    hi = min(t_high, bath)
+    state = "off" if not first or first["target"] is None else ("high" if first["target"] >= hi - 1e-9 and hi > t_normal else "normal")
     used = [x for x in rows if x["use"]]
     low = min(used or rows, key=lambda x: x["start"]) if rows else None  # det laveste, tanken er, når vandet bruges
     under = [x for x in used if x["start"] < t_min - 1e-9]

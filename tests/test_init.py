@@ -2127,7 +2127,7 @@ async def test_hot_water_plan_is_a_recommendation(ha: HomeAssistant) -> None:
     assert a["tank_model"]["opvarmning_grader_pr_min"] == 0.3 and a["tank_model"]["lært_af_timer"] == 0  # endnu intet lært: standardmodellen
     assert a["næste_opvarmning"] and a["næste_opvarmning"]["mål"] in (45.0, 50.0) and a["timer_under_mindst"] == 0
     nums = {x.entity_id.split(".")[1].split("_", 1)[1]: x.state for x in ha.states.async_all("number") if "hot_water" in x.entity_id}
-    assert len(nums) == 3
+    assert len(nums) == 4  # mindst, normalt, før lange blokeringer, bad nu
     # kold tank: varm nu – varmepumpen står stadig på fra, så de er uenige
     ha.states.async_set("sensor.tank", "36.0", {"state_class": "measurement", "unit_of_measurement": "°C"})
     await c.async_replan()
@@ -2228,8 +2228,8 @@ async def test_hot_water_control_writes_the_plan(ha: HomeAssistant) -> None:
     await c.async_replan()
     await ha.async_block_till_done()
     assert not calls
-    # »bad nu« gælder også i en blokering: højt – men kun så højt, som varmepumpen tager imod (55), og kun én gang
-    c.settings["dhw_high"] = 60.0
+    # »bad nu« gælder også i en blokering: sin egen temperatur – men kun så højt, som varmepumpen tager imod (55), og kun én gang
+    c.settings["dhw_bath"] = c.settings["dhw_high"] = 60.0
     ha.states.async_set("input_boolean.bad", "on", {})
     await ha.async_block_till_done()
     await c.async_replan()

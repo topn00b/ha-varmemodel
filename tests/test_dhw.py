@@ -63,10 +63,12 @@ def test_dhw_plan_keeps_the_tank_above_minimum_cheaply() -> None:
     # den ikke står kold, når den næste vil i bad. Der købes ingen ekstra opvarmning til »højt« for at undgå det.
     assert p["under_hours"] == 0 and all(x["start"] >= 40.0 for x in p["hours"]) and p["hours"][7]["tank"] < 40.0
     assert p["hours"][8]["run"] and p["hours"][8]["target"] == 45.0 and p["lowest"]["tank"] >= 40.0
-    # balance må også bruge »højt«: den fylder mere på i den billige nat, når det samlet bliver billigere end at varme
-    # igen i en dyr time – aldrig dyrere end økonomi, og tanken holder stadig
-    bal = plan_dhw(h, 41.0, M, 40.0, 45.0, 50.0, "balance")
-    assert bal["under_hours"] == 0 and bal["kr"] <= p["kr"] and any(x["target"] == 50.0 for x in bal["hours"] if x["ts"] in (2 * 3600, 3 * 3600))
+    # komfort må også bruge »højt«: den fylder mere på i den billige nat, når det samlet bliver billigere end at varme
+    # igen i en dyr time – tanken holder stadig
+    bal = plan_dhw(h, 41.0, M, 40.0, 45.0, 50.0, "comfort")
+    assert bal["under_hours"] == 0 and any(x["target"] == 50.0 for x in bal["hours"] if x["ts"] in (2 * 3600, 3 * 3600))
+    # balance varmer kun til »normalt« (»højt« før lange blokeringer er komfort, der kan undværes)
+    assert all(x["target"] in (None, 45.0) for x in plan_dhw(h, 41.0, M, 40.0, 45.0, 50.0, "balance")["hours"])
     assert p["state"] == "off" and p["next_run"]["ts"] == runs[0]["ts"] and p["runs"] == len(runs)
     assert abs(runs[0]["el"] - (45.0 - 40.2) * 0.12) < 0.15 and runs[0]["min"] == round(runs[0]["el"] / 0.12 / 0.3)
     assert abs(p["kr"] - sum(x["kr"] for x in p["hours"])) < 0.02
@@ -88,16 +90,19 @@ def test_dhw_plan_before_a_long_block_and_priority() -> None:
         assert not any(x["run"] for x in p["hours"] if x["blocked"])
     last = lambda p: max(x["ts"] for x in p["hours"] if x["run"] and x["ts"] < 6 * 3600)  # noqa: E731
     assert last(eco) == 5 * 3600 and all(x["target"] == 45.0 for x in eco["hours"] if x["run"])
-    assert any(x["target"] == 50.0 for x in bal["hours"] if x["run"] and x["ts"] < 6 * 3600)
-    assert bal["under_hours"] < eco["under_hours"] and bal["lowest"]["tank"] > eco["lowest"]["tank"]
+    assert all(x["target"] == 45.0 for x in bal["hours"] if x["run"])  # balance: kun »normalt«
+    assert any(x["target"] == 50.0 for x in com["hours"] if x["run"] and x["ts"] < 6 * 3600)  # komfort fylder op før blokeringen
+    assert com["under_hours"] < eco["under_hours"] and com["lowest"]["tank"] > eco["lowest"]["tank"]
     assert com["runs"] >= bal["runs"] and com["under_hours"] <= bal["under_hours"]
     assert eco["under_from"] is not None and eco["under_from"] >= 6 * 3600
     # blokeret nu og kold tank: der kan ikke varmes – planen siger det
     blk = plan_dhw(hrs(4, blocked=lambda i: True), 35.0, M, 40.0, 45.0, 50.0, "balance")
     assert blk["state"] == "off" and blk["runs"] == 0 and blk["under_hours"] == 4 and blk["under_from"] == 0
-    # »Bad nu«: højt med det samme, også i en blokeret time
+    # »Bad nu«: sin egen temperatur med det samme, også i en blokeret time og på økonomi (et behov)
     boost = plan_dhw(hrs(4, blocked=lambda i: True), 35.0, M, 40.0, 45.0, 50.0, "economy", boost=True)
     assert boost["state"] == "high" and boost["target"] == 50.0 and boost["hours"][0]["run"] and boost["hours"][0]["tank"] > 45
+    bath = plan_dhw(hrs(4, blocked=lambda i: True), 35.0, M, 40.0, 45.0, 50.0, "economy", boost=True, t_bath=48.0)
+    assert bath["target"] == 48.0 and bath["state"] == "high"
     assert plan_dhw([], 40.0, M, 40.0, 45.0, 50.0)["state"] == "off"
 
 
