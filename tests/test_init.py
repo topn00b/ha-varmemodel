@@ -926,7 +926,7 @@ async def test_neutral_return_sets_the_floor_of_the_search(ha: HomeAssistant) ->
     c._neutral_sample(s, hs, now)  # noqa: SLF001
     assert hs.get("neutral") is None  # pumpe og stilstand er lige begyndt: ikke 10 min. endnu
     c._neutral_sample(s, hs, now + 700)  # noqa: SLF001
-    assert hs["neutral"]["v"] == 22.8 and hs["neutral"]["via"] == "slukket"
+    assert hs["neutral"]["v"] == 22.8 and hs["neutral"]["via"] == "off"
     assert c._neutral_floor(hs) == 26.0  # noqa: SLF001 – 22,8 + 3 → 26
     # Varmepumpens egen retur er kold efter stilstand (stillestående vand i udedelen): starten regnes fra gulvene
     ha.states.async_set("sensor.retur", "17.1")
@@ -2295,7 +2295,7 @@ async def test_hot_water_control_writes_the_plan(ha: HomeAssistant) -> None:
     await ha.async_block_till_done()
     assert calls == [("climate", "set_temperature", {"entity_id": "climate.vv", "temperature": 45.0}), ("switch", "turn_on", {"entity_id": "switch.vv"})]
     d = c.dhw[s.sid]
-    assert d["control"] and d["writes"] == 2 and d["last"]["wrote"] == ["mål 45 °C", "til"] and d["last"]["via"] == "primary"
+    assert d["control"] and d["writes"] == 2 and d["last"]["wrote"] == ["mål 45 °C", "on"] and d["last"]["via"] == "primary"
     # varmeplanen får timens andel: opvarmningens minutter plus pausen omkring den
     assert d["busy"] and abs(d["busy"][d["plan"]["hours"][0]["ts"]] - min(0.9, (d["plan"]["hours"][0]["min"] + 10.0) / 60)) < 0.02
     # varmepumpen følger med: intet nyt at skrive

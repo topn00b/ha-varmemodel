@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.38.1';
+  const VERSION = '0.38.2';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -380,7 +380,7 @@
     const kontrol = x.model_kr != null && x.kr ? ` Kontrol: samme model brugt på Varmemodels egne timer giver ${fmt(x.model_kr, 0)} kr mod målt ${fmt(x.kr, 0)} kr.` : '';
     return `<div class="b"><div class="pvh">Varmemodel mod jævn drift</div>`
       + `<div class="wrap"><table><tr><th>samme varme leveret</th>${cols.map(([n]) => `<th class="n">${esc(n)}</th>`).join('')}</tr>`
-      + `${row('som Varmemodel kørte (målt)', 'kr')}${row('jævnt over døgnet', 'jævn_kr')}${row('jævnt, slukket kl. 17–21', 'pause_kr')}</table></div>`
+      + `${row('som Varmemodel kørte (målt)', 'kr')}${row('jævnt over døgnet', 'jævn_kr')}${row('jævnt, off kl. 17–21', 'pause_kr')}</table></div>`
       + `<div class="sm mut" style="margin-top:4px">${esc(el)}</div>`
       + how('cmpHow', 'Sådan er det regnet', `Rumvarme i timerne uden varmt vand, timens elpris inkl. tariffer og afgifter. De to jævne er regnet med husets egen COP-model ved timens udetemperatur og det fremløb, effekten kræver (mindst varmepumpens laveste effekt).${esc(kontrol)} Jævn drift holder rummene varmere om dagen; her sammenlignes kun prisen for den samme varme.`) + '</div>';
   }
@@ -430,7 +430,7 @@
   function hotWaterBox(h, vm, src, open) {
     const eid = src.e('hot_water'); const s0 = st(h, eid); if (!s0) return '';
     const a = s0.attributes || {};
-    const SC = { off: ['fra', '#8a9198'], normal: [`varm til ${fmt(a['mål'], 0)} °C`, '#e0702a'], high: [`højt: ${fmt(a['mål'], 0)} °C`, '#d6453d'] };
+    const SC = { off: ['off', '#8a9198'], normal: [`varm til ${fmt(a['mål'], 0)} °C`, '#e0702a'], high: [`højt: ${fmt(a['mål'], 0)} °C`, '#d6453d'] };
     const [txt, col] = SC[s0.state] || ['–', '#8a9198'];
     const chip = `<span class="pill" style="background:${col};color:#fff;border-color:${col}">${esc(txt)}</span>`;
     const nr = a['næste_opvarmning']; const low = a.laveste;
@@ -441,16 +441,16 @@
     }
     const under = a.timer_under_mindst ? `<span class="amber">Under »mindst« (${fmt(a.mindst, 0)} °C) fra ${when(a.under_fra)} i ${a.timer_under_mindst} t af brugstiden – der kan ikke varmes i blokerede timer.</span> ` : '';
     const lo = low ? `Laveste i brugstiden: ${fmt(low.tank, 1)} °C ${when(low.kl)}. ` : '';
-    const AN = { off: 'fra', normal: 'til', high: 'til (højt)' };
+    const AN = { off: 'off', normal: 'on', high: 'on (højt)' };
     // Varmepumpens tilstand nævnes kun, når den afviger fra planen (det almindelige er, at den følger den)
-    const act = a.varmepumpen_nu && !a.enig ? `Varmepumpen står på ${AN[a.varmepumpen_nu] || a.varmepumpen_nu}${a.varmepumpens_mål != null && a.varmepumpen_nu !== 'off' ? ` (mål ${fmt(a.varmepumpens_mål, 0)} °C)` : ''} – ${a.opvarmning_i_gang ? 'en opvarmning kører færdig' : 'planen er en anden'}. ` : '';
+    const act = a.varmepumpen_nu && !a.enig ? `Varmepumpen: ${AN[a.varmepumpen_nu] || a.varmepumpen_nu}${a.varmepumpens_mål != null && a.varmepumpen_nu !== 'off' ? ` (mål ${fmt(a.varmepumpens_mål, 0)} °C)` : ''} – ${a.opvarmning_i_gang ? 'en opvarmning kører færdig' : 'planen er en anden'}. ` : '';
     // Brugstiden: sat af brugeren (fra–til) eller lært af tankens fald; uden for den må tanken gerne være kold
     const spans = (hrs) => { const o = []; for (const x of hrs) { const l = o[o.length - 1]; if (l && l[1] === x) l[1] = x + 1; else o.push([x, x + 1]); } if (o.length > 1 && o[0][0] === 0 && o[o.length - 1][1] === 24) { o[0][0] = o.pop()[0]; } return o.map(([x, y]) => `${hh(x)}–${hh(y % 24)}`).join(', '); };
     const useTxt = Array.isArray(a.brugstid) ? (a.brugstid.length === 24 ? 'Varmt vand bruges hele døgnet' : a.brugstid.length ? `Varmt vand bruges kl. ${spans(a.brugstid)} (${a.brugstid_sat ? 'sat' : 'lært af tankens fald'})` : 'Intet forbrug lært') : 'Brugstiden er ikke lært endnu – planen regner med hele døgnet';
     const pe = vm && vm.e('dhw_priority'); const ps = st(h, pe);
     const sel = ps ? `<select data-svc="select.select_option" data-eid="${esc(pe)}">${((ps.attributes || {}).options || []).map((x) => `<option value="${esc(x)}"${x === ps.state ? ' selected' : ''}>${esc(OPT_NAMES[x] || x)}</option>`).join('')}</select>` : '';
     const ce = src.e('dhw_control'); const cs = st(h, ce);
-    const tog = cs ? `<button class="tg2${cs.state === 'on' ? ' on' : ''}" data-act="${esc(ce)}">${cs.state === 'on' ? 'Varmemodel styrer' : 'kun anbefaling'}</button>` : '';
+    const tog = cs ? `<button class="tg2${cs.state === 'on' ? ' on' : ''}" data-act="${esc(ce)}">Varmemodel styrer: ${cs.state === 'on' ? 'on' : 'off'}</button>` : '';
     const lw = a.seneste_skrivning;
     const wr = a.styrer ? (lw ? `Senest skrevet ${whenM(lw.kl)}: ${(lw.skrev || []).join(', ')}${lw.via === 'fallback' ? ' (via reserven)' : ''}. ` : 'Intet skrevet endnu. ') : '';
     const runs = (a.plan || []).filter((x) => x.varmer).slice(0, 8).map((x) => `<tr><td>${esc(when(x.t).replace('kl. ', ''))}</td><td class="n">${fmt(x['mål'], 0)} °C</td><td class="n">${x.min} min.</td><td class="n">${fmt(x.kwh_el, 1)} kWh el</td><td class="n">${fmt(x.kr, 1)} kr</td><td class="n">${fmt(x.slut, 1)} °C</td></tr>`).join('');
@@ -498,7 +498,7 @@
         if (dom === 'select') ctl = `<select data-svc="select.select_option" data-eid="${esc(eid)}">${(a.options || []).map((x) => `<option value="${esc(x)}"${x === s0.state ? ' selected' : ''}>${esc(on(x))}</option>`).join('')}</select>`;
         else if (dom === 'number') ctl = `<input type="number" data-svc="number.set_value" data-eid="${esc(eid)}" value="${esc(s0.state)}" min="${a.min}" max="${a.max}" step="${a.step}"><span class="mut sm"> ${esc(a.unit_of_measurement || '')}</span>`;
         else if (dom === 'time') ctl = `<input type="time" data-svc="time.set_value" data-eid="${esc(eid)}" value="${esc(String(s0.state).slice(0, 5))}">`;
-        else if (dom === 'switch') ctl = `<button class="tg2${s0.state === 'on' ? ' on' : ''}" data-act="${esc(eid)}">${s0.state === 'on' ? 'til' : 'fra'}</button>`;
+        else if (dom === 'switch') ctl = `<button class="tg2${s0.state === 'on' ? ' on' : ''}" data-act="${esc(eid)}">${s0.state === 'on' ? 'on' : 'off'}</button>`;
         return `<div class="sr"><span>${esc(name)}</span><span>${ctl}</span></div>`;
       }).join('');
       if (rows) o += `<div class="sg"><div class="sgh">${esc(g)}</div>${rows}</div>`;
@@ -596,7 +596,7 @@
         const pa = at(h, s.plan); const ca = at(h, s.e('command')); const cst = (st(h, s.e('command')) || {}).state;
         const pl = (pa.plan || []).slice(0, 24); const mx = Math.max(0.1, ...pl.map((x) => x.heat_kw || 0));
         o += `<div class="h2">${esc(s.name)}: plan</div><div class="tl">${pl.map((x) => `<div class="tc${x.blocked ? ' rd' : ''}" title="${esc(`${when(x.t)}: ${fmt(x.heat_kw, 2)} ${s.kind === 'hydronic' ? 'kW varme' : 'kWh el'} · ${fmt(x.price, 2)} kr${x.blocked ? ' · blokeret' : ''}${x.free ? ' · kun timens frie del (resten er rød)' : ''}${x.preload ? ` · opvarmning før rød` : ''}`)}"><div class="tb" style="height:${Math.round(100 * (x.heat_kw || 0) / mx)}%${x.preload ? `;background:repeating-linear-gradient(135deg,${PU} 0 4px,${OR} 4px 8px)` : ''}"></div><div class="tt">${hh(new Date(x.t).getHours())}</div></div>`).join('')}</div>`;
-        o += `<div class="sm" style="margin-top:4px"><span class="v" data-e="${esc(s.e('command'))}">Anbefalet: ${cst === 'heat' ? 'varme' : cst === 'off' ? 'slukket' : '–'}${ca.setpoint != null ? ` · setpunkt ${fmt(ca.setpoint)} °C` : ''}</span> · ${esc(ca.reason || '')}<br>${preText(h, s) ? `<b>${esc(preText(h, s))}</b><br>` : ''}${esc(reasonParts(pa.reason)[0] || '')}</div>${whyMore(`plWhy-${s.id}`, pa.reason)}`;
+        o += `<div class="sm" style="margin-top:4px"><span class="v" data-e="${esc(s.e('command'))}">Anbefalet: ${cst === 'heat' ? 'on' : cst === 'off' ? 'off' : '–'}${ca.setpoint != null ? ` · setpunkt ${fmt(ca.setpoint)} °C` : ''}</span> · ${esc(ca.reason || '')}<br>${preText(h, s) ? `<b>${esc(preText(h, s))}</b><br>` : ''}${esc(reasonParts(pa.reason)[0] || '')}</div>${whyMore(`plWhy-${s.id}`, pa.reason)}`;
       }
       return o;
     }
@@ -768,7 +768,7 @@
 
   // ------------------------------------------------------------------ hus
   const STATUS = { waiting: 'venter', ok: 'ok', partial: 'delvis', insufficient: 'for lidt data', frozen: 'frosset', error: 'fejl' };
-  const PS = { heat: 'varmer', off: 'slukket', blocked: 'blokeret', unknown: 'ingen plan' };
+  const PS = { heat: 'on', off: 'off', blocked: 'blokeret', unknown: 'ingen plan' };
   class HusCard extends Base {
     static getStubConfig() { return {}; }
     body(h, vm) {
@@ -789,9 +789,9 @@
         o += row('Begrundelse', `<span class="sm">${esc(reasonParts(pa.reason)[0] || '–')}</span>`);
         o += row('Opdateret', up === null ? '–' : `${up} min. siden · input ${pa.inputs_ok ? 'ok' : 'mangler ' + esc((pa.missing || []).join(', '))}`);
         o += row('Periode', `${pa.horizon_h ?? '–'} timer · ca. ${fmt(pa.cost_kr, 0)} kr`);
-        o += row('Jeg fryser', pa.boost ? `+${fmt(pa.boost_delta)} °C til ${when(pa.boost_until)}` : 'fra');
+        o += row('Jeg fryser', pa.boost ? `on: +${fmt(pa.boost_delta)} °C til ${when(pa.boost_until)}` : 'off');
         const ce = s.e('command'); const ca = at(h, ce);
-        if (ce) o += row('Anbefalet styring', `<span class="v" data-e="${esc(ce)}">${(st(h, ce) || {}).state === 'heat' ? 'varme' : 'slukket'}${ca.flow_setpoint != null ? ` · fremløb ${fmt(ca.flow_setpoint, 0)} °C` : ''}</span> <span class="mut sm">${esc(ca.reason || '')}</span>`);
+        if (ce) o += row('Anbefalet styring', `<span class="v" data-e="${esc(ce)}">${(st(h, ce) || {}).state === 'heat' ? 'on' : 'off'}${ca.flow_setpoint != null ? ` · fremløb ${fmt(ca.flow_setpoint, 0)} °C` : ''}</span> <span class="mut sm">${esc(ca.reason || '')}</span>`);
         if (ce) o += row('I dag', `${ca.writes_today ?? 0} skrivninger · ${ca.switches_today ?? 0} tænd/sluk ${ca.within_limits === false ? '<span class="amber">over grænsen</span>' : '<span class="green">inden for grænsen</span>'}`);
         o += row('Frisk plan i dag', `${fmt(pa.fresh_pct_today, 0)} % af kvartererne`);
         o += '</div>' + whyMore(`husWhy-${s.id}`, pa.reason);
@@ -957,7 +957,7 @@
       if (pa.boost) plan += ' · jeg fryser' + (pa.boost_until && pa.boost_until !== 'udløbet' ? ` til ${when(pa.boost_until)}` : '');
       const flags = (c.flags || []).filter((x) => (st(h, x.entity) || {}).state === String(x.state ?? 'on')).map((x) => x.text || x.entity);
       const ce = main && main.e('command'); const cs = st(h, ce);
-      if (cs && cs.state !== 'unknown' && (cs.state === 'heat') !== (pst === 'heat')) plan += ` · styring: ${cs.state === 'heat' ? 'varme' : 'slukket'} (${cs.attributes.reason || ''})`;
+      if (cs && cs.state !== 'unknown' && (cs.state === 'heat') !== (pst === 'heat')) plan += ` · styring: ${cs.state === 'heat' ? 'on' : 'off'} (${cs.attributes.reason || ''})`;
       const bg = zc || 'var(--primary-color)';
       const zone = `<div class="b zb" style="background:${bg};border-color:${bg}"><div class="z">${z ? `${ico} ${esc(z.toUpperCase())} · ` : ''}${fmt(price, 2)} kr/kWh el</div>`
         + `<div class="sub">Plan: ${esc(plan)}${this.dry(h, vm) ? ' (styrer ikke endnu)' : ''}${flags.length ? ' · ' + esc(flags.join(' · ')) : ''}</div></div>`;
@@ -1072,7 +1072,7 @@
       const p = {}; if (!main) return p;
       const f = D.f, cfg = D.cfg, pa = D.pa;
       let s0, bg = null;
-      if (D.clim && D.clim.state === 'off') s0 = 'Fra';
+      if (D.clim && D.clim.state === 'off') s0 = 'off';
       else if (D.defr) { s0 = '❄ afrimer'; bg = BL; }
       else if (D.dhw) s0 = 'varmt vand';
       else s0 = (D.compOn ? 'varmer' : 'pause');
@@ -1115,7 +1115,7 @@
       const mix = (v, e) => [`${v.label} ${fmt(v.v)} K`, e, { bg: D.bal ? mixCol(v.v) : null, cls: D.bal ? '' : 'usikker' }];
       p.ab = D.A_ !== null && D.B_ !== null ? mix({ label: 'A−B', v: D.A_ - D.B_ }, cfg.b) : null;
       p.dc = D.D_ !== null && D.C_ !== null ? mix({ label: 'D−C', v: D.D_ - D.C_ }, cfg.d) : null;
-      p.balTxt = D.bal ? '✓ retvisende' : `⏸ ${D.pumpOn === false ? 'pumpen står' : !D.compOn ? 'kompressor holder pause' : D.defr ? 'afrimer' : D.dhw ? 'laver varmt vand' : 'indsvinger'}`;
+      p.balTxt = D.bal ? '✓ retvisende' : `⏸ ${D.pumpOn === false ? 'pumpe off' : !D.compOn ? 'kompressor off' : D.defr ? 'afrimer' : D.dhw ? 'laver varmt vand' : 'indsvinger'}`;
       if (cfg.pump || cfg.pump_running) {
         const ps = cfg.pump ? (st(h, cfg.pump) || {}).state || '' : ''; const k = (ps.match(/(\d)/) || [])[1];
         // pumpen er til eller fra; trinnet kun, når der ikke er en kører-føler
@@ -1341,7 +1341,7 @@
       for (const u of f.units || []) { if (!u.entity) continue; const hit = (f.rooms || []).find((rr) => inside(rr, u.x, u.y)); if (hit) unitRoom[hit.room || hit.name] = u; }
       const ds = named.map((rr) => room(h, vm, vm.rooms.find((x) => x.name === rr.name)));
       const hist = this.hist(h, ds.map((d) => d.tE).filter(Boolean));
-      const UT = { heat: 'varmer', idle: 'pause', defrost: 'afrimer', off: 'slukket' };
+      const UT = { heat: 'on', idle: 'pause', defrost: 'afrimer', off: 'off' };
       const tiles = named.map((rr, i) => {
         const d = ds[i], a = d.a, b = bx[i];
         const lo = num(a.gulv), hi = num(a.loft);
@@ -1388,7 +1388,7 @@
       const elW = sc.el_power ? kW(h, sc.el_power) : null;
       const running = elW !== null ? elW * 1000 >= (sc.running_w ?? 150) : cl ? (cl.attributes.hvac_action ? cl.attributes.hvac_action === 'heating' : cl.state === 'heat') : false;
       const unit = !cl || cl.state === 'off' ? 'off' : (sc.defrost && isOn(h, sc.defrost)) ? 'defrost' : running ? 'heat' : 'idle';
-      const UT = { heat: 'varmer', idle: 'pause', defrost: '❄ afrimer', off: 'slukket' };
+      const UT = { heat: 'on', idle: 'pause', defrost: '❄ afrimer', off: 'off' };
       // varmepumpen
       let L = `<div class="b pvb"><div class="pvh">${esc(s.name)}<span class="mut sm"> · ${esc(sc.model || 'luft-luft')}</span></div>`
         + `<div class="pvs"><span class="dot" style="background:${unit === 'heat' ? OR : unit === 'defrost' ? BL : '#9aa0a6'}"></span><span class="v" data-e="${esc(sc.climate || '')}">${UT[unit]}`
@@ -1408,7 +1408,7 @@
           const s0 = st(h, eid); if (!s0) return '–'; const a2 = s0.attributes || {}; const dom = eid.split('.')[0];
           if (dom === 'select' || dom === 'input_select') return `<select data-svc="${dom}.select_option" data-eid="${esc(eid)}">${(a2.options || []).map((x) => `<option${x === s0.state ? ' selected' : ''}>${esc(x)}</option>`).join('')}</select>`;
           if (dom === 'number' || dom === 'input_number') return `<input type="number" data-svc="${dom}.set_value" data-eid="${esc(eid)}" value="${esc(s0.state)}" min="${a2.min}" max="${a2.max}" step="${a2.step}">`;
-          if (['fan', 'switch', 'input_boolean'].includes(dom)) return `<button class="tg2${s0.state === 'on' ? ' on' : ''}" data-act="${esc(eid)}">${s0.state === 'on' ? 'til' : 'fra'}</button>`;
+          if (['fan', 'switch', 'input_boolean'].includes(dom)) return `<button class="tg2${s0.state === 'on' ? ' on' : ''}" data-act="${esc(eid)}">${s0.state === 'on' ? 'on' : 'off'}</button>`;
           return `<span class="v" data-e="${esc(eid)}">${esc(s0.state)}</span>`;
         };
         // Styrer Varmemodel ventilationen, vises dens valg og status her (ingen håndbetjening, den skrives over hvert kvarter)
@@ -1423,18 +1423,18 @@
         const vMode = vst && !['on', 'off'].includes(String(vst).toLowerCase()) && !vOff ? ` (${esc(String(vst).toLowerCase())})` : '';
         const vdev = ve && h.entities && h.entities[ve] ? h.entities[ve].device_id : null;
         const vtE = vdev ? Object.keys(h.entities).find((x) => x.startsWith('sensor.') && h.entities[x].device_id === vdev && at(h, x).device_class === 'temperature') : null;
-        const vNow = ve ? `<div class="sm" style="margin:2px 0 6px"><b>Nu:</b> <span class="v${vOff ? '' : ' green'}" data-e="${esc(ve)}">${vOff ? 'står' : 'kører'}${vMode}</span>`
+        const vNow = ve ? `<div class="sm" style="margin:2px 0 6px"><b>Nu:</b> <span class="v${vOff ? '' : ' green'}" data-e="${esc(ve)}">${vOff ? 'off' : 'on'}${vMode}</span>`
           + `${vsp !== null && !vOff ? ` · <span class="v" data-e="${esc(vse)}">hastighed ${fmt(vsp, 0)}${vmax ? ` af ${fmt(vmax, 0)}` : ''}</span>` : ''}`
           + `${vtE ? ` · ${M(h, vtE, 1, '°C')} ved ventilatoren` : ''}</div>` : '';
-        L += `<div class="b"><div class="pvh">Ventilation<span class="mut sm"> · fordeler varmen · ${ve ? (vOff ? 'står' : 'kører') : (va.ventilation === 'til' ? 'kører' : 'står')}</span></div>${vNow}`
+        L += `<div class="b"><div class="pvh">Ventilation<span class="mut sm"> · fordeler varmen · ${ve ? (vOff ? 'off' : 'on') : (va.ventilation === 'til' ? 'on' : 'off')}</span></div>${vNow}`
           + sel('air_vent_control', 'Varmemodel styrer ventilationen')
           + (vctl
             ? sel('air_vent_rooms', 'Henter varme til') + sel('air_vent_day', 'Maks. hastighed dag') + sel('air_vent_night', 'Maks. hastighed nat')
-              + `<div class="sm" style="margin-top:4px">Varmemodel: ${vs.til ? `<b>til</b> · hastighed ${esc(vs.maks)}` : '<b>fra</b>'} · maks. nu ${esc(vs.maks)} (${vs.nat ? 'nat' : 'dag'}) · ${esc(da(vs.grund || ''))}</div>`
+              + `<div class="sm" style="margin-top:4px">Varmemodel: ${vs.til ? `<b>on</b> · hastighed ${esc(vs.maks)}` : '<b>off</b>'} · maks. nu ${esc(vs.maks)} (${vs.nat ? 'nat' : 'dag'}) · ${esc(da(vs.grund || ''))}</div>`
             : `<div class="sr"><span>Tilstand</span><span>${ctl(va.ventilation_entitet)}</span></div>`
               + (va.ventilation_hastighed_entitet ? `<div class="sr"><span>Hastighed</span><span>${ctl(va.ventilation_hastighed_entitet)}</span></div>` : ''))
           + `<div class="sm mut" style="margin-top:4px">${va.ventilation_virkning_pct != null ? `Med ventilation ${va.ventilation_virkning_pct >= 0 ? '+' : ''}${fmt(va.ventilation_virkning_pct, 0)} % varme i rummene pr. kWh el` : 'Virkningen pr. kWh el læres endnu (samme trin med og uden ventilation)'}</div>`
-          + (c.assist_automation && !vctl ? `<div class="sm mut">Styres af <span class="v" data-e="${esc(c.assist_automation)}">${esc(at(h, c.assist_automation).friendly_name || c.assist_automation)}</span> (${(st(h, c.assist_automation) || {}).state === 'on' ? 'til' : 'fra'})</div>` : '') + '</div>';
+          + (c.assist_automation && !vctl ? `<div class="sm mut">Styres af <span class="v" data-e="${esc(c.assist_automation)}">${esc(at(h, c.assist_automation).friendly_name || c.assist_automation)}</span> (${(st(h, c.assist_automation) || {}).state === 'on' ? 'on' : 'off'})</div>` : '') + '</div>';
       }
       // kWh el over tid: sidste 24 timer (farvet efter pris) og planen de næste 12 timer, dagene under
       const eid = sensorsOf(h, s).electricity_energy; const rows = this.kwh(h, eid);
@@ -1561,7 +1561,7 @@
       g += `<line x1="${X(now)}" x2="${X(now)}" y1="${T}" y2="${H - B}" stroke="var(--primary-text-color,#ddd)" stroke-width="1" stroke-dasharray="2 2"/><text x="${X(now) + 3}" y="${T + 10}" class="ax">nu</text>`;
       const loading = !Object.keys(hist).length;
       return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;margin-top:6px" role="img" aria-label="Fremløb: målt, mål og planens timer 12 timer tilbage og frem">${g}</svg>`
-        + `<div class="sm mut">${loading ? 'henter historik … · ' : ''}<span style="color:${OR}">━</span> målt fremløb (ud) · <span style="color:${BL}">━</span> retur (ind) · <b>━</b> mål i varmepumpen · ╌ planens timer frem · ┄ loft · <span style="color:#2e9e5b">╌</span> bund (gulvenes neutrale retur + 3) · <span style="color:${OR}">▬</span> kompressor kører · <span style="color:#d6453d">▮</span> blokeret</div>`;
+        + `<div class="sm mut">${loading ? 'henter historik … · ' : ''}<span style="color:${OR}">━</span> målt fremløb (ud) · <span style="color:${BL}">━</span> retur (ind) · <b>━</b> mål i varmepumpen · ╌ planens timer frem · ┄ loft · <span style="color:#2e9e5b">╌</span> bund (gulvenes neutrale retur + 3) · <span style="color:${OR}">▬</span> kompressor on · <span style="color:#d6453d">▮</span> blokeret</div>`;
     }
     // Søg laveste fremløb: status i klart sprog, mål/målt/loft, graf, lært pr. udetemperatur og »Sådan virker det«
     flowPanel(h, main, vm) {
@@ -1577,7 +1577,7 @@
         return planBox || set ? `<div class="pv2">${planBox}${set}</div>` : '';
       }
       const f = sensorsOf(h, main);
-      const SC = { forvarmer: ['forvarmer', '#d6453d'], holder: ['holder', '#2e9e5b'], hæver: ['hæver', '#e0702a'], loft: ['ved loftet', '#e0702a'], sænker: ['sænker', '#3b8ad8'], løfter: ['løfter', '#e0a02a'], start: ['starter', '#e0a02a'], slukket: ['slukket', '#8a9198'] };
+      const SC = { forvarmer: ['forvarmer', '#d6453d'], holder: ['holder', '#2e9e5b'], hæver: ['hæver', '#e0702a'], loft: ['ved loftet', '#e0702a'], sænker: ['sænker', '#3b8ad8'], løfter: ['løfter', '#e0a02a'], start: ['starter', '#e0a02a'], slukket: ['off', '#8a9198'] };
       const [stxt, scol] = SC[fs.forvarmer && !fs.slukket ? 'forvarmer' : fs.status] || [fs.status || '–', '#8a9198'];
       const chip = `<span class="pill" style="background:${scol};color:#fff;border-color:${scol}">${esc(stxt)}</span>`;
       const ud = sv(h, f.flow_temp), ind = sv(h, f.return_temp);
@@ -1604,7 +1604,7 @@
       const pend = !fs.slukket && inVp != null && want != null && Math.abs(want - inVp) >= 1;
       // Gulvenes neutrale retur: returen ved fordeleren, når gulvkredsen cirkulerer uden varme – bunden for målet er den + 3 °C
       const nr = fs.neutral_retur, fd = fs.fordeler;
-      const nrSub = nr ? (nr.v != null ? `bund ${fmt(fs.bund, 0)} °C${fs.bund_fra ? ' = ' + esc(fs.bund_fra) : ''} · målt ${esc(when(nr['målt']))}${nr.via ? ' (' + esc(nr.via) + ')' : ''}`
+      const nrSub = nr ? (nr.v != null ? `bund ${fmt(fs.bund, 0)} °C${fs.bund_fra ? ' = ' + esc(fs.bund_fra) : ''} · målt ${esc(when(nr['målt']))}${nr.via ? ' (' + esc(nr.via === 'slukket' ? 'off' : nr.via) + ')' : ''}`
         : nr.for_gammel ? `seneste ${fmt(nr.seneste, 1)} °C er over et døgn gammel – venter på en ny måling` : 'måles, når gulvkredsen har cirkuleret 10 min. uden varme') : '';
       const fdTxt = fd && fd.ind != null ? `<br>fordeler ind / retur ${fmt(fd.ind, 1)} / ${fmt(fd.retur, 1)} °C${fd.uden_varme_min != null ? ` · <span class="amber">næsten ingen varme til gulvene i ${fd.uden_varme_min} min.</span>` : ''}` : '';
       const nrBox = nr ? n3('Gulvenes neutrale retur', `${nr.v != null ? fmt(nr.v, 1) : '–'} °C`, nrSub + fdTxt) : '';

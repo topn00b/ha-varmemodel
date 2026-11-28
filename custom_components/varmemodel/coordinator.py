@@ -853,12 +853,12 @@ class VarmemodelCoordinator:
             if ok and not recheck:
                 if off_now:
                     await self._dhw_write_onoff(sw_e, False)
-                    wrote.append("fra")
+                    wrote.append("off")
                 if t_needed is not None and await self._dhw_write_target(tg_e or sw_e, t_needed):
                     wrote.append(f"mål {t_needed:.0f} °C")
                 if on_needed:
                     await self._dhw_write_onoff(sw_e, True)
-                    wrote.append("til")
+                    wrote.append("on")
             elif fb_e:
                 # Tjekket viser, at varmepumpen ikke står som ønsket – eller den primære entitet svarer ikke: skriv til
                 # reserven, hvis den heller ikke viser det ønskede
@@ -3225,7 +3225,7 @@ class VarmemodelCoordinator:
         else:
             free_t = None
         if free_t is not None and not df_on and now - max(free_t, pump_t) >= NEUTRAL_SETTLE_S and abs(sup - ret) <= NEUTRAL_BAND_K:
-            hs["neutral"] = {"v": round(ret, 1), "t": round(now), "via": "varmt vand" if dhw_on else "slukket", "ind": round(sup, 1)}
+            hs["neutral"] = {"v": round(ret, 1), "t": round(now), "via": "varmt vand" if dhw_on else "off", "ind": round(sup, 1)}
             lg = hs.setdefault("neutral_log", [])
             if not lg or now - lg[-1][0] >= 900:
                 lg.append([round(now), round(ret, 1)])
@@ -3704,7 +3704,7 @@ class VarmemodelCoordinator:
             eff = max(eff or 0, g["mål"])
         if off:
             when = dt_util.as_local(dt_util.utc_from_timestamp(start_at)).strftime("%H:%M") if start_at else None
-            text = (f"Luft-vand er slukket. Næste start {'kl. ' + when if when else 'når planen varmer'} ved ca. {f(cap)} °C"
+            text = (f"{s.name}: off. Næste start {'kl. ' + when if when else 'når planen varmer'} ved ca. {f(cap)} °C"
                     f" (retur + {SOFT_OVER_RETURN_K:.0f} °C eller det sidst fundne mål{sk_txt}).")
         elif status == "start":
             text = f"Starter ved {f(low)} °C (retur + {SOFT_OVER_RETURN_K:.0f} °C{sk_txt}) – rummene vurderes ved næste planlægning."
