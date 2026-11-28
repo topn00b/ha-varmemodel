@@ -2549,7 +2549,7 @@ async def test_heat_up_follows_the_return_by_priority(ha: HomeAssistant) -> None
     a = hs["appr"]
     assert calls[-1] == 26.0 and a["aktiv"] and a["løft"] == 4.0 and a["kw"] == 3.59 and a["v"] == 26.0 and a["dækker"]
     v = c.flow_search(s)
-    assert v["mål_nu"] == 26.0 and v["tekst"].startswith("Opvarmning (økonomi): fremløbet holdes 4 °C over returen – ca. 3,6 kW – og følger den op mod 35 °C. Nu 26 °C.")
+    assert v["mål_nu"] == 26.0 and v["tekst"].startswith("Opvarmning (økonomi): retur + 4 °C ≈ 3,6 kW, op mod 35 °C. Nu 26 °C.")
     assert "Forvarmer: 35 °C (søgningens 24 °C + 11 °C)" in v["tekst"]
     o = v["opvarmning"]
     assert o["aktiv"] and o["trin"] == "economy" and o["valg"]["economy"] == {"løft": 4.0, "kw": 3.59} and o["valg"]["balance"] == {"løft": 6.0, "kw": 4.25}
@@ -2577,7 +2577,7 @@ async def test_heat_up_follows_the_return_by_priority(ha: HomeAssistant) -> None
     hs["appr"]["q"] = [[time.time() - 900, 99.5]]  # 0,5 kWh varme på et kvarter = 2 kW
     await c._flow_apply(s, plan, False)
     assert hs["appr"]["trim"] == 1 and hs["appr"]["kw_målt"] == 2.0 and calls[-1] == 29.0
-    assert "(+1 °C, fordi den målte effekt lå under varmepumpens laveste stabile)" in c.flow_search(s)["tekst"]
+    assert "retur + 5 °C (heraf +1 °C: effekten lå under den laveste stabile)" in c.flow_search(s)["tekst"]
     hs["appr"]["q"] = [[time.time() - 900, 99.5]]
     await c._flow_apply(s, plan, False)
     assert hs["appr"]["trim"] == 1  # først igen efter et nyt kvarter

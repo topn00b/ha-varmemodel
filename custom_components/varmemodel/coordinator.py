@@ -1937,7 +1937,7 @@ class VarmemodelCoordinator:
                         "efter_w_k": fa.value and round(fa.value, 1), "ændring_pct": chg,
                         "dage_før": round(len(before) / 24), "dage_efter": round(len(after) / 24),
                         "forklaringsgrad_før": fb.r2 and round(fb.r2, 2), "forklaringsgrad_efter": fa.r2 and round(fa.r2, 2),
-                        "note": None if chg is not None else "for lidt data – kræver ca. 16 døgn på hver side"})
+                        "note": None if chg is not None else "for lidt data"})  # kravet (ca. 16 døgn på hver side) står i kortets forklaring
         return out
 
     # ------------------------------------------------------------ planlægning
@@ -3713,10 +3713,9 @@ class VarmemodelCoordinator:
         elif status == "loft":
             x = min(cold, key=lambda r: r["margen"]) if cold else bind
             why = (f"{x['navn']} er {abs(x['margen']):.1f} °C under gulvet og ikke på vej op ({x['tendens']:+.2f} °C/t)" if cold
-                   else f"{x['navn']} er på vej under gulvet (nu {x['margen']:+.1f} °C, {x['tendens']:+.2f} °C/t, om 3 t ca. "
-                        f"{x['om_3t']:+.1f} °C)" if x else "rummene beder om mere")
-            text = (f"Holder loftet {f(min(low, loft))} °C – {why}. Søgningen går ikke over loftet: det fremløb, huset selv brugte "
-                    f"ved denne udetemperatur. Planen hæver selv over det efter »Prioritet«, når det hjælper rummene.")
+                   else f"{x['navn']} er på vej under gulvet (om 3 t ca. {x['om_3t']:+.1f} °C)" if x else "rummene beder om mere")
+            # Hvorfor søgningen ikke går over loftet, står i kortets »Sådan virker det« – her kun status
+            text = f"Holder loftet {f(min(low, loft))} °C – {why}."
         elif status == "hæver" and hs.get("low_stops") and hs.get("low_step"):
             text = f"Hævet til {f(low)} °C – {hs.get('low_why') or 'kompressoren stoppede'}."
         elif status == "hæver" and hs.get("low_stops"):
@@ -3728,27 +3727,24 @@ class VarmemodelCoordinator:
                     f"under gulvet og ikke på vej op ({x['tendens']:+.2f} °C/t).")
         elif status == "hæver" and bind:
             text = (f"Hæver til {f((low or 0) + 1)} °C{' kl. ' + nxt_txt if nxt_txt else ''}, hvis det fortsætter – {bind['navn']} er på vej "
-                    f"under gulvet (nu {bind['margen']:+.1f} °C, {bind['tendens']:+.2f} °C/t, om 3 t ca. {bind['om_3t']:+.1f} °C).")
+                    f"under gulvet (om 3 t ca. {bind['om_3t']:+.1f} °C).")
         elif status == "sænker":
             text = f"Sænker til {f((low or 0) - 1)} °C{' kl. ' + nxt_txt if nxt_txt else ''} – alle rum er mindst {LOW_DOWN_MARGIN:.1f} °C over gulvet og stabile."
         elif bind:
-            text = (f"Holder {f(low)} °C – {bind['navn']} er tættest på gulvet ({bind['margen']:+.1f} °C, {bind['tendens']:+.2f} °C/t, "
-                    f"om 3 t ca. {bind['om_3t']:+.1f} °C).")
+            text = f"Holder {f(low)} °C – {bind['navn']} er tættest på gulvet ({bind['margen']:+.1f} °C, om 3 t ca. {bind['om_3t']:+.1f} °C)."
         else:
             text = f"Holder {f(low)} °C."
         if k and not off:
-            text = (f"Forvarmer: {f(goal_full)} °C (søgningens {f(low)} °C + {k:.0f} °C), fordi modellen forudser, at {f(low)} °C i flere timer "
-                    f"ikke holder rummene gennem den næste blokering. Søgningen fortsætter bagefter. ") + text
+            text = f"Forvarmer: {f(goal_full)} °C (søgningens {f(low)} °C + {k:.0f} °C) – ellers holder rummene ikke gennem næste blokering. " + text
         if ap_on:
-            trim = f" (+{ap['trim']} °C, fordi den målte effekt lå under varmepumpens laveste stabile)" if ap.get("trim") else ""
-            text = (f"Opvarmning ({PRIORITY_NAMES.get(ap.get('trin'), ap.get('trin'))}): fremløbet holdes {_k_txt(ap['løft'])} °C over "
-                    f"returen{trim} – ca. {_k_txt(ap['kw'])} kW – og følger den op mod {f(goal_full)} °C. Nu {f(ap['v'])} °C. ") + text
+            trim = f" (heraf +{ap['trim']} °C: effekten lå under den laveste stabile)" if ap.get("trim") else ""
+            text = (f"Opvarmning ({PRIORITY_NAMES.get(ap.get('trin'), ap.get('trin'))}): retur + {_k_txt(ap['løft'] + (ap.get('trim') or 0))} °C"
+                    f"{trim} ≈ {_k_txt(ap['kw'])} kW, op mod {f(goal_full)} °C. Nu {f(ap['v'])} °C. ") + text
         if g and g.get("grund") == "opstart":
-            text = (f"Opstartsløft: {f(g['mål'])} °C (søgningens {f(low)} °C) – varmepumpen kører lavt flow i opstarten, så målet "
-                    f"holdes på retur + {_k_txt(sk)} °C, til flowet er oppe, og kompressoren ikke stopper af sig selv. ") + text
+            text = f"Opstartsløft: {f(g['mål'])} °C (søgningens {f(low)} °C) – retur + {_k_txt(sk)} °C, til flowet er oppe efter starten. " + text
         elif g and g.get("grund") == "stopværn":
-            text = (f"Stopværn: {f(g['mål'])} °C (søgningens {f(low)} °C) – fremløbet nærmer sig varmepumpens stopgrænse (målet + ca. "
-                    f"4 °C); målet følger med, så kompressoren kører videre i stedet for at stoppe og starte. ") + text
+            text = (f"Stopværn: {f(g['mål'])} °C (søgningens {f(low)} °C) – fremløbet er tæt på varmepumpens stopgrænse; målet følger med, "
+                    f"så kompressoren kører videre. ") + text
         # Målet, der står i varmepumpen nu, og hvornår det ønskede når frem: planens fremløb (fx forvarmning) ændres højst hvert
         # kvarter (kommandoens hold) ved næste planlægning; opstartsløft og stopværn skrives straks
         lg = self._target_now(s)

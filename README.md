@@ -289,6 +289,8 @@ Til planlægning bruges COP-formlen fra *COP i stabil drift*, men højere effekt
 
 ## Kort til dashboardet
 
+**Mindre tekst (0.38.0):** kortene viser status, tal og valg; forklaringer (»Sådan virker …«, »Sådan er det regnet«, planens begrundelse, tegnforklaringen) ligger i fold-ud under hver boks. Gentagelser er fjernet (fx brugstiden for varmt vand og ventilationen i stigen), prioritetstabellen bliver til én linje, når alle tre trin giver samme plan, og planens indstillinger på hus-kortet er dropdowns.
+
 **Opdatering af kortene (0.22.2):** efter en opdatering kører en åben browser eller app stadig de gamle kort, til siden genindlæses. Kortene tjekker selv integrationens version og viser så en linje øverst: »Kortene er opdateret til … – tryk her for at genindlæse«. Kortene tegnes kun om, når indholdet har ændret sig, og brede tabeller beholder deres rulleposition.
 
 Integrationen leverer seks kort, som selv finder Varmemodels entiteter (Hus → varmekilde → rum). Tilføj dem med *Tilføj kort* eller i YAML:
@@ -299,7 +301,7 @@ Integrationen leverer seks kort, som selv finder Varmemodels entiteter (Hus → 
 | `custom:varmemodel-rum-card` | rummene: målt, forudsagt for 6 timer siden (ramt, over eller under), de næste timer og rummodellens tal |
 | `custom:varmemodel-kilde-card` | varmekildernes tal: effektivitet, COP for 14 døgn, bygning og anlæg |
 | `custom:varmemodel-tiltag-card` | energitiltag: hvilke rum taber varmen hurtigst, vaner, vind og før/efter |
-| `custom:varmemodel-hus-card` | status, planen og planens indstillinger |
+| `custom:varmemodel-hus-card` | status, planen og planens indstillinger (dropdowns) |
 | `custom:varmemodel-plan-card` | rummene på din plantegning farvet efter temperatur, nu og de næste timer |
 
 Kortene tilføjes automatisk som dashboard-ressource, så de også indlæses i mobilappen. Har du dashboards i YAML-tilstand, skal du selv tilføje `/varmemodel/varmemodel-cards.js` som ressource af typen *module*.

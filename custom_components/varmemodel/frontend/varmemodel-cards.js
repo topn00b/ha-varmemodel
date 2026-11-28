@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.37.0';
+  const VERSION = '0.38.0';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -32,6 +32,26 @@
   };
   const at = (h, e) => (st(h, e) || {}).attributes || {};
   const isOn = (h, e) => (st(h, e) || {}).state === 'on';
+  // Tal i tekster fra integrationen (Python skriver punktum): vis dansk komma – kun mellem to cifre
+  const da = (s) => String(s ?? '').replace(/(\d)\.(\d)/g, '$1,$2');
+  // Forklaring i en fold-ud: kortet viser status, tal og valg; »hvorfor« og »sådan virker det« ligger her. Fast id, så Base
+  // åbner den igen efter en gentegning
+  const how = (id, title, html, cls = 'sm mut') => `<details id="${esc(id)}"><summary class="sm">${esc(title)}</summary><div class="${cls}" style="margin-top:4px">${html}</div></details>`;
+  // Planens begrundelse (tekst fra integrationen, led adskilt af » – « og »; «): første led fremme, resten som punkter
+  const reasonParts = (r) => da(r || '').split(/ – |; /).map((x) => x.trim()).filter(Boolean);
+  const whyMore = (id, r) => { const p = reasonParts(r); return p.length > 1 ? how(id, `Planens begrundelse (${p.length - 1} punkter)`, p.slice(1).map((x) => `• ${esc(x)}`).join('<br>')) : ''; };
+  // Tal-indstilling som synlig dropdown inden for entitetens min/max/step (højst ca. 40 valg)
+  const numSel = (h, e, u) => {
+    const x = st(h, e); if (!x) return '–';
+    const xa = x.attributes || {}; const cur = num(x.state);
+    const lo = num(xa.min) ?? 0, hi = num(xa.max) ?? 10; let step = num(xa.step) || 1;
+    while ((hi - lo) / step > 40) step *= 2;
+    const d = Number.isInteger(step) ? 0 : String(step).split('.')[1].length;
+    const vals = []; for (let v = lo; v <= hi + 1e-9; v += step) vals.push(Math.round(v * 1000) / 1000);
+    if (cur !== null && !vals.some((v) => Math.abs(v - cur) < 1e-6)) vals.push(cur);
+    vals.sort((p, q) => p - q);
+    return `<select data-svc="number.set_value" data-eid="${esc(e)}">${vals.map((v) => `<option value="${v}"${cur !== null && Math.abs(v - cur) < 1e-6 ? ' selected' : ''}>${fmt(v, d)} ${esc(u)}</option>`).join('')}</select>`;
+  };
   const hh = (n) => String(n).padStart(2, '0');
   const dayTxt = (d) => {
     const a = new Date(d); a.setHours(0, 0, 0, 0); const b = new Date(); b.setHours(0, 0, 0, 0);
@@ -168,8 +188,8 @@
   button.lnk{font:inherit;color:var(--primary-color);background:none;border:0;padding:0;cursor:pointer}
   .bars text{fill:var(--secondary-text-color);font-size:11px}
   `;
-  const LEG = '<div class="leg">≈ foreløbig · <span style="opacity:.5">≈ usikker</span> · – mangler data · ↗/↘ holdt tilbage af vagten · '
-    + '<span class="orange">over</span>/<span class="blue">under</span> forudsigelsen fra 6 timer før · <span class="flag">!</span> afviger mere end dobbelt så meget som normalt · tryk på et tal for detaljer</div>';
+  const LEG = '<details id="vmLeg" class="leg"><summary>Tegnforklaring</summary>≈ foreløbig · <span style="opacity:.5">≈ usikker</span> · – mangler data · ↗/↘ holdt tilbage af vagten · '
+    + '<span class="orange">over</span>/<span class="blue">under</span> forudsigelsen fra 6 timer før · <span class="flag">!</span> afviger mere end dobbelt så meget som normalt · tryk på et tal for detaljer</details>';
 
   // Kører browseren en ældre udgave af kortene end integrationen (opdateret, men appen er ikke genindlæst)? Så vises en
   // linje øverst i kortene, der genindlæser siden. Tjekkes højst hvert 10. minut for alle kort tilsammen.
@@ -305,23 +325,30 @@
     const rows = ((at(h, src.plan).prioritet || {}).trin) || [];
     const sel = `<select data-svc="select.select_option" data-eid="${esc(eid)}">${((s0.attributes || {}).options || []).map((x) => `<option value="${esc(x)}"${x === s0.state ? ' selected' : ''}>${esc(OPT_NAMES[x] || x)}</option>`).join('')}</select>`;
     const base = rows.find((x) => x.trin === 'economy');
+    const roomTxt = (x) => (x.rum == null ? 'rummene holder deres grænser' : x.temp == null ? `${esc(x.rum)} holder sin grænse`
+      : `${esc(x.rum)} i snit ${fmt(x.snit, 2)} °C under grænsen i ${x.timer} t <span class="mut">(lavest ${fmt(x.temp, 1)} °C ${x.kl ? when(x.kl) : ''})</span>`);
+    // Giver alle trin samme plan, ville tabellen være tre ens rækker: vis én linje i stedet
+    const key = (x) => JSON.stringify({ ...x, trin: null });
+    const same = rows.length > 1 && rows.every((x) => key(x) === key(rows[0]));
     const tr = rows.map((x) => {
       const d = base && x !== base ? x.kr - base.kr : null;
-      const room = x.rum == null ? 'rummene holder deres grænser' : x.temp == null ? `${esc(x.rum)} holder sin grænse`
-        : `${esc(x.rum)} i snit ${fmt(x.snit, 2)} °C under grænsen i ${x.timer} t <span class="mut">(lavest ${fmt(x.temp, 1)} °C ${x.kl ? when(x.kl) : ''})</span>`;
       return `<tr><td>${x.trin === s0.state ? '<b>' : ''}${esc(OPT_NAMES[x.trin] || x.trin)}${x.trin === s0.state ? ' ◆</b>' : ''}</td><td class="n">${fmt(x.kr, 0)} kr${d === null ? '' : ` <span class="mut">(${sgn(d, 0)})</span>`}</td>`
-        + `<td class="n">${x['hævet'] ? `+${x['hævet']} °C` : '–'}</td><td>${room}</td></tr>`;
+        + `<td class="n">${x['hævet'] ? `+${x['hævet']} °C` : '–'}</td><td>${roomTxt(x)}</td></tr>`;
     }).join('');
-    const body = rows.length
-      ? `<div class="wrap"><table><tr><th>trin</th><th class="n">planens pris</th><th class="n">fremløb</th><th>rummet, der afgør det</th></tr>${tr}</table></div>`
-      : '<div class="sm mut">Alle tre trin giver samme plan lige nu: rummene holder deres grænser, eller et højere fremløb ændrer intet.</div>';
-    // Fremløbet efter start følger prioriteten (før et eget valg): økonomi og balance søger det laveste fremløb, komfort bruger planens
+    const body = !rows.length ? '<div class="sm mut">Alle tre trin giver samme plan lige nu.</div>'
+      : same ? `<div class="sm">Alle tre trin giver samme plan nu: ${fmt(rows[0].kr, 0)} kr${rows[0]['hævet'] ? ` · fremløb +${rows[0]['hævet']} °C` : ''} · ${roomTxt(rows[0])}</div>`
+        : `<div class="wrap"><table><tr><th>trin</th><th class="n">planens pris</th><th class="n">fremløb</th><th>rummet, der afgør det</th></tr>${tr}</table></div>`;
+    // Fremløbet efter start følger prioriteten: økonomi og balance søger det laveste fremløb, komfort bruger planens
     const fm = at(h, src.e('command')).flow_mode;
-    const fmNu = fm === 'lavest' ? 'søger det laveste fremløb, der holder rummene' : fm === 'plan'
-      ? (s0.state === 'comfort' ? 'planens fremløb skrives direkte' : 'planens fremløb skrives direkte – der er ingen rum med en grænse at søge efter') : null;
-    const fmRow = fmNu ? `<div class="sm" style="margin-top:6px"><b>Fremløb efter start</b> følger prioriteten – nu: ${esc(fmNu)}. <span class="mut">Økonomi og balance starter lavt og søger det laveste fremløb, der holder rummene over gulvet (aldrig under gulvenes neutrale retur + 3 °C). Komfort skriver planens fremløb med det samme.</span></div>` : '';
+    const fmNu = fm === 'lavest' ? 'søger det laveste, der holder rummene' : fm === 'plan'
+      ? (s0.state === 'comfort' ? 'planens fremløb direkte' : 'planens fremløb direkte (ingen rum med en grænse at søge efter)') : null;
+    const fmRow = fmNu ? `<div class="sm" style="margin-top:6px"><b>Fremløb efter start:</b> ${esc(fmNu)}.</div>` : '';
     return `<div class="b"><div class="pvh">Prioritet ${sel}<span class="mut sm"> · gemmes i Varmemodel</span></div>${body}${fmRow}`
-      + '<div class="sm mut" style="margin-top:4px">Planen regner hver gang alle hævninger af fremløbet igennem – op til det, varmepumpen kan yde. Økonomi: den billigste plan (der hæves kun, når et rum derved kan holde sin grænse), og varmepumpen holdes i sit rolige område – planen regner kun med den effekt. Balance: halvdelen af det, der kan hentes. Komfort: det hele. Prioriteten bestemmer også, hvor hårdt varmepumpen presses på vej mod planens fremløb (se »Opvarmning« under fremløbet). Ingen prisgrænser – forskelle under følernes 0,1 °C tæller ikke.</div></div>';
+      + how('prHow', 'Sådan virker prioriteten', 'Planen regner hver gang alle hævninger af fremløbet igennem – op til det, varmepumpen kan yde. '
+        + '<b>Økonomi:</b> den billigste plan (der hæves kun, når et rum derved kan holde sin grænse), og varmepumpen holdes i sit rolige område – planen regner kun med den effekt. '
+        + '<b>Balance:</b> halvdelen af det, der kan hentes. <b>Komfort:</b> det hele.<br>'
+        + 'Efter en start søger økonomi og balance det laveste fremløb, der holder rummene over gulvet (aldrig under gulvenes neutrale retur + 3 °C); komfort skriver planens fremløb med det samme. '
+        + 'Prioriteten bestemmer også, hvor hårdt varmepumpen presses på vej mod planens fremløb (»Opvarmning« under fremløbet). Forskelle under følernes 0,1 °C tæller ikke.') + '</div>';
   }
   // Prisloft: kvarterer, hvor elprisen (inkl. tariffer og afgifter) ligger over loftet, er blokeret – ingen varme. Loftet er
   // husets egen tal-hjælper (valgt i opsætningen); her vises og ændres den, så tallet ikke er gemt.
@@ -334,9 +361,10 @@
     vals.sort((x, y) => x - y);
     const sel = `<select data-svc="${esc(String(eid).split('.')[0])}.set_value" data-eid="${esc(eid)}">${vals.map((v) => `<option value="${v}"${cur !== null && Math.abs(v - cur) < 0.005 ? ' selected' : ''}>${fmt(v, 2)} kr</option>`).join('')}</select>`;
     const q = st(h, f.kvarterer_over_loft); const nq = q ? num(q.state) : null;
-    const over = nq === null ? '' : nq > 0 ? ` I dag og i morgen ligger ${fmt(nq, 0)} kvarterer (${fmt(nq / 4, 1)} timer) over loftet.` : ' Ingen kvarterer ligger over loftet i dag eller i morgen.';
+    const over = nq === null ? '' : nq > 0 ? `${fmt(nq, 0)} kvarterer (${fmt(nq / 4, 1)} timer) ligger over loftet i dag og i morgen.` : 'Ingen kvarterer over loftet i dag eller i morgen.';
+    const many = nq !== null && nq >= 48 ? ' <span class="amber">Sæt loftet op, hvis høje priser er blevet det normale – ellers er huset blokeret en stor del af døgnet.</span>' : '';
     return `<div class="b"><div class="pvh">Prisloft ${sel}<span class="mut sm"> pr. kWh el · gemmes i din egen hjælper</span></div>`
-      + `<div class="sm mut">Kvarterer, hvor elprisen inkl. tariffer og afgifter ligger over loftet, er blokeret – ingen varme, uanset prioritet.${esc(over)} Sæt loftet op, hvis høje priser bliver det normale; ellers er huset blokeret det meste af døgnet.</div></div>`;
+      + `<div class="sm">${esc(over)}${many} <span class="mut">Kvarterer over loftet (inkl. tariffer og afgifter) er blokeret – ingen varme, uanset prioritet.</span></div></div>`;
   }
   // Varmemodel mod jævn drift: hvad samme varme havde kostet leveret jævnt over døgnet – og jævnt med pause kl. 17–21
   function compareBox(h, src) {
@@ -348,16 +376,17 @@
     const dif = (v, b) => (v == null || !b ? '' : ` <span class="mut">(${sgn(100 * (v - b) / b, 0)} %)</span>`);
     const row = (navn, key) => `<tr><td>${navn}</td>${cols.map(([, x]) => `<td class="n">${key === 'kr' ? `<b>${kr(x.kr)}</b>` : `${kr(x[key])}${dif(x[key], x.kr)}`}</td>`).join('')}</tr>`;
     const x = cols[cols.length - 1][1];
-    const el = `Varme ${fmt(x.varme_kwh, 0)} kWh varme · el: målt ${fmt(x.el_kwh, 1)} kWh el, jævnt ${fmt(x['jævn_el_kwh'], 1)}, med pause ${fmt(x.pause_el_kwh, 1)} (${esc(cols[cols.length - 1][0])}).`;
+    const el = `${fmt(x.varme_kwh, 0)} kWh varme · el målt ${fmt(x.el_kwh, 1)}, jævnt ${fmt(x['jævn_el_kwh'], 1)}, med pause ${fmt(x.pause_el_kwh, 1)} kWh el (${cols[cols.length - 1][0]}).`;
     const kontrol = x.model_kr != null && x.kr ? ` Kontrol: samme model brugt på Varmemodels egne timer giver ${fmt(x.model_kr, 0)} kr mod målt ${fmt(x.kr, 0)} kr.` : '';
     return `<div class="b"><div class="pvh">Varmemodel mod jævn drift</div>`
       + `<div class="wrap"><table><tr><th>samme varme leveret</th>${cols.map(([n]) => `<th class="n">${esc(n)}</th>`).join('')}</tr>`
       + `${row('som Varmemodel kørte (målt)', 'kr')}${row('jævnt over døgnet', 'jævn_kr')}${row('jævnt, slukket kl. 17–21', 'pause_kr')}</table></div>`
-      + `<div class="sm mut" style="margin-top:4px">${esc(el)} Rumvarme i timerne uden varmt vand, timens elpris inkl. tariffer og afgifter. De to jævne er regnet med husets egen COP-model ved timens udetemperatur og det fremløb, effekten kræver (mindst varmepumpens laveste effekt).${esc(kontrol)} Jævn drift holder rummene varmere om dagen; her sammenlignes kun prisen for den samme varme.</div></div>`;
+      + `<div class="sm mut" style="margin-top:4px">${esc(el)}</div>`
+      + how('cmpHow', 'Sådan er det regnet', `Rumvarme i timerne uden varmt vand, timens elpris inkl. tariffer og afgifter. De to jævne er regnet med husets egen COP-model ved timens udetemperatur og det fremløb, effekten kræver (mindst varmepumpens laveste effekt).${esc(kontrol)} Jævn drift holder rummene varmere om dagen; her sammenlignes kun prisen for den samme varme.`) + '</div>';
   }
   // Isvagt: varmepumpens seneste driftscyklusser mod husets egne tidligere – bliver lamelfladen ren efter afrimningen?
   // Enkelte lave cyklusser er almindelige (tung rim en fugtig aften); det usædvanlige er, at det bliver ved.
-  function iceBox(h, src, open) {
+  function iceBox(h, src) {
     const eid = src.e('ice_watch'); const s0 = st(h, eid); if (!s0) return '';
     const a = s0.attributes || {};
     const SC = { ok: ['normal', '#2e9e5b'], watch: ['følg', '#e0702a'], ice: ['is?', '#d6453d'], learning: ['lærer', '#8a9198'] };
@@ -376,23 +405,25 @@
     let rim = '';
     if (a.afrimning_tager_kwh_varme != null) {
       const rf = (a.rim_faktor || []).map((x) => `${fmt(x.ude, 0)} °C: ${sgn(x.pct - 100, 0)} %`).join(' · ');
-      rim = `<div class="sm" style="margin-top:4px"><b>Rimens pris:</b> hver afrimning tager ca. ${fmt(a.afrimning_tager_kwh_varme, 2)} kWh varme fra gulvvandet`
+      rim = `<div style="margin-top:4px"><b>Rimens pris:</b> hver afrimning tager ca. ${fmt(a.afrimning_tager_kwh_varme, 2)} kWh varme fra gulvvandet`
         + `${a.rim_24t_kwh_varme != null ? ` – det seneste døgn ${fmt(a.rim_24t_kwh_varme, 1)} kWh varme (${a['rim_24t_afrimninger_målt']} afrimninger)` : ''}. `
         + `<span class="mut">Varmemåleren tæller ikke baglæns, så det ses ikke i COP.${rf ? ` Planen regner med det: varmen, huset får, i forhold til gennemsnittet – ${esc(rf)}.` : ' Planen regner med det, når afrimninger pr. kWh varme er lært for udetemperaturen.'}</span>`
-        + `${a['fremløb_holdes'] ? ` <span class="amber">Fremløbet hæves ikke over loftet, før fladen bliver ren igen.</span>` : ''}</div>`;
+        + '</div>';
     }
     // Faldet i ydelse frem mod afrimningen: rå COP de første 15 min. → de sidste 10 min., rolige mod hårde cyklusser
     const fd = a.ydelse_mod_afrimning;
     if (fd && fd.rolig && fd['hård']) {
       const g = (x, navn) => `${navn} (${fmt(x.kw, 1)} kW, ${x.min} min. pr. cyklus): COP ${fmt(x.cop_ren, 1)} → ${fmt(x.cop_slut, 1)} (−${fmt(x.fald_pct, 0)} %)`;
-      rim += `<div class="sm" style="margin-top:4px"><b>Ydelsen falder frem mod afrimningen:</b> ${esc(g(fd.rolig, 'rolig drift'))} · ${esc(g(fd['hård'], 'hård drift'))}. `
+      rim += `<div style="margin-top:4px"><b>Ydelsen falder frem mod afrimningen:</b> ${esc(g(fd.rolig, 'rolig drift'))} · ${esc(g(fd['hård'], 'hård drift'))}. `
         + `<span class="mut">De første 15 min. efter en afrimning mod de sidste 10 min. før den næste, i rimvejr. Hård drift begynder lavere og når bunden hurtigere – derfor holder økonomi varmepumpen i dens rolige område.</span></div>`;
     }
     const tr = (a.cyklusser || []).slice(-6).reverse().map((c) => `<tr><td>${esc(when(c.start).replace('kl. ', ''))}</td><td class="n">${c.min} min.</td><td class="n">${fmt(c.ude, 1)} °C</td><td class="n">${fmt(c.kw, 1)} kW</td>`
       + `<td class="n">${c.lav ? `<b style="color:${RE}">${p(c.ren_pct)}</b>` : p(c.ren_pct)}</td><td class="n">${p(c.slut_pct)}</td></tr>`).join('');
-    const tbl = tr ? `<details id="iceCy"${open ? ' open' : ''}><summary class="sm">Seneste cyklusser</summary><div class="wrap"><table><tr><th>start</th><th class="n">længde</th><th class="n">ude</th><th class="n">varme</th><th class="n">ren flade</th><th class="n">sidst</th></tr>${tr}</table></div>`
-      + '<div class="sm mut" style="margin-top:4px">En cyklus går fra en afrimning eller start til den næste. »Ren flade« er ydelsen de første 15 minutter i procent af husets egen COP-model, »sidst« de sidste 10 minutter, når rimen har sat sig. Tre lave i træk vises som »følg«; bliver det ved i seks timer, kommer der én besked.</div></details>' : '';
-    return `<div class="b"><div class="pvh">Isvagt ${chip}</div><div style="margin:4px 0 6px;font-size:14px">${esc(line)}</div><div class="sm mut">${esc(df + ref)}</div>${rim}${tbl}</div>`;
+    const tbl = tr ? `<div class="wrap" style="margin-top:4px"><table><tr><th>start</th><th class="n">længde</th><th class="n">ude</th><th class="n">varme</th><th class="n">ren flade</th><th class="n">sidst</th></tr>${tr}</table></div>`
+      + '<div class="sm mut" style="margin-top:4px">En cyklus går fra en afrimning eller start til den næste. »Ren flade« er ydelsen de første 15 minutter i procent af husets egen COP-model, »sidst« de sidste 10 minutter, når rimen har sat sig. Tre lave i træk vises som »følg«; bliver det ved i seks timer, kommer der én besked.</div>' : '';
+    const hold = a['fremløb_holdes'] ? '<div class="sm amber" style="margin-top:4px">Fremløbet hæves ikke over loftet, før fladen bliver ren igen.</div>' : '';
+    const det = ref || rim || tbl ? how('iceCy', 'Rim, afrimning og seneste cyklusser', `${ref ? `<div class="mut">${esc(ref.trim())}</div>` : ''}${rim}${tbl}`, 'sm') : '';
+    return `<div class="b"><div class="pvh">Isvagt ${chip}</div><div style="margin:4px 0 6px;font-size:14px">${esc(line)}</div><div class="sm mut">${esc(df)}</div>${hold}${det}</div>`;
   }
   // Varmt vand: Varmemodels anbefaling ud fra tankens lærte model, priserne og blokeringerne – ved siden af det,
   // varmepumpen faktisk står på. Kun anbefaling (Varmemodel styrer ikke varmt vand); de tre temperaturer er brugerens.
@@ -411,7 +442,8 @@
     const under = a.timer_under_mindst ? `<span class="amber">Under »mindst« (${fmt(a.mindst, 0)} °C) fra ${when(a.under_fra)} i ${a.timer_under_mindst} t af brugstiden – der kan ikke varmes i blokerede timer.</span> ` : '';
     const lo = low ? `Laveste i brugstiden: ${fmt(low.tank, 1)} °C ${when(low.kl)}. ` : '';
     const AN = { off: 'fra', normal: 'til', high: 'til (højt)' };
-    const act = a.varmepumpen_nu ? `Varmepumpen står nu på ${AN[a.varmepumpen_nu] || a.varmepumpen_nu}${a.varmepumpens_mål != null && a.varmepumpen_nu !== 'off' ? ` (mål ${fmt(a.varmepumpens_mål, 0)} °C)` : ''} – ${a.enig ? 'som planen' : (a.opvarmning_i_gang ? 'en opvarmning kører færdig' : 'planen er en anden')}. ` : '';
+    // Varmepumpens tilstand nævnes kun, når den afviger fra planen (det almindelige er, at den følger den)
+    const act = a.varmepumpen_nu && !a.enig ? `Varmepumpen står på ${AN[a.varmepumpen_nu] || a.varmepumpen_nu}${a.varmepumpens_mål != null && a.varmepumpen_nu !== 'off' ? ` (mål ${fmt(a.varmepumpens_mål, 0)} °C)` : ''} – ${a.opvarmning_i_gang ? 'en opvarmning kører færdig' : 'planen er en anden'}. ` : '';
     // Brugstiden: sat af brugeren (fra–til) eller lært af tankens fald; uden for den må tanken gerne være kold
     const spans = (hrs) => { const o = []; for (const x of hrs) { const l = o[o.length - 1]; if (l && l[1] === x) l[1] = x + 1; else o.push([x, x + 1]); } if (o.length > 1 && o[0][0] === 0 && o[o.length - 1][1] === 24) { o[0][0] = o.pop()[0]; } return o.map(([x, y]) => `${hh(x)}–${hh(y % 24)}`).join(', '); };
     const useTxt = Array.isArray(a.brugstid) ? (a.brugstid.length === 24 ? 'Varmt vand bruges hele døgnet' : a.brugstid.length ? `Varmt vand bruges kl. ${spans(a.brugstid)} (${a.brugstid_sat ? 'sat' : 'lært af tankens fald'})` : 'Intet forbrug lært') : 'Brugstiden er ikke lært endnu – planen regner med hele døgnet';
@@ -436,7 +468,7 @@
       return `<select data-svc="number.set_value" data-eid="${esc(e)}">${opts.map((v) => `<option value="${v}"${v === cur ? ' selected' : ''}>${fmt(v, v % 1 ? 1 : 0)} °C</option>`).join('')}</select>`;
     });
     const tRow = tSel[0] && tSel[1] && tSel[2]
-      ? `<div class="sr" style="margin:2px 0 6px"><span>Tanken: mindst ${tSel[0]} · normalt ${tSel[1]} · højt ${tSel[2]}</span><span class="mut sm">højt: altid ved »bad nu« · før lange blokeringer kun på balance og komfort, aldrig på økonomi</span></div>` : '';
+      ? `<div class="sr" style="margin:2px 0 6px"><span>Tanken: mindst ${tSel[0]} · normalt ${tSel[1]} · højt ${tSel[2]}</span><span class="mut sm">højt: ved »bad nu« og før lange blokeringer (ikke på økonomi)</span></div>` : '';
     const ctl = '';
     // Brugstiden som to dropdowns (hele timer) – synlige i boksen, ikke i fold-ud: fra og til; ens = lær den af forbruget
     const useSel = ['dhw_use_start', 'dhw_use_end'].map((k) => {
@@ -446,13 +478,13 @@
       return `<select data-svc="time.set_value" data-eid="${esc(e)}">${opts.map((o) => `<option value="${o}"${o === cur ? ' selected' : ''}>kl. ${o.endsWith(':00') ? o.slice(0, 2) : o}</option>`).join('')}</select>`;
     });
     const useRow = useSel[0] && useSel[1]
-      ? `<div class="sr" style="margin:2px 0 6px"><span>Varmt vand bruges fra ${useSel[0]} til ${useSel[1]}</span><span class="mut sm">${a.brugstid_sat ? 'uden for det tidsrum må tanken være kold' : 'ens = lært af tankens fald'}</span></div>` : '';
+      ? `<div class="sr" style="margin:2px 0 6px"><span>Varmt vand bruges fra ${useSel[0]} til ${useSel[1]}</span>${a.brugstid_sat ? '' : '<span class="mut sm">ens = lært af tankens fald</span>'}</div>` : '';
     const det = `<details id="vvPlan"${open ? ' open' : ''}><summary class="sm">Plan, tank og indstillinger</summary>`
       + (runs ? `<div class="wrap"><table><tr><th>opvarmning</th><th class="n">mål</th><th class="n">varer</th><th class="n">el</th><th class="n">pris</th><th class="n">tank efter timen</th></tr>${runs}</table></div>` : '')
-      + `<div class="sm mut" style="margin:4px 0">${esc(learned)}</div>${ctl ? `<div class="sg">${ctl}</div>` : ''}`
+      + `<div class="sm mut" style="margin:4px 0">${esc(wr)}${esc(learned)}</div>${ctl ? `<div class="sg">${ctl}</div>` : ''}`
       + '<div class="sm mut" style="margin-top:4px">Planen lægger opvarmningerne i de billigste frie timer, så tanken er mindst »mindst«, når en time i brugstiden begynder – og fylder op tæt på en lang blokering. Uden for brugstiden varmes der ikke (kun med »bad nu«) – undtagen i timen lige før brugstiden, så tanken er klar, når den begynder. Økonomi varmer kun til »normalt«; balance må også bruge »højt«; komfort holder desuden tanken tæt på »normalt« i brugstiden og aldrig under »mindst«. Varmeplanen regner med opvarmningerne: i de timer rummer den mindre rumvarme.</div></details>';
     return `<div class="b"><div class="pvh">Varmt vand ${chip} ${sel} ${tog}</div><div style="margin:4px 0 6px;font-size:14px">${esc(line)}</div>${tRow}${useRow}`
-      + `<div class="sm">${under}<span class="mut">${esc(`${useTxt}. ${lo}${act}${wr}`)}${a.styrer ? '' : 'Varmemodel skriver ikke til varmepumpen, før styringen slås til.'}</span></div>${det}</div>`;
+      + `<div class="sm">${under}<span class="mut">${esc(`${a.brugstid_sat ? '' : `${useTxt}. `}${lo}${act}`)}${a.styrer ? '' : 'Varmemodel skriver ikke til varmepumpen, før styringen slås til.'}</span></div>${det}</div>`;
   }
   function settingsPanel(h, src, title = 'Indstillinger') {
     let o = '';
@@ -561,7 +593,7 @@
         const pa = at(h, s.plan); const ca = at(h, s.e('command')); const cst = (st(h, s.e('command')) || {}).state;
         const pl = (pa.plan || []).slice(0, 24); const mx = Math.max(0.1, ...pl.map((x) => x.heat_kw || 0));
         o += `<div class="h2">${esc(s.name)}: plan</div><div class="tl">${pl.map((x) => `<div class="tc${x.blocked ? ' rd' : ''}" title="${esc(`${when(x.t)}: ${fmt(x.heat_kw, 2)} ${s.kind === 'hydronic' ? 'kW varme' : 'kWh el'} · ${fmt(x.price, 2)} kr${x.blocked ? ' · blokeret' : ''}${x.free ? ' · kun timens frie del (resten er rød)' : ''}${x.preload ? ` · opvarmning før rød` : ''}`)}"><div class="tb" style="height:${Math.round(100 * (x.heat_kw || 0) / mx)}%${x.preload ? `;background:repeating-linear-gradient(135deg,${PU} 0 4px,${OR} 4px 8px)` : ''}"></div><div class="tt">${hh(new Date(x.t).getHours())}</div></div>`).join('')}</div>`;
-        o += `<div class="sm" style="margin-top:4px"><span class="v" data-e="${esc(s.e('command'))}">Anbefalet: ${cst === 'heat' ? 'varme' : cst === 'off' ? 'slukket' : '–'}${ca.setpoint != null ? ` · setpunkt ${fmt(ca.setpoint)} °C` : ''}</span> · ${esc(ca.reason || '')}<br>${preText(h, s) ? `<b>${esc(preText(h, s))}</b><br>` : ''}${esc(pa.reason || '')}</div>`;
+        o += `<div class="sm" style="margin-top:4px"><span class="v" data-e="${esc(s.e('command'))}">Anbefalet: ${cst === 'heat' ? 'varme' : cst === 'off' ? 'slukket' : '–'}${ca.setpoint != null ? ` · setpunkt ${fmt(ca.setpoint)} °C` : ''}</span> · ${esc(ca.reason || '')}<br>${preText(h, s) ? `<b>${esc(preText(h, s))}</b><br>` : ''}${esc(reasonParts(pa.reason)[0] || '')}</div>${whyMore(`plWhy-${s.id}`, pa.reason)}`;
       }
       return o;
     }
@@ -691,8 +723,8 @@
           + `<td class="n">${ha['brat_afkøling_pr_døgn'] != null ? A(h, x.r.heat, ha['brat_afkøling_pr_døgn'], 1) : '–'}</td>`
           + `<td class="n">${x.a.udeladt_udluftning != null ? A(h, x.r.model, x.a.udeladt_udluftning, 0) : '–'}</td><td>${esc(x.r.src.name)}</td></tr>`;
       }
-      o += '</table></div><div class="leg">Tidskonstant: timer før rummet uden varme er faldet ca. 2/3 af vejen mod udetemperaturen – lav betyder, at rummet taber varmen hurtigt (utæt, kolde flader eller lille varmelager). '
-        + 'Brat afkøling: gange pr. døgn temperaturen falder pludseligt (døre, vinduer, vaner). Udluftninger: 6-timers perioder med udluftning, som modellen har sprunget over.</div>';
+      o += '</table></div>' + how('tlHow', 'Forklaring', 'Tidskonstant: timer før rummet uden varme er faldet ca. 2/3 af vejen mod udetemperaturen – lav betyder, at rummet taber varmen hurtigt (utæt, kolde flader eller lille varmelager). '
+        + 'Brat afkøling: gange pr. døgn temperaturen falder pludseligt (døre, vinduer, vaner). Udluftninger: 6-timers perioder med udluftning, som modellen har sprunget over.');
       // hvad er en grad og et tiltag værd
       for (const s of vm.sources.filter((x) => x.kind === 'hydronic')) {
         const H = sv(h, s.e('heat_loss')); const cop = sv(h, s.e('cop_week')) || 2.5; const pa = at(h, s.plan);
@@ -710,7 +742,7 @@
         o += `<div class="h2">Vind</div><div class="grid"><div>Ekstra varmetab pr. m/s vind</div><div class="n">${V(h, we, 1, '%')}</div>`;
         const items = sec && typeof sec === 'object' ? Object.entries(sec).filter(([, v]) => v !== null && typeof v !== 'object') : [];
         if (items.length) for (const [k, v] of items) o += `<div>Fra ${esc(k)}</div><div class="n">${A(h, we, v, 3)}</div>`;
-        o += '</div>' + (items.length ? '' : '<div class="leg">Vindretningerne kræver flere dage med både vind og pauser i varmen.</div>');
+        o += '</div>' + (items.length ? '' : '<div class="leg">Vindretningerne er ikke lært endnu.</div>');
       }
       // før/efter
       const ms = vm.e('measures'); const ma = at(h, ms); const list = ma.tiltag || [];
@@ -725,7 +757,7 @@
             + `<td class="mut sm">${m.dage_før} døgn før · ${m.dage_efter} efter${m.note ? ' · ' + esc(m.note) : ''}</td></tr>`;
         }
         if (!list.length) o += '<tr><td colspan="7" class="mut">Ingen tiltag i kalenderen endnu.</td></tr>';
-        o += `</table></div><div class="leg">Tilføj et tiltag som en begivenhed i kalenderen <button class="lnk" data-nav="/calendar">Åbn kalenderen</button>. Skriv varmekildens navn, et rums navn eller »1. sal« i titel eller beskrivelse, så måles tiltaget på den etage – ellers på den vandbårne. Varmetabet (vandbåren: W/K varme; luft-luft: W el/K) regnes for sig før og efter datoen (kræver ca. 16 døgn på hver side) ved næste nats kalibrering.</div>`;
+        o += `</table></div><div class="leg"><button class="lnk" data-nav="/calendar">Tilføj et tiltag i kalenderen</button></div>` + how('tlCal', 'Sådan måles et tiltag', `Skriv varmekildens navn, et rums navn eller »1. sal« i titel eller beskrivelse, så måles tiltaget på den etage – ellers på den vandbårne. Varmetabet (vandbåren: W/K varme; luft-luft: W el/K) regnes for sig før og efter datoen (kræver ca. 16 døgn på hver side) ved næste nats kalibrering.`);
       }
       return o + LEG;
     }
@@ -751,7 +783,7 @@
         const up = pa.updated ? Math.round((Date.now() - Date.parse(pa.updated)) / 60000) : null;
         o += `<div class="h2">Plan · ${esc(s.name)}</div><div class="grid">`;
         o += row('Nu', `<span class="v" data-e="${esc(s.plan)}">${esc(PS[ps] || ps)}</span>${pa.heat_kw ? ` · ${fmt(pa.heat_kw)} kW` : ''}`);
-        o += row('Begrundelse', `<span class="sm">${esc(pa.reason || '–')}</span>`);
+        o += row('Begrundelse', `<span class="sm">${esc(reasonParts(pa.reason)[0] || '–')}</span>`);
         o += row('Opdateret', up === null ? '–' : `${up} min. siden · input ${pa.inputs_ok ? 'ok' : 'mangler ' + esc((pa.missing || []).join(', '))}`);
         o += row('Periode', `${pa.horizon_h ?? '–'} timer · ca. ${fmt(pa.cost_kr, 0)} kr`);
         o += row('Jeg fryser', pa.boost ? `+${fmt(pa.boost_delta)} °C til ${when(pa.boost_until)}` : 'fra');
@@ -759,13 +791,13 @@
         if (ce) o += row('Anbefalet styring', `<span class="v" data-e="${esc(ce)}">${(st(h, ce) || {}).state === 'heat' ? 'varme' : 'slukket'}${ca.flow_setpoint != null ? ` · fremløb ${fmt(ca.flow_setpoint, 0)} °C` : ''}</span> <span class="mut sm">${esc(ca.reason || '')}</span>`);
         if (ce) o += row('I dag', `${ca.writes_today ?? 0} skrivninger · ${ca.switches_today ?? 0} tænd/sluk ${ca.within_limits === false ? '<span class="amber">over grænsen</span>' : '<span class="green">inden for grænsen</span>'}`);
         o += row('Frisk plan i dag', `${fmt(pa.fresh_pct_today, 0)} % af kvartererne`);
-        o += '</div>';
+        o += '</div>' + whyMore(`husWhy-${s.id}`, pa.reason);
       }
       o += '<div class="h2">Planens indstillinger</div><div class="grid">';
       const pe = vm.e('priority'); if (st(h, pe)) o += row('Prioritet', `<span class="v" data-e="${esc(pe)}">${esc(OPT_NAMES[st(h, pe).state] || st(h, pe).state)}</span>`);
       for (const [k, n, u] of [['max_pause', 'Maks. pause uden gulvvarme', 't'], ['comfort_offset', 'Rum må svinge over gulvet med', '°C'], ['boost_delta', 'Jeg fryser hæver med', '°C'],
         ['boost_hours', 'Jeg fryser gælder højst', 't'], ['red_allowance', 'Må gå under gulvet i røde timer med', '°C'], ['economy', 'Økonomi: må gå under gulvet med', '°C'], ['cold_caution', 'Forsigtighed ved kulde', '%']]) {
-        const e = vm.e(k); o += row(n, e ? `<span class="v" data-e="${esc(e)}">${fmt(sv(h, e))} ${u}</span>` : '–');
+        const e = vm.e(k); o += row(n, e ? numSel(h, e, u) : '–');
       }
       return o + '</div>';
     }
@@ -1384,10 +1416,10 @@
           + sel('air_vent_control', 'Varmemodel styrer ventilationen')
           + (vctl
             ? sel('air_vent_rooms', 'Henter varme til') + sel('air_vent_day', 'Maks. hastighed dag') + sel('air_vent_night', 'Maks. hastighed nat')
-              + `<div class="sm" style="margin-top:4px">${vs.til ? `<b>Til</b> · hastighed ${esc(vs.maks)}` : '<b>Fra</b>'} · maks. nu ${esc(vs.maks)} (${vs.nat ? 'nat' : 'dag'}) · ${esc(vs.grund || '')}</div>`
+              + `<div class="sm" style="margin-top:4px">${vs.til ? `<b>Til</b> · hastighed ${esc(vs.maks)}` : '<b>Fra</b>'} · maks. nu ${esc(vs.maks)} (${vs.nat ? 'nat' : 'dag'}) · ${esc(da(vs.grund || ''))}</div>`
             : `<div class="sr"><span>Tilstand</span><span>${ctl(va.ventilation_entitet)}</span></div>`
               + (va.ventilation_hastighed_entitet ? `<div class="sr"><span>Hastighed</span><span>${ctl(va.ventilation_hastighed_entitet)}</span></div>` : ''))
-          + `<div class="sm mut" style="margin-top:4px">${va.ventilation_virkning_pct != null ? `Med ventilation ${va.ventilation_virkning_pct >= 0 ? '+' : ''}${fmt(va.ventilation_virkning_pct, 0)} % varme i rummene pr. kWh el` : 'Effekten på varmen pr. kWh el læres (samme trin med og uden ventilation)'}</div>`
+          + `<div class="sm mut" style="margin-top:4px">${va.ventilation_virkning_pct != null ? `Med ventilation ${va.ventilation_virkning_pct >= 0 ? '+' : ''}${fmt(va.ventilation_virkning_pct, 0)} % varme i rummene pr. kWh el` : 'Virkningen pr. kWh el læres endnu (samme trin med og uden ventilation)'}</div>`
           + (c.assist_automation && !vctl ? `<div class="sm mut">Styres af <span class="v" data-e="${esc(c.assist_automation)}">${esc(at(h, c.assist_automation).friendly_name || c.assist_automation)}</span> (${(st(h, c.assist_automation) || {}).state === 'on' ? 'til' : 'fra'})</div>` : '') + '</div>';
       }
       // kWh el over tid: sidste 24 timer (farvet efter pris) og planen de næste 12 timer, dagene under
@@ -1449,8 +1481,8 @@
             + roomsL.map((r) => `<tr><td>${esc(r)}</td>${fansL.map((f) => { const v = rf[f][r]; return `<td class="n">${v ? `${fmt(v.grader_pr_kwh_el, 2)} <span class="mut">(${v['målinger']})</span>` : '–'}</td>`; }).join('')}</tr>`).join('')
             + '</table></div><div class="sm mut">°C pr. kWh el (antal kvarterer). Får et rum tydeligt mindre ved en lav blæser, så sæt »Min. blæser« derefter – tallene samles fra i dag og bruges ikke til styring endnu.</div></details>';
         }
-        S += `<div class="b"><div class="pvh">Stigen<span class="mut sm"> · ${asa.nat ? 'nat' : 'dag'}, ${asa.min_blæser ? `blæser ${esc(asa.min_blæser)}–${esc(asa.maks_blæser || '–')}` : `maks. blæser ${esc(asa.maks_blæser || '–')}`}${asa.prioritet ? ` · ${esc(OPT_NAMES[asa.prioritet] || asa.prioritet)}` : ''} · nu trin ${cur ?? '–'}${asa.el_mål_w ? ` · planens el-mål ${fmt(asa.el_mål_w, 0)} W${asa.mål_trin != null ? ` (trin ${asa.mål_trin})` : ' (lærer stadig trinene)'}` : ''}${asa.kører_nu ? ` · kører ${esc(String(asa.kører_nu).replace(/ \+(-?)(\d+)\.(\d)$/, (m, ng, i1, d1) => ` ${ng ? '−' : '+'}${i1},${d1}`))}` : ''}${asa.afrimninger_24t != null ? ` · afrimninger det seneste døgn: ${asa.afrimninger_24t}${asa.seneste_afrimning ? ` (seneste ${when(asa.seneste_afrimning)})` : ''}` : ''}</span></div>`
-          + `<div class="sm" style="margin-bottom:4px">${asa.ventilation ? `Ventilation ${esc(asa.ventilation)}${asa.ventilation_virkning_pct != null ? ` · med ventilation ${asa.ventilation_virkning_pct >= 0 ? '+' : ''}${fmt(asa.ventilation_virkning_pct, 0)} % varme pr. kWh el` : ' · effekten læres'} · ` : ''}${esc(asa.grund || '')}${asa.styrer ? '' : ' <span class="mut">(anbefaling – Varmemodel styrer ikke)</span>'}</div><div class="trs" data-e="${esc(ase)}">${tr}</div><div class="sm mut" style="margin-top:4px"><b style="color:var(--info-color,#3b82c4)">Fyldt blå</b> = trinnet nu · <b>stiplet ramme</b> = planens mål-trin · <span style="color:#f2711c">orange bjælke</span> = lært forbrug (W) · ✕ = var ikke nok for lidt siden. ${asa['føler'] ? `Temperaturerne måles fra føleren ved enheden (${esc(OPT_NAMES[asa['føler']] || asa['føler'])}, nu ${fmt(asa['føler_temp'], 1)} °C): laveste trin ligger ${fmt(asa.laveste_under_føleren, 1)} °C under den – dér kører varmepumpen på sin laveste effekt uden selv at stoppe – og setpunkterne følger føleren, så et trin er et bestemt arbejde for varmepumpen. Tallet i parentes er trinnets afstand til føleren. ${num(asa.laveste) !== null ? `Laveste setpunkt: ${fmt(asa.laveste, 1)} °C – der skal mindst være så varmt ved enheden, som rummene skal holde; ↑ = trinnets eget setpunkt ligger lavere og holdes dér. ` : ''}Højeste setpunkt: ${fmt(asa.top, 1)} °C. ` : ''}<b>Op</b>, når et rum er under sit gulv: først blæseren et trin op; fra højeste blæser den næste temperatur – stadig på højeste blæser. <b>Ned</b>, når alle rum har overskud: ét trin ad gangen gennem alle blæsere på temperaturen, før temperaturen falder – så stigen finder den kombination af temperatur og blæser, der lige netop holder rummene. Et trin, der lige var for lidt, prøves først igen, når overskuddet har holdt dobbelt så længe. % = varme i rummene pr. kWh el i forhold til det bedste trin (lært af rumfølerne, efter afkøling og opdrift fra stueplanen). <b>(delt)</b> = målt på samme temperatur med en anden blæser; <b>(skøn)</b> = mellem de nærmeste lærte temperaturer. Når trinene er målt, går stigen mod det trin, der dækker planens varme for mindst el. Prioritet: <b>økonomi</b> – et trin prøves i 30 min., og der skrues kun op, når det kolde rum stiger langsommere, end planen regner med; <b>balance</b> – der skrues op, når det stiger under 0,2 °C/t; <b>komfort</b> – et trin op hvert kvarter, til rummet er over gulvet.</div>${rft}</div>`;
+        S += `<div class="b"><div class="pvh">Stigen<span class="mut sm"> · ${asa.nat ? 'nat' : 'dag'}, ${asa.min_blæser ? `blæser ${esc(asa.min_blæser)}–${esc(asa.maks_blæser || '–')}` : `maks. blæser ${esc(asa.maks_blæser || '–')}`}${asa.prioritet ? ` · ${esc(OPT_NAMES[asa.prioritet] || asa.prioritet)}` : ''} · nu trin ${cur ?? '–'}${asa.el_mål_w ? ` · planens el-mål ${fmt(asa.el_mål_w, 0)} W${asa.mål_trin != null ? ` (trin ${asa.mål_trin})` : ' (lærer stadig trinene)'}` : ''}${asa.kører_nu ? ` · kører ${esc(String(asa.kører_nu).replace(/ \+(-?)(\d+)\.(\d)$/, (m, ng, i1, d1) => ` ${ng ? '−' : '+'}${i1},${d1}`))}` : ''}${asa.afrimninger_24t ? ` · ${asa.afrimninger_24t} afrimning${asa.afrimninger_24t === 1 ? '' : 'er'} det seneste døgn${asa.seneste_afrimning ? ` (seneste ${when(asa.seneste_afrimning)})` : ''}` : ''}</span></div>`
+          + `<div class="sm" style="margin-bottom:4px">${esc(da(asa.grund || ''))}${asa.styrer ? '' : ' <span class="mut">(anbefaling – Varmemodel styrer ikke)</span>'}</div><div class="trs" data-e="${esc(ase)}">${tr}</div><div class="sm mut" style="margin-top:4px"><b style="color:var(--info-color,#3b82c4)">Fyldt blå</b> = trinnet nu · <b>stiplet ramme</b> = planens mål-trin · <span style="color:#f2711c">orange bjælke</span> = lært forbrug (W) · ✕ = var ikke nok for lidt siden</div>${how(`stHow-${s.id}`, 'Sådan virker stigen', `${asa['føler'] ? `Temperaturerne måles fra føleren ved enheden (${esc(OPT_NAMES[asa['føler']] || asa['føler'])}, nu ${fmt(asa['føler_temp'], 1)} °C): laveste trin ligger ${fmt(asa.laveste_under_føleren, 1)} °C under den – dér kører varmepumpen på sin laveste effekt uden selv at stoppe – og setpunkterne følger føleren, så et trin er et bestemt arbejde for varmepumpen. Tallet i parentes er trinnets afstand til føleren. ${num(asa.laveste) !== null ? `Laveste setpunkt: ${fmt(asa.laveste, 1)} °C – der skal mindst være så varmt ved enheden, som rummene skal holde; ↑ = trinnets eget setpunkt ligger lavere og holdes dér. ` : ''}Højeste setpunkt: ${fmt(asa.top, 1)} °C. ` : ''}<b>Op</b>, når et rum er under sit gulv: først blæseren et trin op; fra højeste blæser den næste temperatur – stadig på højeste blæser. <b>Ned</b>, når alle rum har overskud: ét trin ad gangen gennem alle blæsere på temperaturen, før temperaturen falder – så stigen finder den kombination af temperatur og blæser, der lige netop holder rummene. Et trin, der lige var for lidt, prøves først igen, når overskuddet har holdt dobbelt så længe. % = varme i rummene pr. kWh el i forhold til det bedste trin (lært af rumfølerne, efter afkøling og opdrift fra stueplanen). <b>(delt)</b> = målt på samme temperatur med en anden blæser; <b>(skøn)</b> = mellem de nærmeste lærte temperaturer. Når trinene er målt, går stigen mod det trin, der dækker planens varme for mindst el. Prioritet: <b>økonomi</b> – et trin prøves i 30 min., og der skrues kun op, når det kolde rum stiger langsommere, end planen regner med; <b>balance</b> – der skrues op, når det stiger under 0,2 °C/t; <b>komfort</b> – et trin op hvert kvarter, til rummet er over gulvet.`)}${rft}</div>`;
       }
       L += settingsPanel(h, s);
       const R = `<div class="sm" style="margin-bottom:6px">${(c.hours || [0, 3, 6, 12]).map((x) => `<span class="pill${x === k ? ' on' : ''}" data-k="${x}">${x === 0 ? 'nu' : `om ${x} t`}</span>`).join(' ')}</div>`
@@ -1520,7 +1552,7 @@
     // Søg laveste fremløb: status i klart sprog, mål/målt/loft, graf, lært pr. udetemperatur og »Sådan virker det«
     flowPanel(h, main, vm) {
       if (!main) return '';
-      const set = iceBox(h, main, this._open && this._open.has('iceCy')) + priorityBox(h, vm, main) + priceCapBox(h, vm) + compareBox(h, main) + hotWaterBox(h, vm, main, this._open && this._open.has('vvPlan')) + settingsPanel(h, main, 'Indstillinger');
+      const set = iceBox(h, main) + priorityBox(h, vm, main) + priceCapBox(h, vm) + compareBox(h, main) + hotWaterBox(h, vm, main, this._open && this._open.has('vvPlan')) + settingsPanel(h, main, 'Indstillinger');
       const ca = at(h, main.e('command')); const fs = ca.flow_search;
       if (!fs) {
         // Planens fremløb gælder (komfort, eller ingen rum at søge efter): sig det, så boksen ikke bare mangler
@@ -1549,10 +1581,11 @@
         const komf = `${op.trin === 'comfort' ? '<b>komfort ◆</b>' : 'komfort'} målet direkte${op.fuld ? ` (alt, hvad den kan: ≈ ${fmt(op.fuld.kw, 1)} kW fra retur + ${fmt(op.fuld['løft'], 0)} °C)` : ''}`;
         const nu = op.aktiv && !fs.slukket ? ` Nu: loft ${fmt(op.loft_nu, 0)} °C mod ${fmt(op['mål'], 0)} °C${op.kw_målt != null ? `, målt ${fmt(op.kw_målt, 1)} kW` : ''}${op.trim ? ` (løftet hævet ${op.trim} °C: effekten lå under den laveste stabile)` : ''}.` : '';
         const tab = (op.tabel || []).map((r) => `<tr><td class="n">+${fmt(r[0], 0)} °C</td><td class="n"><b>${fmt(r[1], 1)} kW</b></td><td class="n mut">${r[2]}</td></tr>`).join('');
-        opBox = `<div class="sm" style="margin-top:6px"><b>Opvarmning</b> – så højt står målet over returen på vej mod planens fremløb: ${lv('economy')} · ${lv('balance')} · ${komf}.${esc(nu)}`
-          + `${op.rummene_bestemmer ? ` <span class="amber">Trinnets effekt dækker ikke husets behov nu (${fmt(op.behov_kw, 1)} kW) med margen – rummene bestemmer selv.</span>` : ''}`
-          + `<details id="fsLift"${this._open && this._open.has('fsLift') ? ' open' : ''}><summary class="sm">Lært: løft → effekt</summary><div class="wrap"><table><tr><th class="n">mål over retur</th><th class="n">varme</th><th class="n">portioner</th></tr>${tab}</table></div>`
-          + `<div class="sm mut" style="margin-top:4px">Varmepumpen regulerer selv fremløbet til målet, så løftet over returen bestemmer effekten. Median af husets egne 5-minutters portioner i stabil drift${op['lært'] ? `, lært ${esc(when(op['lært']))}` : ''}. Økonomi: løftet, der giver 15 % over den laveste effekt, varmepumpen holder stabilt – lavere taber den, højere koster mere pr. kWh varme og giver flere afrimninger. Balance: midt imellem det og dens største effekt. Fremløbet følger returen op, til planens mål er nået; opstartsløft og stopværn gælder stadig.</div></details></div>`;
+        const cv = (op.valg || {})[op.trin];
+        const head = `Opvarmning efter prioritet: ${OPT_NAMES[op.trin] || op.trin} – ${cv ? `retur + ${fmt(cv['løft'], 0)} °C ≈ ${fmt(cv.kw, 1)} kW` : 'målet direkte'}`;
+        opBox = (op.rummene_bestemmer ? `<div class="sm amber" style="margin-top:6px">Trinnets effekt dækker ikke husets behov nu (${fmt(op.behov_kw, 1)} kW) med margen – rummene bestemmer selv.</div>` : '')
+          + `<details id="fsLift"><summary class="sm">${esc(head)}</summary><div class="sm" style="margin-top:4px">Så højt står målet over returen på vej mod planens fremløb: ${lv('economy')} · ${lv('balance')} · ${komf}.${esc(nu)}</div><div class="wrap"><table><tr><th class="n">mål over retur</th><th class="n">varme</th><th class="n">portioner</th></tr>${tab}</table></div>`
+          + `<div class="sm mut" style="margin-top:4px">Varmepumpen regulerer selv fremløbet til målet, så løftet over returen bestemmer effekten. Median af husets egne 5-minutters portioner i stabil drift${op['lært'] ? `, lært ${esc(when(op['lært']))}` : ''}. Økonomi: løftet, der giver 15 % over den laveste effekt, varmepumpen holder stabilt – lavere taber den, højere koster mere pr. kWh varme og giver flere afrimninger. Balance: midt imellem det og dens største effekt. Fremløbet følger returen op, til planens mål er nået; opstartsløft og stopværn gælder stadig.</div></details>`;
       }
       const pend = !fs.slukket && inVp != null && want != null && Math.abs(want - inVp) >= 1;
       // Gulvenes neutrale retur: returen ved fordeleren, når gulvkredsen cirkulerer uden varme – bunden for målet er den + 3 °C
@@ -1568,8 +1601,8 @@
         + `${nrBox}</div>`;
       const lært = Object.entries(fs.lært || {}).sort((a, b) => +a[0] - +b[0]).map(([k, v]) => `<tr><td>${String(+k).replace('-', '−')}…${String(+k + 5).replace('-', '−')} °C ude</td><td class="n"><b>${fmt(v, 0)} °C</b></td></tr>`).join('');
       const box = `<div class="b"><div class="pvh">Fremløb · søg laveste ${chip}</div>`
-        + `<div style="margin:4px 0 6px;font-size:14px">${esc(fs.tekst || '')}</div>` + nums + this.flowChart(h, main, fs, f) + opBox
-        + `<div class="sm" style="margin-top:6px"><b>Lært laveste fremløb</b> ${lært ? `<div class="wrap"><table>${lært}</table></div>` : '<span class="mut">– endnu intet (læres, når målet har holdt alle rum over gulvet i 3 timer)</span>'}</div>`
+        + `<div style="margin:4px 0 6px;font-size:14px">${esc(da(fs.tekst || ''))}</div>` + nums + this.flowChart(h, main, fs, f) + opBox
+        + (lært ? `<div class="sm" style="margin-top:6px"><b>Lært laveste fremløb</b><div class="wrap"><table>${lært}</table></div></div>` : '<div class="sm mut" style="margin-top:6px">Lært laveste fremløb: endnu intet.</div>')
         + `<details id="fsHow"${this._open && this._open.has('fsHow') ? ' open' : ''}><summary class="sm">Sådan virker det</summary><div class="sm mut" style="margin-top:4px">`
         + `På økonomi og balance starter varmepumpen ved retur + 3 °C og holder målet lavt (på komfort skrives planens fremløb direkte, og søgningen er slået fra). Planen regner med samme mål, så forudsigelser og »ventet« passer med det, der kører, og den lægger flere timer med lavt fremløb.<br>`
         + `<b>Varmemodel bestemmer start og stop</b> – varmepumpens egen termostat skal ikke nå at stoppe kompressoren (start/stop slider):<br>`
@@ -1584,6 +1617,7 @@
         + `• bund: målet går aldrig under gulvenes neutrale retur + 3 °C. Den neutrale retur er fordelerens retur, når gulvkredsen har cirkuleret mindst 10 min. uden at få varme (kompressoren står eller laver varmt vand) og ind og retur ligger inden for 0,3 °C – så er det gulvenes egen varme, der kommer tilbage. Under den køler vandet gulvene i stedet for at varme dem. Starten regnes også fra den, ikke fra varmepumpens egen føler, der efter stilstand viser vandet, der har stået koldt i udedelen<br>`
         + `• under drift følger bunden gulvene op: mindst fordelerens retur lige nu + 1 °C; ved næste måling af den neutrale retur kan den falde igen<br>`
         + `• +1 °C, når fordelerens ind − retur er under 0,3 °C i 20 min. under drift: gulvkredsen får næsten ingen varme – højst 3 °C i alt. Varer det en time (eller står gulvkredsens pumpe, mens kompressoren kører), kommer der en besked: så er det pumpen eller en ventil, ikke fremløbet<br>`
+        + `• det laveste fremløb pr. udetemperatur læres, når målet har holdt alle rum over gulvet i 3 timer<br>`
         + `• rummet, der bestemmer, er markeret med ◆ i rumlisten; pilen viser rummets tendens.</div></details></div>`;
       return `<div class="pv2">${box}${set}</div>`;
     }
