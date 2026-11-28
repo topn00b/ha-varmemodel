@@ -705,7 +705,7 @@ class VarmemodelCoordinator:
             self.dhw[s.sid] = {**(self.dhw.get(s.sid) or {}), "tank": None, "updated": now}
             return
         model = TankModel.from_dict(st.get("model"))
-        t_min, t_normal, t_high, t_bath = (self.setting(k) for k in ("dhw_min", "dhw_normal", "dhw_high", "dhw_bath"))
+        t_min, t_normal, t_high = (self.setting(k) for k in ("dhw_min", "dhw_normal", "dhw_high"))
         boost_st = self.hass.states.get(s.eid(CONF_DHW_BOOST) or "")
         boost = boost_st is not None and boost_st.state == "on"
         run_min = max(1.0, (t_normal - t_min) / model.heat) if model.heat > 0 else 30.0  # en almindelig opvarmnings længde
@@ -727,11 +727,11 @@ class VarmemodelCoordinator:
         # en opvarmning i gang regnes færdig til det mål, varmepumpen står på
         going = tg_v if (run_st is not None and run_st.state == "on" and on and tg_v is not None and tg_v > tank) else None
         plan = await self.hass.async_add_executor_job(
-            partial(plan_dhw, hrs, tank, model, t_min, t_normal, t_high, prio, boost, frac0, use, going, t_bath))
-        actual = None if on is None else ("off" if not on else "high" if tg_v is not None and tg_v >= min(t_high, t_bath) - 0.25 and min(t_high, t_bath) > t_normal else "normal")
+            partial(plan_dhw, hrs, tank, model, t_min, t_normal, t_high, prio, boost, frac0, use, going))
+        actual = None if on is None else ("off" if not on else "high" if tg_v is not None and tg_v >= t_high - 0.25 and t_high > t_normal else "normal")
         ctl = self.dhw_control(s)
         self.dhw[s.sid] = {"plan": plan, "tank": tank, "model": st.get("model"), "learned": bool(model.hours or model.runs),
-                           "limits": {"min": t_min, "normal": t_normal, "high": t_high, "bath": t_bath}, "boost": boost, "priority": prio,
+                           "limits": {"min": t_min, "normal": t_normal, "high": t_high}, "boost": boost, "priority": prio,
                            "running": going is not None,
                            "use": plan.get("use"), "use_set": use is not None, "control": ctl,
                            "actual": {"state": actual, "target": tg_v}, "agree": None if actual is None else actual == plan["state"],

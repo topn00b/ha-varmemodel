@@ -326,10 +326,7 @@
         "name": "Hot water: normal"
       },
       "dhw_high": {
-        "name": "Hot water: before long blocks"
-      },
-      "dhw_bath": {
-        "name": "Hot water: bath now"
+        "name": "Hot water: high"
       }
     },
     "binary_sensor": {

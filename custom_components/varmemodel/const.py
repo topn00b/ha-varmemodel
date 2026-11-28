@@ -178,8 +178,7 @@ SETTINGS = (
 DHW_SETTINGS = (
     ("dhw_min", 25, 55, 0.5, "°C", 40.0),  # mindst: så varm skal tanken være, når en time begynder
     ("dhw_normal", 30, 60, 0.5, "°C", 45.0),  # normalt: målet for en almindelig opvarmning
-    ("dhw_high", 35, 65, 0.5, "°C", 50.0),  # højt: opfyldning før en lang blokering – komfort, kun på prioritet komfort
-    ("dhw_bath", 35, 65, 0.5, "°C", 50.0),  # bad nu: et behov – bruges altid, når der trykkes, uanset prioritet
+    ("dhw_high", 35, 65, 0.5, "°C", 50.0),  # højt: »bad nu« (altid) og opfyldning før en lang blokering (ikke på økonomi)
 )
 
 # Luft-luft-styring (pr. varmekilde, kun når der er en klimaentitet): tal, valg, tider og kontakten

@@ -2127,7 +2127,7 @@ async def test_hot_water_plan_is_a_recommendation(ha: HomeAssistant) -> None:
     assert a["tank_model"]["opvarmning_grader_pr_min"] == 0.3 and a["tank_model"]["lært_af_timer"] == 0  # endnu intet lært: standardmodellen
     assert a["næste_opvarmning"] and a["næste_opvarmning"]["mål"] in (45.0, 50.0) and a["timer_under_mindst"] == 0
     nums = {x.entity_id.split(".")[1].split("_", 1)[1]: x.state for x in ha.states.async_all("number") if "hot_water" in x.entity_id}
-    assert len(nums) == 4  # mindst, normalt, før lange blokeringer, bad nu
+    assert len(nums) == 3
     # kold tank: varm nu – varmepumpen står stadig på fra, så de er uenige
     ha.states.async_set("sensor.tank", "36.0", {"state_class": "measurement", "unit_of_measurement": "°C"})
     await c.async_replan()
@@ -2228,8 +2228,8 @@ async def test_hot_water_control_writes_the_plan(ha: HomeAssistant) -> None:
     await c.async_replan()
     await ha.async_block_till_done()
     assert not calls
-    # »bad nu« gælder også i en blokering: sin egen temperatur – men kun så højt, som varmepumpen tager imod (55), og kun én gang
-    c.settings["dhw_bath"] = c.settings["dhw_high"] = 60.0
+    # »bad nu« gælder også i en blokering: højt – men kun så højt, som varmepumpen tager imod (55), og kun én gang
+    c.settings["dhw_high"] = 60.0
     ha.states.async_set("input_boolean.bad", "on", {})
     await ha.async_block_till_done()
     await c.async_replan()
@@ -2296,11 +2296,14 @@ async def test_air_priority_min_fan_and_shared_steps(ha: HomeAssistant) -> None:
     old = er.async_get(ha).async_get_or_create("select", DOMAIN, f"{e.entry_id}_{air}_air_start", config_entry=e, suggested_object_id="ll_start_up")
     # … og tallet »Maks. fremløb over det lærte«, som også er fjernet i 0.29 (planen hæver selv efter prioriteten)
     old_fm = er.async_get(ha).async_get_or_create("number", DOMAIN, f"{e.entry_id}_flow_margin", config_entry=e, suggested_object_id="hus_flow_margin")
+    # … og 0.36.0's eget »bad nu«-tal (0.36.1: »bad nu« og »før lange blokeringer« deler igen »højt«)
+    old_bath = er.async_get(ha).async_get_or_create("number", DOMAIN, f"{e.entry_id}_dhw_bath", config_entry=e, suggested_object_id="hus_hot_water_bath_now")
     for svc in ("set_hvac_mode", "set_fan_mode", "set_temperature", "set_preset_mode"):
         ha.services.async_register("climate", svc, lambda call: None)
     assert await ha.config_entries.async_setup(e.entry_id)
     await ha.async_block_till_done()
     assert er.async_get(ha).async_get(old.entity_id) is None and er.async_get(ha).async_get(old_fm.entity_id) is None
+    assert er.async_get(ha).async_get(old_bath.entity_id) is None
     assert not any("flow_margin" in x.unique_id or "above_the_learned" in x.entity_id for x in er.async_entries_for_config_entry(er.async_get(ha), e.entry_id))
     c = e.runtime_data
     s = c.sources[air]

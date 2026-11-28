@@ -326,10 +326,7 @@
         "name": "Varmt vand: normalt"
       },
       "dhw_high": {
-        "name": "Varmt vand: før lange blokeringer"
-      },
-      "dhw_bath": {
-        "name": "Varmt vand: bad nu"
+        "name": "Varmt vand: højt (bad nu, før lange blokeringer)"
       }
     },
     "binary_sensor": {
