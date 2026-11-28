@@ -119,6 +119,7 @@ from .const import (
     NEUTRAL_BAND_K,
     NEUTRAL_MAX_AGE,
     NEUTRAL_SETTLE_S,
+    LIVE_RETURN_K,
     NODELTA_K,
     NODELTA_S,
     APPR_EVAL_S,
@@ -3207,7 +3208,13 @@ class VarmemodelCoordinator:
             if not lg or now - lg[-1][0] >= 900:
                 lg.append([round(now), round(ret, 1)])
                 hs["neutral_log"] = lg[-96:]
-        if comp_on and not dhw_on and not df_on and now - comp.last_changed.timestamp() >= START_PHASE_S and sup - ret < NODELTA_K:
+        steady = comp_on and not dhw_on and not df_on and now - comp.last_changed.timestamp() >= START_PHASE_S
+        if steady:
+            # Under stabil drift: fordelerens retur lige nu – bunden følger gulvene op, mens de varmes
+            hs["loop_live"] = {"retur": round(ret, 2), "t": round(now)}
+        else:
+            hs.pop("loop_live", None)
+        if steady and sup - ret < NODELTA_K:
             hs.setdefault("nodelta_since", now)
             hs["nodelta_k"] = round(sup - ret, 2)
         else:
@@ -3221,10 +3228,27 @@ class VarmemodelCoordinator:
             return None
         return float(n["v"])
 
-    def _neutral_floor(self, hs: dict[str, Any]) -> float | None:
-        """Søgningens bund: gulvenes neutrale retur + løftet (SOFT_OVER_RETURN_K) – under det køler vandet gulvene."""
-        n = self._neutral(hs)
-        return None if n is None else float(round(n + SOFT_OVER_RETURN_K))
+    def _neutral_floor(self, hs: dict[str, Any], now: float | None = None) -> float | None:
+        """Søgningens bund: gulvenes neutrale retur + løftet (SOFT_OVER_RETURN_K) – under det køler vandet gulvene. Under
+        stabil drift desuden mindst fordelerens retur lige nu + LIVE_RETURN_K: bunden følger gulvene op, mens de varmes, og
+        ned igen ved næste måling af den neutrale retur."""
+        now = now or time.time()
+        vals = []
+        if (n := self._neutral(hs, now)) is not None:
+            vals.append(n + SOFT_OVER_RETURN_K)
+        live = hs.get("loop_live") or {}
+        if live.get("retur") is not None and now - (_num(live.get("t")) or 0) <= 1800:
+            vals.append(float(live["retur"]) + LIVE_RETURN_K)
+        return float(round(max(vals))) if vals else None
+
+    def _floor_source(self, hs: dict[str, Any]) -> str | None:
+        """Hvad bunden kommer fra lige nu (til visning)."""
+        n, live = self._neutral(hs), hs.get("loop_live") or {}
+        a = n + SOFT_OVER_RETURN_K if n is not None else None
+        b = float(live["retur"]) + LIVE_RETURN_K if live.get("retur") is not None and time.time() - (_num(live.get("t")) or 0) <= 1800 else None
+        if a is None and b is None:
+            return None
+        return "fordelerens retur nu + 1 °C" if b is not None and (a is None or b > a) else "neutral retur + 3 °C"
 
     def _ret_start(self, s: SourceState, hs: dict[str, Any]) -> float | None:
         """Returen, en start regnes fra: varmepumpens retur – men aldrig under gulvenes neutrale retur. Efter stilstand har
@@ -3518,7 +3542,7 @@ class VarmemodelCoordinator:
         if bund is not None and low + step < bund - 0.05:
             # Under gulvenes neutrale retur + løftet køler vandet gulvene i stedet for at varme dem: målet løftes straks dertil
             step, status = bund - low, "hæver"
-            why = f"under gulvenes neutrale retur ({_k_txt(self._neutral(hs))} °C) + {SOFT_OVER_RETURN_K:.0f} °C"
+            why = f"under bunden {_k_txt(bund)} °C ({self._floor_source(hs)}) – lavere køler vandet gulvene"
         new = min(max(low + step, SOFT_FLOOR, bund if bund is not None else SOFT_FLOOR), plan)
         hs["low_step"] = 0.0
         if step and new != low:
@@ -3656,7 +3680,7 @@ class VarmemodelCoordinator:
         nr = self._neutral(hs, now)
         bund = self._neutral_floor(hs)
         if bund is not None and low is not None and not off and low <= bund + 0.05 and not (k or ap_on or g):
-            text = f"{text} Målet står ved bunden: gulvenes neutrale retur {_k_txt(nr)} °C + {SOFT_OVER_RETURN_K:.0f} °C."
+            text = f"{text} Målet står ved bunden ({self._floor_source(hs)})."
         loop = hs.get("loop") or {}
         nd = _num(hs.get("nodelta_since"))
         neutral_view = {"v": nr, "målt": _ts_local_iso(nr_raw["t"]) if nr_raw.get("t") else None,
@@ -3664,7 +3688,7 @@ class VarmemodelCoordinator:
                         "for_gammel": nr is None and nr_raw.get("v") is not None, "seneste": nr_raw.get("v"),
                         "log": (hs.get("neutral_log") or [])[-48:]} if (s.eid(CONF_LOOP_SUPPLY) and s.eid(CONF_LOOP_RETURN)) else None
         return {
-            "neutral_retur": neutral_view, "bund": bund,
+            "neutral_retur": neutral_view, "bund": bund, "bund_fra": self._floor_source(hs),
             "fordeler": ({"ind": loop.get("ind"), "retur": loop.get("retur"),
                           "forskel": round(loop["ind"] - loop["retur"], 2) if loop.get("ind") is not None and loop.get("retur") is not None else None,
                           "uden_varme_min": round((now - nd) / 60) if nd is not None else None} if loop else None),

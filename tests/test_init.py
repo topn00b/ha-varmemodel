@@ -917,13 +917,31 @@ async def test_neutral_return_sets_the_floor_of_the_search(ha: HomeAssistant) ->
     assert await c._low_flow(s, hs, 35.0) == 26.0
     # Et gammelt mål under bunden løftes straks
     hs["low"], hs["low_t"] = 21.0, time.time()
-    assert await c._low_flow(s, hs, 35.0) == 26.0 and "neutrale retur" in hs["low_why"]
+    assert await c._low_flow(s, hs, 35.0) == 26.0 and "bunden" in hs["low_why"]
     # Ind og retur langt fra hinanden (bufferen varmer gulvene): ingen ny måling
     ha.states.async_set("sensor.fordeler_ind", "33.5")
     c._neutral_sample(s, hs, now + 2000)  # noqa: SLF001
     assert hs["neutral"]["t"] == round(now + 700)
     v = c.flow_search(s)
     assert v["bund"] == 26.0 and v["neutral_retur"]["v"] == 22.8 and v["fordeler"]["forskel"] == 10.7
+
+
+async def test_floor_follows_live_return_while_heating(ha: HomeAssistant) -> None:
+    """Under stabil drift følger bunden fordelerens retur lige nu (+1 °C) op, når den er over neutral retur + 3."""
+    ha.states.async_set("binary_sensor.komp", "on")
+    ha.states.async_set("sensor.fordeler_ind", "29.5")
+    ha.states.async_set("sensor.fordeler_retur", "27.2")
+    c, s = await _lv_entry(ha, extra_source={"compressor": "binary_sensor.komp", "loop_supply_temp": "sensor.fordeler_ind",
+                                             "loop_return_temp": "sensor.fordeler_retur"})
+    hs = c.air.setdefault(f"hydro:{s.sid}", {})
+    hs["neutral"] = {"v": 22.8, "t": round(time.time()), "via": "slukket"}
+    assert c._neutral_floor(hs) == 26.0  # noqa: SLF001 – kun den målte neutrale retur + 3
+    c._neutral_sample(s, hs, time.time() + 1300)  # noqa: SLF001 – kompressoren har kørt længe nok
+    assert c._neutral_floor(hs) == 28.0  # noqa: SLF001 – fordelerens retur 27,2 + 1 → 28
+    assert c._floor_source(hs) == "fordelerens retur nu + 1 °C"  # noqa: SLF001
+    ha.states.async_set("binary_sensor.komp", "off")
+    c._neutral_sample(s, hs, time.time() + 1400)  # noqa: SLF001 – ikke længere drift: kun den målte
+    assert c._neutral_floor(hs) == 26.0  # noqa: SLF001
 
 
 async def test_no_heat_to_floor_loop_raises_the_target(ha: HomeAssistant) -> None:

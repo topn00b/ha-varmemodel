@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.35.1';
+  const VERSION = '0.35.2';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -1510,7 +1510,7 @@
       let fp = ''; for (const x of fut) if (x.v !== null && x.t + 3600000 > now) fp += `<line x1="${X(Math.max(x.t, now))}" x2="${X(x.t + 3600000)}" y1="${Y(x.v)}" y2="${Y(x.v)}" stroke="var(--secondary-text-color,#999)" stroke-width="2.2" stroke-dasharray="4 3"/>`;
       g += fp;
       // Bunden: gulvenes neutrale retur + løftet – søgningen går aldrig under den (under den køler vandet gulvene)
-      if (fs.bund != null) g += `<line x1="${L}" x2="${W - R}" y1="${Y(fs.bund)}" y2="${Y(fs.bund)}" stroke="#2e9e5b" stroke-width="1" stroke-dasharray="4 3"/><text x="${L + 4}" y="${Y(fs.bund) + 11}" class="ax" style="fill:#2e9e5b">bund ${fmt(fs.bund, 0)} (gulve ${fmt((fs.neutral_retur || {}).v, 1)} + 3)</text>`;
+      if (fs.bund != null) g += `<line x1="${L}" x2="${W - R}" y1="${Y(fs.bund)}" y2="${Y(fs.bund)}" stroke="#2e9e5b" stroke-width="1" stroke-dasharray="4 3"/><text x="${L + 4}" y="${Y(fs.bund) + 11}" class="ax" style="fill:#2e9e5b">bund ${fmt(fs.bund, 0)} (${esc(fs.bund_fra || '')})</text>`;
       if (fs.loft != null) g += `<line x1="${L}" x2="${W - R}" y1="${Y(fs.loft)}" y2="${Y(fs.loft)}" stroke="var(--secondary-text-color,#999)" stroke-width="1" stroke-dasharray="1 3"/><text x="${W - R - 2}" y="${Y(fs.loft) - 3}" text-anchor="end" class="ax">loft ${fmt(fs.loft, 0)}</text>`;
       g += `<line x1="${X(now)}" x2="${X(now)}" y1="${T}" y2="${H - B}" stroke="var(--primary-text-color,#ddd)" stroke-width="1" stroke-dasharray="2 2"/><text x="${X(now) + 3}" y="${T + 10}" class="ax">nu</text>`;
       const loading = !Object.keys(hist).length;
@@ -1550,7 +1550,7 @@
       const pend = !fs.slukket && inVp != null && want != null && Math.abs(want - inVp) >= 1;
       // Gulvenes neutrale retur: returen ved fordeleren, når gulvkredsen cirkulerer uden varme – bunden for målet er den + 3 °C
       const nr = fs.neutral_retur, fd = fs.fordeler;
-      const nrSub = nr ? (nr.v != null ? `bund ${fmt(fs.bund, 0)} °C · målt ${esc(when(nr['målt']))}${nr.via ? ' (' + esc(nr.via) + ')' : ''}`
+      const nrSub = nr ? (nr.v != null ? `bund ${fmt(fs.bund, 0)} °C${fs.bund_fra ? ' = ' + esc(fs.bund_fra) : ''} · målt ${esc(when(nr['målt']))}${nr.via ? ' (' + esc(nr.via) + ')' : ''}`
         : nr.for_gammel ? `seneste ${fmt(nr.seneste, 1)} °C er over et døgn gammel – venter på en ny måling` : 'måles, når gulvkredsen har cirkuleret 10 min. uden varme') : '';
       const fdTxt = fd && fd.ind != null ? `<br>fordeler ind / retur ${fmt(fd.ind, 1)} / ${fmt(fd.retur, 1)} °C${fd.uden_varme_min != null ? ` · <span class="amber">næsten ingen varme til gulvene i ${fd.uden_varme_min} min.</span>` : ''}` : '';
       const nrBox = nr ? n3('Gulvenes neutrale retur', `${nr.v != null ? fmt(nr.v, 1) : '–'} °C`, nrSub + fdTxt) : '';
@@ -1575,6 +1575,7 @@
         + `• forvarmning: kan flere timer ved søgningens mål ikke holde rummene gennem en blokering, hæver planen fremløbet – vist som »forvarmer«. Op til loftet på alle trin; derover afgør »Prioritet«, hvor meget af det opnåelige der købes (højst det fremløb, varmepumpens største effekt giver)<br>`
         + `• søgningen går aldrig over loftet: det fremløb, huset selv brugte ved udetemperaturen. Planen hæver selv over det efter »Prioritet«, når det hjælper rummene. Timer, hvor Varmemodel selv satte fremløbet, tæller ikke med i det lærte – ellers ville loftet lære af sig selv og falde. Beder et rum om mere, mens målet står ved loftet, vises »ved loftet«<br>`
         + `• bund: målet går aldrig under gulvenes neutrale retur + 3 °C. Den neutrale retur er fordelerens retur, når gulvkredsen har cirkuleret mindst 10 min. uden at få varme (kompressoren står eller laver varmt vand) og ind og retur ligger inden for 0,3 °C – så er det gulvenes egen varme, der kommer tilbage. Under den køler vandet gulvene i stedet for at varme dem. Starten regnes også fra den, ikke fra varmepumpens egen føler, der efter stilstand viser vandet, der har stået koldt i udedelen<br>`
+        + `• under drift følger bunden gulvene op: mindst fordelerens retur lige nu + 1 °C; ved næste måling af den neutrale retur kan den falde igen<br>`
         + `• +1 °C, når fordelerens ind − retur er under 0,3 °C i 20 min. under drift: gulvkredsen får næsten ingen varme<br>`
         + `• rummet, der bestemmer, er markeret med ◆ i rumlisten; pilen viser rummets tendens.</div></details></div>`;
       return `<div class="pv2">${box}${set}</div>`;

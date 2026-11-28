@@ -226,6 +226,7 @@ SOFT_FLOOR = 20.0  # og aldrig under dette fremløb
 NEUTRAL_SETTLE_S = 600  # gulvkredsen skal have cirkuleret så længe uden varme, før returen er gulvenes egen
 NEUTRAL_BAND_K = 0.3  # fordelerens ind og retur skal ligge så tæt (vandet hverken giver eller tager varme)
 NEUTRAL_MAX_AGE = 24 * 3600  # så længe bruges den seneste gode måling
+LIVE_RETURN_K = 1.0  # under drift: målet mindst fordelerens retur lige nu + så meget (bunden følger gulvene op, mens de varmes)
 NODELTA_K = 0.3  # under drift: fordelerens ind − retur under dette …
 NODELTA_S = 1200  # … så længe = gulvkredsen får næsten ingen varme – målet hæves 1 °C
 SOFT_EVAL_S = 5400  # hver start vurderes over de første 90 min.  # højst så mange tænd/sluk pr. døgn (sluk i blokerede timer går altid igennem)  # højst så mange skrivninger af fremløbsmålet pr. døgn  # »jeg fryser« for luft-luft: øverste trin (powerful), også i blokerede timer, i højst »jeg fryser gælder højst« timer
