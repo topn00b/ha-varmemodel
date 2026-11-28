@@ -311,11 +311,6 @@ def make_plan(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom], 
     return best
 
 
-def _under(p: Plan) -> dict[str, float]:
-    """Hvert rums største manko under grænsen (°C)."""
-    return {x["rum"]: float(x["under"]) for x in p.problems}
-
-
 def _short(plans: list[Plan]) -> tuple[list[str], list[dict[str, float]], list[dict[str, float]], dict[str, int]]:
     """Rummenes manko i hver plan: navne, største manko, gennemsnitlig manko og timerne, gennemsnittet er taget over.
 

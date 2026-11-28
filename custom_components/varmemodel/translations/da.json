@@ -270,15 +270,6 @@
       "air_sp_top": {
         "name": "Højeste setpunkt"
       },
-      "soft_start": {
-        "name": "Fremløb efter start",
-        "state": {
-          "fra": "fra",
-          "til": "til",
-          "test": "test (hver anden start)",
-          "lavest": "søg laveste fremløb"
-        }
-      },
       "dhw_priority": {
         "name": "Varmt vand prioritet",
         "state": {

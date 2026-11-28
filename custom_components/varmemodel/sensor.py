@@ -683,9 +683,8 @@ class CommandSensor(SourceEntity, SensorEntity):
         return {
             # Vandbåren: fremløbsmålet. Luft-luft: setpunkt.
             "flow_setpoint": c.get("flow") if self.src.kind == SOURCE_HYDRONIC else None,
-            # Blød start: det fremløb, der faktisk er skrevet nu (planens mål nås med +2 °C pr. kvarter)
-            "soft_start_flow": (self.coordinator.air.get(f"hydro:{self.src.sid}") or {}).get("soft_now")
-            if self.src.kind == SOURCE_HYDRONIC else None,
+            # Fremløbet efter start følger husets prioritet: »lavest« (økonomi og balance søger det laveste fremløb) eller »plan«
+            "flow_mode": self.coordinator.flow_mode(self.src) if self.src.kind == SOURCE_HYDRONIC else None,
             # Søg laveste fremløb: mål, plan, status, grund, rummenes margen/tendens, lært pr. ude-bånd og log
             "flow_search": self.coordinator.flow_search(self.src) if self.src.kind == SOURCE_HYDRONIC else None,
             # Kompressoren kører siden (fra historikken, så en genstart ikke nulstiller »stabil drift«)

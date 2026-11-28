@@ -15,7 +15,6 @@ from dataclasses import asdict, dataclass, field
 from statistics import median
 from typing import Any
 
-DHW_STATES = ("off", "normal", "high")
 GRID = 0.1  # °C: planens opløsning for tanktemperaturen (følerens)
 USE_MIN = 0.1  # °C: en time på døgnet, hvor forbruget i gennemsnit tager mindst så meget (følerens opløsning), er brugstid
 LOSS_WIN, LOSS_MIN = 6, 4  # timer: vinduet, tabet i ro måles over, og det korteste rolige stræk, der tæller

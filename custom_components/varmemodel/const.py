@@ -150,7 +150,6 @@ CONF_BOOST_HOURS = "boost_hours"
 CONF_RED_ALLOWANCE = "red_allowance"
 CONF_ECONOMY = "economy"
 CONF_COLD_CAUTION = "cold_caution"
-CONF_PRELOAD = "preload"
 PRIORITY = "priority"  # husets prioritet: økonomi – balance – komfort (valg-entitet; trinnene står i planner.PRIORITIES)
 PRIORITY_DEFAULT = "balance"
 CONF_MEASURES_CALENDAR = "measures_calendar"
@@ -216,10 +215,11 @@ CONF_ONOFF_TARGET = "onoff_target"  # vandbåren: entiteten Varmemodel tænder (
 CONF_ONOFF_FALLBACK = "onoff_fallback"  # vandbåren: reserve for tænd/sluk (fx producentens sky, når den primære er lokal – eller omvendt)
 HYDRO_SWITCH = "hydro_control"  # vandbåren: Varmemodel styrer tænd/sluk og fremløb
 HYDRO_MAX_FLIPS = 10
-SOFT_START = "soft_start"  # vandbåren: blød start – fremløbsmålet løftes gradvist efter tænding (fra / til / test)
-SOFT_OPTIONS = ("fra", "til", "test", "lavest")  # lavest: start lavt og søg det laveste fremløb, der holder rummene over gulvet
-SOFT_STEP_K = 2.0  # fremløbet hæves så meget pr. kvarter under blød start
-SOFT_OVER_RETURN_K = 3.0  # blød start begynder så meget over returen (brugeren: 4 var for hårdt)
+# Fremløbet efter start følger husets prioritet (0.37.0; før et eget valg »Fremløb efter start«): økonomi og balance søger det
+# laveste fremløb, der holder rummene over gulvet; komfort skriver planens fremløb direkte (coordinator.flow_mode)
+SOFT_START = "soft_start"  # det udgåede valg – navnet bruges kun til at rydde den gamle entitet og indstilling væk
+SOFT_STEP_K = 2.0  # uden kendt retur begynder søgningen 3 × så meget under loftet
+SOFT_OVER_RETURN_K = 3.0  # søgningen begynder så meget over returen (brugeren: 4 var for hårdt)
 SOFT_FLOOR = 20.0  # og aldrig under dette fremløb
 # Gulvenes neutrale retur: returen ved fordeleren, når gulvkredsen cirkulerer uden at få varme (kompressoren står eller laver
 # varmt vand) og ind og retur er ens. Søgningens mål går aldrig under den + SOFT_OVER_RETURN_K – under den køler vandet gulvene
@@ -229,7 +229,9 @@ NEUTRAL_MAX_AGE = 24 * 3600  # så længe bruges den seneste gode måling
 LIVE_RETURN_K = 1.0  # under drift: målet mindst fordelerens retur lige nu + så meget (bunden følger gulvene op, mens de varmes)
 NODELTA_K = 0.3  # under drift: fordelerens ind − retur under dette …
 NODELTA_S = 1200  # … så længe = gulvkredsen får næsten ingen varme – målet hæves 1 °C
-SOFT_EVAL_S = 5400  # hver start vurderes over de første 90 min.  # højst så mange tænd/sluk pr. døgn (sluk i blokerede timer går altid igennem)  # højst så mange skrivninger af fremløbsmålet pr. døgn  # »jeg fryser« for luft-luft: øverste trin (powerful), også i blokerede timer, i højst »jeg fryser gælder højst« timer
+NODELTA_MAX_K = 3.0  # … højst så mange grader i alt: hjælper det ikke, er det ikke fremløbet, der mangler (pumpe, ventil)
+LOOP_ALERT_S = 3600  # gulvkredsen uden varme så længe, mens varmepumpen kører: besked
+SOURCE_MISSING_S = 600  # varmekildens følere uden svar så længe: besked (fx forbindelsen til varmepumpen)
 # Opvarmningen (prioriteten bestemmer, hvor hårdt varmepumpen presses på vej mod planens fremløb – se calibration.lift_levels)
 APPR_EVAL_S = 300  # mens loftet holder fremløbet nede, følges returen så tit
 APPR_TRIM_S = 840  # effekten måles over så lang tid, før løftet rettes (og så længe mellem to rettelser)

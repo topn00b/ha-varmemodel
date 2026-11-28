@@ -114,13 +114,15 @@ from .const import (
     CONF_ONOFF_TARGET,
     HYDRO_MAX_FLIPS,
     HYDRO_SWITCH,
-    SOFT_EVAL_S,
     SOFT_FLOOR,
     NEUTRAL_BAND_K,
     NEUTRAL_MAX_AGE,
     NEUTRAL_SETTLE_S,
     LIVE_RETURN_K,
+    LOOP_ALERT_S,
     NODELTA_K,
+    NODELTA_MAX_K,
+    SOURCE_MISSING_S,
     NODELTA_S,
     APPR_EVAL_S,
     APPR_NEED,
@@ -449,12 +451,18 @@ class VarmemodelCoordinator:
         self.settings = data.get("settings", {})
         for old_key in ("flow_over_curve", "flow_margin"):  # 0.29.0: »Maks. fremløb over det lærte« er fjernet (prioriteten hæver selv)
             self.settings.pop(old_key, None)
+        for old_key in [k for k in self.settings if k.endswith(f".{SOFT_START}")]:
+            self.settings.pop(old_key, None)  # 0.37.0: »Fremløb efter start« følger prioriteten (flow_mode)
         self.plan_log = data.get("plan_log", {})
         self.fc_log = data.get("fc_log", {})
         self.yesterday = data.get("yesterday", {})
         self.measures = data.get("measures", [])
         self.commands = data.get("commands", {})
         self.air = data.get("air", {})
+        for k, v in self.air.items():
+            if k.startswith("hydro:") and isinstance(v, dict):
+                for old_key in ("starts", "last_soft", "soft", "ramp0", "soft_now"):  # 0.37.0: blød start og dens sammenligning er udgået
+                    v.pop(old_key, None)
         self.plant_week = data.get("plant_week")  # varmecentralens snit (7 døgn) – gemmes, så planen har tabet straks efter en genstart
         # Udgaven, tallene sidst blev regnet med: efter en opdatering kalibreres der ved opstart, så en rettelse i
         # kalibreringen virker med det samme og ikke først ved nattens kørsel (0.25.2 rettede det lærte fremløb kl. 06:45,
@@ -1109,6 +1117,17 @@ class VarmemodelCoordinator:
         self.settings[PRIORITY] = option
         await self._save()
         await self.async_replan()
+
+    def flow_mode(self, s: SourceState) -> str:
+        """Fremløbet efter start følger husets prioritet: økonomi og balance søger det laveste fremløb, der holder rummene
+        over gulvet (»lavest« – aldrig under gulvenes neutrale retur + løftet); komfort skriver planens fremløb direkte
+        (»plan«). Uden rum med en grænse er der intet at søge efter – så gælder planens fremløb også."""
+        if self.priority() == "comfort":
+            return "plan"
+        for r in self.rooms_cfg:
+            if self.room_source(r) is s and r["in_plan"] and (r["min_entity"] or r["min"] is not None):
+                return "lavest"
+        return "plan"
 
     def _flow_top(self, s: SourceState, model: SourceModel, target: float) -> float:
         """Det højeste fremløb, det giver mening at planlægge med: det, varmepumpens største effekt giver gennem gulvet –
@@ -1984,7 +2003,7 @@ class VarmemodelCoordinator:
                 g, _why = self._guard_value(s, hs)
                 tgt = self._target_now(s)
                 kick = g is not None and tgt is not None and g >= tgt + 1
-            if kick and self.settings.get(f"{s.sid}.{SOFT_START}", "test") == "lavest" and s.sid not in self._refresh_pending:
+            if kick and self.flow_mode(s) == "lavest" and s.sid not in self._refresh_pending:
                 self._refresh_pending.add(s.sid)
                 async_call_later(self.hass, 5, partial(self._flow_refresh, s.sid))
 
@@ -2886,17 +2905,18 @@ class VarmemodelCoordinator:
             return
         dom = eid.split(".", 1)[0]
         if dom == "climate" and st.state != "heat" and not pre_start:
-            return  # fremløbsmålet virker kun i varme-tilstand (auto følger varmepumpens egen kurve); før en blød start skrives det dog
+            return  # fremløbsmålet virker kun i varme-tilstand (auto følger varmepumpens egen kurve); før en start skrives det dog
         want = next((x["flow"] for x in hours if x.get("flow") is not None and not x.get("blocked")), None)
         cmd = self.commands.get(s.sid) or {}
         if cmd.get("flow") is not None:
             want = cmd["flow"]
         if want is None:
             return
-        # Blød start: lige efter tænding løftes målet gradvist (retur + 4 °C, mindst 20 °C, +SOFT_STEP_K pr. kvarter),
-        # så kompressoren ikke går til fuld effekt mod et koldt gulv (bedre COP, færre afrimninger i kulde)
+        # Fremløbet efter start følger husets prioritet (flow_mode): økonomi og balance søger det laveste fremløb, der holder
+        # rummene – så kompressoren ikke går til fuld effekt mod et koldt gulv (bedre COP, færre afrimninger i kulde);
+        # komfort skriver planens fremløb direkte
         hs = self.air.setdefault(f"hydro:{s.sid}", {})
-        if self.settings.get(f"{s.sid}.{SOFT_START}", "test") == "lavest" and (pre_start or st.state == "heat" or dom != "climate"):
+        if self.flow_mode(s) == "lavest" and (pre_start or st.state == "heat" or dom != "climate"):
             plan_now = want
             want = await self._low_flow(s, hs, hs.get("low_loft") or want, pre_start)
             goal = want
@@ -2934,25 +2954,18 @@ class VarmemodelCoordinator:
                     appr["v"] = max(appr["v"], want)
             if appr is not None and appr.get("aktiv"):
                 self._appr_later(s)  # returen stiger, mens gulvet varmes: følg den
-            hs["soft"] = True
-        elif hs.get("soft") and hs.get("start_t"):
-            if hs.get("ramp0") is None:
-                ret = self._ret_start(s, hs)
-                hs["ramp0"] = max((ret + SOFT_OVER_RETURN_K) if ret is not None else want - 3 * SOFT_STEP_K, SOFT_FLOOR)
-            ramp = hs["ramp0"] + SOFT_STEP_K * int((time.time() - hs["start_t"]) // 900)
-            if ramp < want:
-                want = ramp
-            else:
-                hs["soft"] = False  # blød start færdig: planens fremløb
-        if not hs.get("soft"):
-            hs["soft_now"] = None
+        elif hs.get("low") is not None or hs.get("guard") or hs.get("appr"):
+            # Planens fremløb gælder (komfort, eller ingen rum at søge efter): søgningens tilstand lægges væk, så et senere
+            # skift tilbage begynder forfra ved returen
+            if hs.get("low") is not None:
+                hs["low_last"] = hs["low"]
+            hs["low"], hs["guard"] = None, None
+            hs.pop("appr", None)
         a = st.attributes
         lo, hi = _num(a.get("min_temp", a.get("min"))), _num(a.get("max_temp", a.get("max")))
         # Entitetens trin (fx hele grader – nogle varmepumper runder ellers et halvt fremløbsmål ned); uden trin: hele grader
         stp = _num(a.get("target_temp_step", a.get("step"))) or 1.0
         want = float(min(max(round(want / stp) * stp, lo if lo is not None else 20.0), hi if hi is not None else 45.0))
-        if hs.get("soft"):
-            hs["soft_now"] = want  # det fremløb, blød start kører med nu (vises på kortet)
         cur = _num(a.get("temperature")) if dom == "climate" else _num(st.state)
         f = self.air.setdefault(f"flow:{s.sid}", {})
         day = dt_util.now().date().isoformat()
@@ -2984,6 +2997,13 @@ class VarmemodelCoordinator:
             self._flow_own(s, now)  # perioderne med Varmemodels eget fremløb føres her, så et skift på kontakten ses inden for et kvarter
         except Exception:  # noqa: BLE001 – bogføring må aldrig stoppe styringen
             _LOGGER.debug("%s: perioderne med eget fremløb kunne ikke føres", s.name, exc_info=True)
+        try:
+            hs = self.air.setdefault(f"hydro:{sid}", {})
+            self._neutral_sample(s, hs, now)
+            self._loop_watch(s, hs, now)
+            self._source_watch(s, now)
+        except Exception:  # noqa: BLE001 – en vagt må aldrig stoppe styringen
+            _LOGGER.debug("%s: vagten for gulvkreds og følere fejlede", s.name, exc_info=True)
         cur = next((x for x in hours if x.get("ts") == h0), None)
         blocked = self._blocked_now(cur, now)
         cmd = step(Command.load(self.commands.get(sid)), now, dt_util.now().date().isoformat(),
@@ -3091,18 +3111,15 @@ class VarmemodelCoordinator:
             _LOGGER.warning("%s: over %s tænd/sluk i dag – Varmemodel slukker kun ved blokering resten af døgnet", s.name,
                             HYDRO_MAX_FLIPS)
             return
-        soft, mode = False, None
         if want_on:
-            # Ny start: blød eller almindelig (test: hver anden) – vurderes efter SOFT_EVAL_S. Ved blød start skrives det lave
-            # fremløbsmål FØR tænding, så varmepumpen ikke de første minutter går mod et gammelt mål
-            mode = self.settings.get(f"{s.sid}.{SOFT_START}", "test")
-            soft = mode in ("til", "lavest") or (mode == "test" and not h.get("last_soft", False))
-            h.update(start_t=time.time(), soft=soft, ramp0=None, soft_now=None, low=None, low_t=None, start_short=0, start_ok=False)
-            if soft and s.conf.get(CONF_FLOW_TARGET):
+            # Ny start: søger kilden det laveste fremløb, skrives det lave mål FØR tænding, så varmepumpen ikke de første
+            # minutter går mod et gammelt mål
+            h.update(start_t=time.time(), low=None, low_t=None, start_short=0, start_ok=False)
+            if self.flow_mode(s) == "lavest" and s.conf.get(CONF_FLOW_TARGET):
                 try:
                     await self._flow_apply(s, hours, False, pre_start=True)
                 except Exception:  # noqa: BLE001
-                    _LOGGER.debug("Blød start: kunne ikke skrive fremløbet før tænding", exc_info=True)
+                    _LOGGER.debug("Kunne ikke skrive fremløbet før tænding", exc_info=True)
         try:
             await self.hass.services.async_call("climate", "set_hvac_mode", {"entity_id": eid, "hvac_mode": "heat" if want_on else "off"},
                                                 blocking=True)
@@ -3122,21 +3139,15 @@ class VarmemodelCoordinator:
                             _LOGGER.warning("%s: kunne ikke slukke via %s", s.name, e, exc_info=True)
             self._hydro_later(s, ONOFF_VERIFY_S)
             self._notify()
-            if want_on:
-                if mode == "test":
-                    h["last_soft"] = soft
-                h.setdefault("starts", []).append({"t": round(time.time()), "soft": soft, "lavest": mode == "lavest",
-                                                   "t_out": self._state_num(self._id(CONF_OUTDOOR))})
-                h["starts"] = h["starts"][-80:]
-            else:
+            if not want_on:
                 if h.get("low") is not None:
                     h["low_last"] = h["low"]  # næste plan og start regner med det sidste fungerende mål
-                h["start_t"], h["soft"], h["soft_now"], h["low"] = None, False, None, None
+                h["start_t"], h["low"] = None, None
                 h.pop("appr", None)
         except Exception:  # noqa: BLE001
             _LOGGER.exception("%s: kunne ikke %s varmepumpen", s.name, "tænde" if want_on else "slukke")
             if want_on:
-                h["start_t"], h["soft"], h["soft_now"] = None, False, None
+                h["start_t"] = None
             return
         if want_on and s.conf.get(CONF_FLOW_TARGET):
             # Varmepumpen går i varme-tilstand om lidt: skriv planens fremløb, så den ikke kører på et gammelt mål
@@ -3179,25 +3190,34 @@ class VarmemodelCoordinator:
     def _neutral_sample(self, s: SourceState, hs: dict[str, Any], now: float) -> None:
         """Gulvenes neutrale retur: fordelerens retur, når gulvkredsen har cirkuleret mindst NEUTRAL_SETTLE_S uden at få varme
         (kompressoren står, eller den laver varmt vand) og ind og retur ligger inden for NEUTRAL_BAND_K – så hverken giver eller
-        tager vandet varme. Under drift noteres også, hvornår gulvkredsen næsten ingen varme får (ind − retur < NODELTA_K)."""
-        sup, ret = self._state_num(s.eid(CONF_LOOP_SUPPLY)), self._state_num(s.eid(CONF_LOOP_RETURN))
-        if sup is None or ret is None:
-            hs.pop("nodelta_since", None)
-            return
-        hs["loop"] = {"ind": round(sup, 2), "retur": round(ret, 2), "t": round(now)}
-        pump_t = 0.0
-        if pe := s.eid(CONF_LOOP_PUMP):
-            ps = self.hass.states.get(pe)
-            if ps is None or ps.state != "on":
-                hs.pop("nodelta_since", None)
-                return
-            pump_t = ps.last_changed.timestamp()
+        tager vandet varme. Under stabil drift noteres også, hvornår gulvkredsen ikke får varmen: ind − retur under NODELTA_K
+        (``nodelta_since``), eller gulvkredsens pumpe står (``pumpoff_since``)."""
         comp = self.hass.states.get(s.eid(CONF_COMPRESSOR) or "")
         dhw = self.hass.states.get(s.eid(CONF_DHW) or "")
         dfs = self.hass.states.get(s.eid(CONF_DEFROST) or "")
         comp_on = comp is not None and comp.state == "on"
         dhw_on = dhw is not None and dhw.state == "on"
         df_on = dfs is not None and dfs.state == "on"
+        steady = comp_on and not dhw_on and not df_on and now - comp.last_changed.timestamp() >= START_PHASE_S
+        pump_t = 0.0
+        if pe := s.eid(CONF_LOOP_PUMP):
+            ps = self.hass.states.get(pe)
+            if ps is not None and ps.state == "off" and steady:
+                # Varmepumpen kører stabilt, men gulvkredsens pumpe står: varmen når ikke ud i gulvene
+                hs.setdefault("pumpoff_since", now)
+            else:
+                hs.pop("pumpoff_since", None)
+            if ps is None or ps.state != "on":
+                for k in ("nodelta_since", "nodelta_raised", "loop_live"):
+                    hs.pop(k, None)
+                return
+            pump_t = ps.last_changed.timestamp()
+        sup, ret = self._state_num(s.eid(CONF_LOOP_SUPPLY)), self._state_num(s.eid(CONF_LOOP_RETURN))
+        if sup is None or ret is None:
+            for k in ("nodelta_since", "nodelta_raised", "loop_live"):
+                hs.pop(k, None)
+            return
+        hs["loop"] = {"ind": round(sup, 2), "retur": round(ret, 2), "t": round(now)}
         if dhw_on:
             free_t: float | None = dhw.last_changed.timestamp()
         elif comp is not None and comp.state == "off":
@@ -3210,7 +3230,6 @@ class VarmemodelCoordinator:
             if not lg or now - lg[-1][0] >= 900:
                 lg.append([round(now), round(ret, 1)])
                 hs["neutral_log"] = lg[-96:]
-        steady = comp_on and not dhw_on and not df_on and now - comp.last_changed.timestamp() >= START_PHASE_S
         if steady:
             # Under stabil drift: fordelerens retur lige nu – bunden følger gulvene op, mens de varmes
             hs["loop_live"] = {"retur": round(ret, 2), "t": round(now)}
@@ -3221,6 +3240,59 @@ class VarmemodelCoordinator:
             hs["nodelta_k"] = round(sup - ret, 2)
         else:
             hs.pop("nodelta_since", None)
+            hs.pop("nodelta_raised", None)
+
+    def _loop_watch(self, s: SourceState, hs: dict[str, Any], now: float) -> None:
+        """Gulvkredsen får ikke varmen, mens varmepumpen kører stabilt: én besked, når det har varet LOOP_ALERT_S. Et højere
+        fremløb hjælper ikke, når vandet ikke kommer rundt – det er pumpen, en ventil eller termostaterne, der skal ses på."""
+        key = f"loop:{s.sid}"
+        nd, po = _num(hs.get("nodelta_since")), _num(hs.get("pumpoff_since"))
+        if nd is None and po is None:
+            self._drift_clear(key)
+            return
+        if po is not None and now - po >= LOOP_ALERT_S:
+            mins = round((now - po) / 60)
+            self._drift_msg(key, "Varme: gulvkredsen får ingen varme",
+                            f"{s.name} har kørt i {mins} min., men gulvkredsens pumpe står.",
+                            f"{s.name}: kompressoren har kørt i {mins} min., men gulvkredsens pumpe kører ikke – varmen når ikke ud i "
+                            "gulvene. Tjek, at mindst én kreds er åben (termostaterne), og at cirkulationspumpen kører.")
+        elif nd is not None and now - nd >= LOOP_ALERT_S:
+            mins = round((now - nd) / 60)
+            up = _num(hs.get("nodelta_raised")) or 0
+            did = (f" Varmemodel har hævet fremløbet {_k_txt(up)} °C uden virkning og hæver ikke mere af den grund." if up
+                   else "")
+            self._drift_msg(key, "Varme: gulvkredsen får ingen varme",
+                            f"{s.name} kører, men gulvkredsens fremløb er kun {_k_txt(hs.get('nodelta_k') or 0)} °C over returen.",
+                            f"{s.name}: i {mins} min. har gulvkredsens fremløb kun ligget {_k_txt(hs.get('nodelta_k') or 0)} °C over "
+                            f"returen, selv om kompressoren kører – gulvene får næsten ingen varme.{did} Tjek cirkulationspumpen "
+                            "og ventilerne ved fordeleren.")
+
+    def _source_watch(self, s: SourceState, now: float) -> None:
+        """Varmekildens følere svarer ikke (fx forbindelsen til varmepumpen): én besked, når det har varet SOURCE_MISSING_S.
+        Det er de entiteter, Varmemodel læser og skriver, mens den styrer – energimålerne bruges kun til læringen."""
+        key = f"sensors:{s.sid}"
+        if now - self._started < STARTUP_GRACE_S:
+            return
+        keys = (CONF_FLOW, CONF_RETURN, CONF_COMPRESSOR, CONF_DEFROST, CONF_DHW, CONF_DHW_TEMP, CONF_FLOW_TARGET, CONF_ONOFF_TARGET)
+        gone: dict[str, float] = {}
+        for eid in dict.fromkeys(e for k in keys if (e := s.eid(k))):
+            st = self.hass.states.get(eid)
+            if st is None:
+                gone[eid] = self._started
+            elif st.state in ("unavailable", "unknown"):
+                gone[eid] = st.last_changed.timestamp()
+        late = {e: t for e, t in gone.items() if now - t >= SOURCE_MISSING_S}
+        if not late:
+            if not gone:
+                self._drift_clear(key)  # først når alle svarer igen: et enkelt blink sender ikke en ny besked
+            return
+        since = min(late.values())
+        names = [(st.name if (st := self.hass.states.get(e)) is not None else e) for e in late]
+        self._drift_msg(key, "Varme: varmepumpens følere svarer ikke",
+                        f"{s.name}: {len(late)} {'føler' if len(late) == 1 else 'følere'} har ikke svaret siden kl. {_clock_hm(since)}.",
+                        f"{s.name}: {', '.join(names)} har ikke svaret siden kl. {_clock_hm(since)}. Varmemodel kan ikke se "
+                        "varmepumpens drift og kan ikke styre fremløbet præcist; varmepumpen kører videre på sit seneste mål. Tjek "
+                        "forbindelsen til varmepumpen (fx gatewayen eller integrationen, følerne kommer fra).")
 
     @staticmethod
     def _neutral(hs: dict[str, Any], now: float | None = None) -> float | None:
@@ -3474,6 +3546,7 @@ class VarmemodelCoordinator:
         hs["low_rooms"] = rooms
         since = now - (hs.get("low_t") or 0)
         low, step, why, status = hs["low"], 0.0, None, "holder"
+        nodelta_step = False
         win0 = max(now - 1800, (hs.get("start_t") or now) + 300)
         try:
             stops = await get_instance(self.hass).async_add_executor_job(self._comp_stops_sync, s, win0)
@@ -3535,11 +3608,14 @@ class VarmemodelCoordinator:
             status = "hæver"
             if since >= LOW_UP_HOLD:
                 step, why = 1.0, f"{x['navn']} er på vej under gulvet (om 3 t ca. {x['om_3t']:+.1f} °C)"
-        elif (nd := _num(hs.get("nodelta_since"))) is not None and now - nd >= NODELTA_S:
+        elif ((nd := _num(hs.get("nodelta_since"))) is not None and now - nd >= NODELTA_S
+              and (_num(hs.get("nodelta_raised")) or 0) < NODELTA_MAX_K):
+            # Højst NODELTA_MAX_K i alt: hjælper et højere fremløb ikke, er det ikke fremløbet, der mangler (se _loop_watch)
             status = "hæver"
             if since >= LOW_URGENT_HOLD:
                 step, why = 1.0, (f"gulvkredsen får næsten ingen varme (fordeler ind − retur {_k_txt(hs.get('nodelta_k') or 0)} °C i "
                                   f"{round((now - nd) / 60)} min.)")
+                nodelta_step = True
         elif rooms and all(x["margen"] >= LOW_DOWN_MARGIN and x["tendens"] >= -0.02 for x in rooms):
             status = "sænker"
             if since >= LOW_DOWN_HOLD:
@@ -3557,6 +3633,8 @@ class VarmemodelCoordinator:
                 # rummene beder om mere – loggen skal sige det, ikke ligne en hævning
                 why = f"loftet er sænket til {_k_txt(plan)} °C – målet følger med ({why})"
             hs.update(low=new, low_t=now, low_why=why, low_hold_since=now, low_step=new - low)  # det nye mål skal holde 3 t, før det læres
+            if nodelta_step and new > low:
+                hs["nodelta_raised"] = (_num(hs.get("nodelta_raised")) or 0) + (new - low)
             self._low_log(hs, now, new, plan, why)
         hs["low_status"] = status
         if hs.get("low_raise") or hs.get("guard") or (hs.get("appr") or {}).get("aktiv"):
@@ -3579,7 +3657,7 @@ class VarmemodelCoordinator:
     def flow_search(self, s: SourceState) -> dict[str, Any] | None:
         """Visning af »søg laveste fremløb«: mål nu, loft, status i klart sprog, rummet der bestemmer, lært og loggen."""
         hs = self.air.get(f"hydro:{s.sid}") or {}
-        if self.settings.get(f"{s.sid}.{SOFT_START}", "test") != "lavest":
+        if self.flow_mode(s) != "lavest":
             return None
         now = time.time()
         rooms = hs.get("low_rooms") or []
@@ -3724,39 +3802,6 @@ class VarmemodelCoordinator:
             "kw": (ap or {}).get("kw"), "trim": (ap or {}).get("trim") or 0, "kw_målt": (ap or {}).get("kw_målt"),
             "mål": goal, "rummene_bestemmer": bool(ap and ap.get("dækker") is False), "behov_kw": hs.get("need_kw"),
         }
-
-    def _soft_eval_sync(self, s: SourceState, starts: list[dict[str, Any]]) -> None:
-        """Vurdér færdige starte: varme, el og afrimninger de første 90 min. (5-minutters statistik og afrimningens historik)."""
-        heat, el, df = s.eid(CONF_HEAT), s.eid(CONF_ELECTRICITY), s.eid(CONF_DEFROST)
-        for x in starts:
-            if "cop" in x or time.time() - x["t"] < SOFT_EVAL_S + 600 or not heat or not el:
-                continue
-            a, b = dt_util.utc_from_timestamp(x["t"]), dt_util.utc_from_timestamp(x["t"] + SOFT_EVAL_S)
-            st = statistics_during_period(self.hass, a, b, {heat, el}, "5minute", {"energy": "kWh"}, {"change"})
-            q = sum(v for r in st.get(heat, []) if (v := _num(r.get("change"))) is not None)
-            e = sum(v for r in st.get(el, []) if (v := _num(r.get("change"))) is not None)
-            n = 0
-            if df:
-                res = history.get_significant_states(self.hass, a, b, [df], include_start_time_state=False, significant_changes_only=False)
-                prev = None
-                for z in res.get(df, []):  # tæl skift til »on« (rækker med samme tilstand er attributændringer)
-                    n += z.state == "on" and prev != "on"
-                    prev = z.state
-            x.update(q=round(q, 2), e=round(e, 3), cop=round(q / e, 2) if e > 0.05 else None, afrim=n)
-
-    def soft_summary(self, s: SourceState) -> dict[str, Any]:
-        """Blød start mod almindelig start (ude under 6 °C): COP og afrimninger pr. start de første 90 min."""
-        rows = [x for x in (self.air.get(f"hydro:{s.sid}") or {}).get("starts", []) if x.get("cop") is not None
-                and (x.get("t_out") is None or x["t_out"] < 6)]
-        out: dict[str, Any] = {}
-        for name, soft in (("blød", True), ("almindelig", False)):
-            r = [x for x in rows if x["soft"] == soft]
-            q, e = sum(x["q"] for x in r), sum(x["e"] for x in r)
-            out[name] = {"starter": len(r), "cop": round(q / e, 2) if e > 0 else None,
-                         "afrimninger_pr_start": round(sum(x.get("afrim", 0) for x in r) / len(r), 2) if r else None}
-        if out["blød"]["cop"] and out["almindelig"]["cop"]:
-            out["cop_forskel_pct"] = round((out["blød"]["cop"] / out["almindelig"]["cop"] - 1) * 100, 1)
-        return out
 
     def hydro_control(self, s: SourceState) -> bool:
         return bool(self.settings.get(f"{s.sid}.{HYDRO_SWITCH}"))
@@ -4456,7 +4501,7 @@ class VarmemodelCoordinator:
             flow_top = self._flow_top(s, model, target)
             if hours:
                 raise_max = max(0, math.ceil(flow_top - (model.flow_c0 + model.flow_slope * hours[0].t_out + fm)))
-            if self.settings.get(f"{sid}.{SOFT_START}", "test") == "lavest" and hours:
+            if self.flow_mode(s) == "lavest" and hours:
                 # Søg laveste fremløb: planen regner med søgningens mål som fremløb (én sandhed for plan, forudsigelser og
                 # visning) – loftet er det lærte fremløb + margen, som planen ellers ville bruge
                 t0 = hours[0].t_out
@@ -4647,11 +4692,6 @@ class VarmemodelCoordinator:
                     self._short_checked.add(sid)
                 except Exception:  # noqa: BLE001 – prøves igen ved næste planlægning
                     _LOGGER.debug("Tjek af den seneste korte kørsel fejlede", exc_info=True)
-            if any("cop" not in x and now - x["t"] > SOFT_EVAL_S + 600 for x in hst.get("starts", [])):
-                try:
-                    await get_instance(self.hass).async_add_executor_job(self._soft_eval_sync, s, hst["starts"])
-                except Exception:  # noqa: BLE001
-                    _LOGGER.debug("Vurdering af blød start fejlede", exc_info=True)
             await self._control_hydro(s, p.hours, now, h0)
             try:
                 await self._dhw_apply(s, now)

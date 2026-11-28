@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.36.1';
+  const VERSION = '0.37.0';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -284,7 +284,6 @@
   // Indstillinger for en Varmemodel-enhed som rigtige kontroller (dropdown, tal, tid, kontakt), grupperet
   const SET_GROUPS = [
     ['Styring', ['air_control', 'air_boost', 'air_priority', 'hydro_control', 'flow_control']],
-    ['Fremløb', ['soft_start']],
     ['Blæser: laveste og højeste (støj)', ['air_fan_min', 'air_fan_day', 'air_fan_night', 'air_night_start', 'air_night_end']],
     ['Stigens temperaturer', ['air_ref', 'air_sp_low', 'air_sp_top']],
     ['Lameller', ['air_swing_v', 'air_swing_h']],
@@ -293,13 +292,12 @@
   const SET_NAMES = {
     air_control: 'Varmemodel styrer', air_boost: 'Jeg fryser', flow_control: 'Varmemodel styrer fremløb', hydro_control: 'Varmemodel styrer varmepumpen', air_fan_day: 'Maks. blæser dag', air_fan_night: 'Maks. blæser nat',
     air_night_start: 'Nat begynder', air_night_end: 'Nat slutter', air_swing_v: 'Lameller op/ned', air_swing_h: 'Lameller side',
-    air_priority: 'Prioritet', air_fan_min: 'Min. blæser', soft_start: 'Fremløb efter start',
+    air_priority: 'Prioritet', air_fan_min: 'Min. blæser',
     air_ref: 'Føler ved enheden', air_sp_low: 'Laveste setpunkt', air_sp_top: 'Højeste setpunkt',
     air_vent_control: 'Varmemodel styrer ventilationen', air_vent_rooms: 'Henter varme til', air_vent_day: 'Maks. hastighed dag', air_vent_night: 'Maks. hastighed nat',
   };
   // Valgenes navne på kortet (værdien, der gemmes, er uændret)
-  const OPT_NAMES = { fra: 'fra (planens fremløb)', til: 'blød start', test: 'test: hver anden blød', lavest: 'søg laveste fremløb',
-    economy: 'økonomi', balance: 'balance', comfort: 'komfort', enheden: 'enhedens egen føler' };
+  const OPT_NAMES = { economy: 'økonomi', balance: 'balance', comfort: 'komfort', enheden: 'enhedens egen føler' };
   // Prioritet (husets valg): dropdown + hvad hvert trin ville vælge lige nu – planen regner selv pris og virkning ud for
   // hver hævning af fremløbet (ingen faste prisgrænser), så man kan se, hvad et trin koster, før man vælger det
   function priorityBox(h, vm, src) {
@@ -317,7 +315,12 @@
     const body = rows.length
       ? `<div class="wrap"><table><tr><th>trin</th><th class="n">planens pris</th><th class="n">fremløb</th><th>rummet, der afgør det</th></tr>${tr}</table></div>`
       : '<div class="sm mut">Alle tre trin giver samme plan lige nu: rummene holder deres grænser, eller et højere fremløb ændrer intet.</div>';
-    return `<div class="b"><div class="pvh">Prioritet ${sel}<span class="mut sm"> · gemmes i Varmemodel</span></div>${body}`
+    // Fremløbet efter start følger prioriteten (før et eget valg): økonomi og balance søger det laveste fremløb, komfort bruger planens
+    const fm = at(h, src.e('command')).flow_mode;
+    const fmNu = fm === 'lavest' ? 'søger det laveste fremløb, der holder rummene' : fm === 'plan'
+      ? (s0.state === 'comfort' ? 'planens fremløb skrives direkte' : 'planens fremløb skrives direkte – der er ingen rum med en grænse at søge efter') : null;
+    const fmRow = fmNu ? `<div class="sm" style="margin-top:6px"><b>Fremløb efter start</b> følger prioriteten – nu: ${esc(fmNu)}. <span class="mut">Økonomi og balance starter lavt og søger det laveste fremløb, der holder rummene over gulvet (aldrig under gulvenes neutrale retur + 3 °C). Komfort skriver planens fremløb med det samme.</span></div>` : '';
+    return `<div class="b"><div class="pvh">Prioritet ${sel}<span class="mut sm"> · gemmes i Varmemodel</span></div>${body}${fmRow}`
       + '<div class="sm mut" style="margin-top:4px">Planen regner hver gang alle hævninger af fremløbet igennem – op til det, varmepumpen kan yde. Økonomi: den billigste plan (der hæves kun, når et rum derved kan holde sin grænse), og varmepumpen holdes i sit rolige område – planen regner kun med den effekt. Balance: halvdelen af det, der kan hentes. Komfort: det hele. Prioriteten bestemmer også, hvor hårdt varmepumpen presses på vej mod planens fremløb (se »Opvarmning« under fremløbet). Ingen prisgrænser – forskelle under følernes 0,1 °C tæller ikke.</div></div>';
   }
   // Prisloft: kvarterer, hvor elprisen (inkl. tariffer og afgifter) ligger over loftet, er blokeret – ingen varme. Loftet er
@@ -753,7 +756,7 @@
         o += row('Periode', `${pa.horizon_h ?? '–'} timer · ca. ${fmt(pa.cost_kr, 0)} kr`);
         o += row('Jeg fryser', pa.boost ? `+${fmt(pa.boost_delta)} °C til ${when(pa.boost_until)}` : 'fra');
         const ce = s.e('command'); const ca = at(h, ce);
-        if (ce) o += row('Anbefalet styring', `<span class="v" data-e="${esc(ce)}">${(st(h, ce) || {}).state === 'heat' ? 'varme' : 'slukket'}${ca.soft_start_flow != null && ca.flow_setpoint != null ? ` · blød start ${fmt(ca.soft_start_flow, 0)} → ${fmt(ca.flow_setpoint, 0)} °C (+2 °C pr. kvarter)` : ca.flow_setpoint != null ? ` · fremløb ${fmt(ca.flow_setpoint, 0)} °C` : ''}</span> <span class="mut sm">${esc(ca.reason || '')}</span>`);
+        if (ce) o += row('Anbefalet styring', `<span class="v" data-e="${esc(ce)}">${(st(h, ce) || {}).state === 'heat' ? 'varme' : 'slukket'}${ca.flow_setpoint != null ? ` · fremløb ${fmt(ca.flow_setpoint, 0)} °C` : ''}</span> <span class="mut sm">${esc(ca.reason || '')}</span>`);
         if (ce) o += row('I dag', `${ca.writes_today ?? 0} skrivninger · ${ca.switches_today ?? 0} tænd/sluk ${ca.within_limits === false ? '<span class="amber">over grænsen</span>' : '<span class="green">inden for grænsen</span>'}`);
         o += row('Frisk plan i dag', `${fmt(pa.fresh_pct_today, 0)} % af kvartererne`);
         o += '</div>';
@@ -1044,14 +1047,11 @@
         : `søger laveste · mål ${fmt(fsq.mål, 0)} °C · loft ${fmt(fsq.loft, 0)} °C`)
         : `plan: ${PS[D.pst] || D.pst}${D.pst === 'heat' && pa.flow != null ? ` · fremløb ${fmt(pa.flow, 1)} °C` : ''}`;
       p.ind = [`ind ${fmt(D.ret)} °C`, f.return_temp];
-      // Målet, der faktisk står i varmepumpen (fremløbsmålet), ikke planens – under blød start: »mål 26 → 35«
+      // Målet, der faktisk står i varmepumpen (fremløbsmålet), ikke planens
       const tgE = f.flow_target, tg = tgE ? (tgE.startsWith('climate.') ? at(h, tgE).temperature : sv(h, tgE)) : null;
-      const soft = at(h, main.e('command')).soft_start_flow;
       const running = !(D.clim && D.clim.state === 'off');
       const fsx = at(h, main.e('command')).flow_search;
-      const mål = fsx && tg != null ? fmt(tg, 0)
-        : tg != null && running ? (soft != null && pa.flow != null ? `${fmt(tg, 0)} → ${fmt(pa.flow, 0)}` : fmt(tg, 0))
-        : (D.pst === 'heat' && pa.flow != null ? fmt(pa.flow) : null);
+      const mål = tg != null && (fsx || running) ? fmt(tg, 0) : (D.pst === 'heat' && pa.flow != null ? fmt(pa.flow) : null);
       p.ud = [`ud ${fmt(D.flow)} °C${mål != null ? ' · mål ' + mål : ''}`, tgE || f.flow_temp];
       p.cop = [D.steady ? `${fmt(D.hpk)} kW · COP ${fmt(D.live)} / ${fmt(D.exp)}` : `${fmt(D.hpk)} kW · COP –`, cfg.heat_power || f.heat_energy, { bg: D.lowMin >= 30 ? YE : null }];
       const fr = sv(h, cfg.flow_rate);
@@ -1522,7 +1522,14 @@
       if (!main) return '';
       const set = iceBox(h, main, this._open && this._open.has('iceCy')) + priorityBox(h, vm, main) + priceCapBox(h, vm) + compareBox(h, main) + hotWaterBox(h, vm, main, this._open && this._open.has('vvPlan')) + settingsPanel(h, main, 'Indstillinger');
       const ca = at(h, main.e('command')); const fs = ca.flow_search;
-      if (!fs) return set ? `<div class="pv2">${set}</div>` : '';
+      if (!fs) {
+        // Planens fremløb gælder (komfort, eller ingen rum at søge efter): sig det, så boksen ikke bare mangler
+        const prio = (st(h, vm && vm.e('priority')) || {}).state;
+        const planBox = ca.flow_mode === 'plan' ? `<div class="b"><div class="pvh">Fremløb · planens fremløb</div><div class="sm">${prio === 'comfort'
+          ? 'Prioriteten er komfort: planens fremløb skrives direkte til varmepumpen. På økonomi og balance søger Varmemodel i stedet det laveste fremløb, der holder rummene.'
+          : 'Ingen rum med en grænse at søge efter: planens fremløb skrives direkte til varmepumpen. Giv rummene en mindste-temperatur, så søger Varmemodel det laveste fremløb på økonomi og balance.'}${ca.flow_setpoint != null ? ` Planens fremløb nu: ${fmt(ca.flow_setpoint, 0)} °C.` : ''}</div></div>` : '';
+        return planBox || set ? `<div class="pv2">${planBox}${set}</div>` : '';
+      }
       const f = sensorsOf(h, main);
       const SC = { forvarmer: ['forvarmer', '#d6453d'], holder: ['holder', '#2e9e5b'], hæver: ['hæver', '#e0702a'], loft: ['ved loftet', '#e0702a'], sænker: ['sænker', '#3b8ad8'], løfter: ['løfter', '#e0a02a'], start: ['starter', '#e0a02a'], slukket: ['slukket', '#8a9198'] };
       const [stxt, scol] = SC[fs.forvarmer && !fs.slukket ? 'forvarmer' : fs.status] || [fs.status || '–', '#8a9198'];
@@ -1564,7 +1571,7 @@
         + `<div style="margin:4px 0 6px;font-size:14px">${esc(fs.tekst || '')}</div>` + nums + this.flowChart(h, main, fs, f) + opBox
         + `<div class="sm" style="margin-top:6px"><b>Lært laveste fremløb</b> ${lært ? `<div class="wrap"><table>${lært}</table></div>` : '<span class="mut">– endnu intet (læres, når målet har holdt alle rum over gulvet i 3 timer)</span>'}</div>`
         + `<details id="fsHow"${this._open && this._open.has('fsHow') ? ' open' : ''}><summary class="sm">Sådan virker det</summary><div class="sm mut" style="margin-top:4px">`
-        + `Luft-vand starter ved retur + 3 °C og holder målet lavt. Planen regner med samme mål, så forudsigelser og »ventet« passer med det, der kører, og den lægger flere timer med lavt fremløb.<br>`
+        + `På økonomi og balance starter varmepumpen ved retur + 3 °C og holder målet lavt (på komfort skrives planens fremløb direkte, og søgningen er slået fra). Planen regner med samme mål, så forudsigelser og »ventet« passer med det, der kører, og den lægger flere timer med lavt fremløb.<br>`
         + `<b>Varmemodel bestemmer start og stop</b> – varmepumpens egen termostat skal ikke nå at stoppe kompressoren (start/stop slider):<br>`
         + `• opstartsløft: når kompressoren står, de første 20 min. efter en start og under og 20 min. efter en afrimning skrives mindst retur + startløftet (nu ${fmt(fs.startløft ?? 3, 1)} °C) – varmepumpen kører lavt flow i opstarten, så fremløbet skyder over målet<br>`
         + `• stopværn: mens kompressoren kører, holdes målet højst 2 °C under fremløbet, så det aldrig når varmepumpens stopgrænse (målet + ca. 4 °C) – også på laveste effekt. Aldrig over loftet<br>`
@@ -1576,7 +1583,7 @@
         + `• søgningen går aldrig over loftet: det fremløb, huset selv brugte ved udetemperaturen. Planen hæver selv over det efter »Prioritet«, når det hjælper rummene. Timer, hvor Varmemodel selv satte fremløbet, tæller ikke med i det lærte – ellers ville loftet lære af sig selv og falde. Beder et rum om mere, mens målet står ved loftet, vises »ved loftet«<br>`
         + `• bund: målet går aldrig under gulvenes neutrale retur + 3 °C. Den neutrale retur er fordelerens retur, når gulvkredsen har cirkuleret mindst 10 min. uden at få varme (kompressoren står eller laver varmt vand) og ind og retur ligger inden for 0,3 °C – så er det gulvenes egen varme, der kommer tilbage. Under den køler vandet gulvene i stedet for at varme dem. Starten regnes også fra den, ikke fra varmepumpens egen føler, der efter stilstand viser vandet, der har stået koldt i udedelen<br>`
         + `• under drift følger bunden gulvene op: mindst fordelerens retur lige nu + 1 °C; ved næste måling af den neutrale retur kan den falde igen<br>`
-        + `• +1 °C, når fordelerens ind − retur er under 0,3 °C i 20 min. under drift: gulvkredsen får næsten ingen varme<br>`
+        + `• +1 °C, når fordelerens ind − retur er under 0,3 °C i 20 min. under drift: gulvkredsen får næsten ingen varme – højst 3 °C i alt. Varer det en time (eller står gulvkredsens pumpe, mens kompressoren kører), kommer der en besked: så er det pumpen eller en ventil, ikke fremløbet<br>`
         + `• rummet, der bestemmer, er markeret med ◆ i rumlisten; pilen viser rummets tendens.</div></details></div>`;
       return `<div class="pv2">${box}${set}</div>`;
     }

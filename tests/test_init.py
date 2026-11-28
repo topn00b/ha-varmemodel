@@ -761,8 +761,9 @@ async def test_hydro_control_switches_heat_pump(ha: HomeAssistant) -> None:
         assert calls == []
 
 
-async def test_soft_start_ramps_flow_target(ha: HomeAssistant) -> None:
-    """Blød start: lige efter tænding skrives retur + 4 °C (mindst 20 °C), derefter +2 °C pr. kvarter."""
+async def test_flow_mode_follows_priority(ha: HomeAssistant) -> None:
+    """Fremløbet efter start følger husets prioritet: økonomi og balance søger det laveste fremløb (når kilden har rum med
+    en grænse), komfort skriver planens fremløb direkte – og lægger søgningens tilstand væk."""
     now = time.time()
     h0 = int(now // 3600 * 3600)
     loc = dt_util.get_default_time_zone()
@@ -772,9 +773,11 @@ async def test_soft_start_ramps_flow_target(ha: HomeAssistant) -> None:
     ha.states.async_set("sensor.pris", "1.0", {"timer": items})
     ha.states.async_set("sensor.ude", "-2.0", {"state_class": "measurement"})
     ha.states.async_set("sensor.retur", "22.0", {"state_class": "measurement"})
+    ha.states.async_set("sensor.rum_1", "21.0", {"state_class": "measurement"})
     ha.states.async_set("climate.vp_flow", "heat", {"temperature": 33, "min_temp": 20, "max_temp": 45})
     e = MockConfigEntry(domain=DOMAIN, title="Hus", version=2, data={**HOUSE, "price_entity": "sensor.pris"},
-                        subentries_data=[_sub({**HYD, "flow_target": "climate.vp_flow", "return_temp": "sensor.retur"}, "source")])
+                        subentries_data=[_sub({**HYD, "flow_target": "climate.vp_flow", "return_temp": "sensor.retur"}, "source"),
+                                         _sub({"name": "Stue", "temperature": "sensor.rum_1", "always_open": True, "minimum": 20.0}, "room")])
     e.add_to_hass(ha)
     calls: list = []
     ha.services.async_register("climate", "set_temperature", lambda call: calls.append(call.data["temperature"]))
@@ -782,21 +785,35 @@ async def test_soft_start_ramps_flow_target(ha: HomeAssistant) -> None:
     await ha.async_block_till_done()
     c = e.runtime_data
     s = next(iter(c.sources.values()))
+    assert not any(x.entity_id.endswith("start") for x in ha.states.async_all("select"))  # valget »Fremløb efter start« er væk
+    for prio, mode in (("economy", "lavest"), ("balance", "lavest"), ("comfort", "plan")):
+        c.settings["priority"] = prio
+        assert c.flow_mode(s) == mode
+    # uden et rum med en grænse er der intet at søge efter
+    real = c.room_source
+    c.room_source = lambda _r: None  # ingen rum hører til kilden
+    c.settings["priority"] = "economy"
+    assert c.flow_mode(s) == "plan"
+    c.room_source = real
+    assert c.flow_mode(s) == "lavest"
+    # komfort: planens fremløb skrives direkte, og søgningens tilstand lægges væk
+    c.settings["priority"] = "comfort"
     hs = c.air.setdefault(f"hydro:{s.sid}", {})
-    hs.update(soft=True, start_t=time.time(), ramp0=None)
+    hs.update(low=26.0, guard={"mål": 28.0, "grund": "opstart"}, appr={"v": 27.0}, start_t=time.time())
     hours = [{"flow": 34.0, "blocked": False}]
     c.commands[s.sid] = {"flow": 34}
+    calls.clear()
     await c._flow_apply(s, hours, False)
-    assert calls == [25.0]  # retur 22 + 3
-    hs["start_t"] = time.time() - 1800  # to kvarterer inde
-    ha.states.async_set("climate.vp_flow", "heat", {"temperature": 25, "min_temp": 20, "max_temp": 45})
-    await c._flow_apply(s, hours, False)
-    assert calls[-1] == 29.0
+    assert calls == [34.0]
+    assert hs["low"] is None and hs["low_last"] == 26.0 and hs["guard"] is None and "appr" not in hs
+    assert c.flow_search(s) is None
+    cmd = next(x for x in ha.states.async_all("sensor") if x.entity_id.endswith("recommended_control"))
+    assert cmd.attributes["flow_mode"] == "plan" and "soft_start_flow" not in cmd.attributes
 
 
 @pytest.mark.parametrize("expected_lingering_timers", [True])
-async def test_soft_start_writes_low_flow_before_switching_on(ha: HomeAssistant) -> None:
-    """Blød start: det lave fremløbsmål skrives FØR varmepumpen tændes (ellers kører den minutter mod et gammelt mål)."""
+async def test_search_writes_low_flow_before_switching_on(ha: HomeAssistant) -> None:
+    """Søger kilden det laveste fremløb, skrives det lave mål FØR varmepumpen tændes (ellers kører den minutter mod et gammelt mål)."""
     now = time.time()
     h0 = int(now // 3600 * 3600)
     loc = dt_util.get_default_time_zone()
@@ -819,12 +836,18 @@ async def test_soft_start_writes_low_flow_before_switching_on(ha: HomeAssistant)
     await ha.async_block_till_done()
     c = e.runtime_data
     s = next(iter(c.sources.values()))
-    c.settings[f"{s.sid}.soft_start"] = "til"
+    c.flow_mode = lambda _s: "lavest"  # økonomi/balance med rum at søge efter
     c.commands[s.sid] = {"flow": 35}
     order.clear()
     await c._hydro_apply(s, True, False, [{"flow": 35.0, "blocked": False}])
     assert order[:2] == [("flow", 24.0), ("mode", "heat")]  # retur 21,5 + 3 → 24 (afrundet til lige), før tænding
-    assert c.air[f"hydro:{s.sid}"]["soft_now"] == 24.0
+    # komfort: intet lavt mål før tænding – planens fremløb skrives, når varmepumpen står i varme
+    ha.states.async_set("climate.vp", "off", {})
+    c.flow_mode = lambda _s: "plan"
+    order.clear()
+    c.air[f"hydro:{s.sid}"]["flips"] = 0
+    await c._hydro_apply(s, True, False, [{"flow": 35.0, "blocked": False}])
+    assert order[0] == ("mode", "heat")
 
 
 async def _lv_entry(ha: HomeAssistant, extra_house: dict | None = None, extra_source: dict | None = None):
@@ -860,7 +883,7 @@ async def test_low_flow_search_rules(ha: HomeAssistant) -> None:
     """Søg laveste fremløb: start ved retur + 4, hold, +1 K/t på vej under gulvet, +2 K/30 min. under gulvet,
     −1 K hver 2. time med god margen – aldrig over planens fremløb."""
     c, s = await _lv_entry(ha)
-    c.settings[f"{s.sid}.soft_start"] = "lavest"
+    c.flow_mode = lambda _s: "lavest"  # økonomi/balance med rum at søge efter
     hs = c.air.setdefault(f"hydro:{s.sid}", {})
     rooms: list = []
     c._low_rooms_sync = lambda _s: [dict(x) for x in rooms]  # noqa: SLF001
@@ -897,7 +920,7 @@ async def test_neutral_return_sets_the_floor_of_the_search(ha: HomeAssistant) ->
     c, s = await _lv_entry(ha, extra_source={"compressor": "binary_sensor.komp", "dhw": "binary_sensor.vv",
                                              "loop_supply_temp": "sensor.fordeler_ind", "loop_return_temp": "sensor.fordeler_retur",
                                              "loop_pump": "binary_sensor.p2"})
-    c.settings[f"{s.sid}.soft_start"] = "lavest"
+    c.flow_mode = lambda _s: "lavest"  # økonomi/balance med rum at søge efter
     hs = c.air.setdefault(f"hydro:{s.sid}", {})
     now = time.time()
     c._neutral_sample(s, hs, now)  # noqa: SLF001
@@ -965,7 +988,7 @@ async def test_no_heat_to_floor_loop_raises_the_target(ha: HomeAssistant) -> Non
     ha.states.async_set("sensor.fordeler_retur", "24.3")
     c, s = await _lv_entry(ha, extra_source={"compressor": "binary_sensor.komp", "loop_supply_temp": "sensor.fordeler_ind",
                                              "loop_return_temp": "sensor.fordeler_retur"})
-    c.settings[f"{s.sid}.soft_start"] = "lavest"
+    c.flow_mode = lambda _s: "lavest"  # økonomi/balance med rum at søge efter
     hs = c.air.setdefault(f"hydro:{s.sid}", {})
     c._low_rooms_sync = lambda _s: [{"navn": "Gang", "margen": 0.3, "tendens": 0.0, "om_3t": 0.3}]  # noqa: SLF001
     assert await c._low_flow(s, hs, 35.0) == 24.0
@@ -976,6 +999,80 @@ async def test_no_heat_to_floor_loop_raises_the_target(ha: HomeAssistant) -> Non
     c._neutral_sample = lambda *_a: None  # noqa: SLF001 – testens kompressor har ikke kørt i virkeligheden
     hs["low_t"] -= 1800
     assert await c._low_flow(s, hs, 35.0) == 25.0 and "næsten ingen varme" in hs["low_why"]
+    assert hs["nodelta_raised"] == 1.0
+    # Højst 3 °C i alt: hjælper et højere fremløb ikke, er det ikke fremløbet, der mangler
+    hs["nodelta_raised"] = 3.0
+    hs["low_t"] -= 1800
+    assert await c._low_flow(s, hs, 35.0) == 25.0
+    # … og efter en time kommer der én besked (ikke én pr. kvarter)
+    events: list = []
+    ha.bus.async_listen("varmemodel_varsel", lambda ev: events.append(dict(ev.data)))
+    c._loop_watch(s, hs, time.time())  # noqa: SLF001 – 20 min.: ingen besked endnu
+    await ha.async_block_till_done()
+    assert not events
+    hs["nodelta_since"] = time.time() - 3700
+    c._loop_watch(s, hs, time.time())  # noqa: SLF001
+    c._loop_watch(s, hs, time.time())  # noqa: SLF001
+    await ha.async_block_till_done()
+    assert len(events) == 1 and events[0]["type"] == "drift" and "gulvkredsen" in events[0]["titel"] and "3" in events[0]["tekst"]
+    # Varmen når frem igen: hændelsen er slut, og en ny får sin egen besked
+    hs.pop("nodelta_since")
+    c._loop_watch(s, hs, time.time())  # noqa: SLF001
+    hs["pumpoff_since"] = time.time() - 3700
+    c._loop_watch(s, hs, time.time())  # noqa: SLF001
+    await ha.async_block_till_done()
+    assert len(events) == 2 and "pumpe står" in events[1]["kort"]
+
+
+async def test_loop_pump_off_while_compressor_runs_is_noticed(ha: HomeAssistant) -> None:
+    """Gulvkredsens pumpe står, mens kompressoren kører stabilt: det noteres (og giver besked efter en time)."""
+    ha.states.async_set("binary_sensor.komp", "on")
+    ha.states.async_set("binary_sensor.p2", "off")
+    ha.states.async_set("sensor.fordeler_ind", "24.4")
+    ha.states.async_set("sensor.fordeler_retur", "24.3")
+    c, s = await _lv_entry(ha, extra_source={"compressor": "binary_sensor.komp", "loop_supply_temp": "sensor.fordeler_ind",
+                                             "loop_return_temp": "sensor.fordeler_retur", "loop_pump": "binary_sensor.p2"})
+    hs = c.air.setdefault(f"hydro:{s.sid}", {})
+    c._neutral_sample(s, hs, time.time())  # noqa: SLF001 – kompressoren er lige startet: opstarten tæller ikke
+    assert "pumpoff_since" not in hs
+    t0 = time.time() + 1300
+    c._neutral_sample(s, hs, t0)  # noqa: SLF001
+    assert hs["pumpoff_since"] == t0 and "nodelta_since" not in hs
+    ha.states.async_set("binary_sensor.p2", "on")
+    c._neutral_sample(s, hs, t0 + 60)  # noqa: SLF001
+    assert "pumpoff_since" not in hs
+
+
+async def test_source_sensors_gone_gives_one_message(ha: HomeAssistant) -> None:
+    """Varmekildens følere svarer ikke (fx forbindelsen til varmepumpen): én besked efter 10 min. – og først en ny, når
+    alle har svaret igen."""
+    ha.states.async_set("binary_sensor.komp", "on")
+    c, s = await _lv_entry(ha, extra_source={"compressor": "binary_sensor.komp"})
+    events: list = []
+    ha.bus.async_listen("varmemodel_varsel", lambda ev: events.append(dict(ev.data)))
+    c._started = time.time() - 3600  # noqa: SLF001 – ikke lige startet
+    now = time.time()
+    c._source_watch(s, now)  # noqa: SLF001 – alt svarer
+    ha.states.async_set("binary_sensor.komp", "unavailable")
+    ha.states.async_set("sensor.retur", "unavailable")
+    c._source_watch(s, now + 300)  # noqa: SLF001 – 5 min.: for tidligt
+    await ha.async_block_till_done()
+    assert not events
+    c._source_watch(s, now + 700)  # noqa: SLF001
+    c._source_watch(s, now + 1600)  # noqa: SLF001
+    await ha.async_block_till_done()
+    assert len(events) == 1 and events[0]["type"] == "drift" and "følere svarer ikke" in events[0]["titel"]
+    assert "2 følere" in events[0]["kort"]
+    # én af dem svarer igen: stadig samme hændelse
+    ha.states.async_set("sensor.retur", "24.0", {"state_class": "measurement"})
+    c._source_watch(s, now + 2500)  # noqa: SLF001
+    # alle svarer: hændelsen er slut – et nyt udfald giver en ny besked
+    ha.states.async_set("binary_sensor.komp", "off")
+    c._source_watch(s, now + 2600)  # noqa: SLF001
+    ha.states.async_set("binary_sensor.komp", "unavailable")
+    c._source_watch(s, time.time() + 4000)  # noqa: SLF001
+    await ha.async_block_till_done()
+    assert len(events) == 2
 
 
 def test_calm_ladder_drops_untested_high_step() -> None:
@@ -1007,7 +1104,7 @@ async def test_low_cap_order(ha: HomeAssistant) -> None:
 async def test_low_flow_preheat_shown(ha: HomeAssistant) -> None:
     """Søg laveste: når planen hæver for at forvarme før en blokering, vises det (mål nu = søgning + hævning, højst loftet)."""
     c, s = await _lv_entry(ha)
-    c.settings[f"{s.sid}.soft_start"] = "lavest"
+    c.flow_mode = lambda _s: "lavest"  # økonomi/balance med rum at søge efter
     ha.states.async_set("climate.vp", "heat", {})
     hs = c.air.setdefault(f"hydro:{s.sid}", {})
     hs.update(low=28.0, start_t=time.time(), low_t=time.time(), low_status="holder", low_loft=35.0, low_raise=3.0)
@@ -1095,7 +1192,7 @@ async def test_low_flow_short_run_learns_lift_not_search(ha: HomeAssistant) -> N
     + 1 K – én gang pr. stop. Søgningens mål hæves ikke (det er opstarten, ikke rummene, der kræver mere). Stop efter længere
     drift hæver som før efter en halv time; en start, der kommer igennem opstarten, sænker løftet 0,25."""
     c, s = await _lv_entry(ha)
-    c.settings[f"{s.sid}.soft_start"] = "lavest"
+    c.flow_mode = lambda _s: "lavest"  # økonomi/balance med rum at søge efter
     hs = c.air.setdefault(f"hydro:{s.sid}", {})
     c._low_rooms_sync = lambda _s: [{"navn": "Gang", "margen": 0.2, "tendens": 0.0, "om_3t": 0.2}]  # noqa: SLF001
     stops: list = []
@@ -1139,7 +1236,7 @@ async def test_guard_start_lift_and_anti_stop(ha: HomeAssistant) -> None:
 
     c, s = await _lv_entry(ha)
     s.conf.update(compressor="binary_sensor.komp", defrost="binary_sensor.afrim", dhw="binary_sensor.vv", flow_temp="sensor.frem")
-    c.settings[f"{s.sid}.soft_start"] = "lavest"
+    c.flow_mode = lambda _s: "lavest"  # økonomi/balance med rum at søge efter
     hs = c.air.setdefault(f"hydro:{s.sid}", {})
     hs["start_k"] = 5.1
     for e, v in (("binary_sensor.afrim", "off"), ("binary_sensor.vv", "off"), ("sensor.frem", "30.0"), ("binary_sensor.komp", "off")):
@@ -1606,7 +1703,7 @@ async def test_low_flow_learns_only_when_its_own_target_is_written(ha: HomeAssis
     """Laveste fungerende fremløb læres kun, når søgningens eget mål er det, der står i varmepumpen – ikke mens planens
     forvarmning eller et værn (opstart/stopværn) holder det skrevne mål højere."""
     c, s = await _lv_entry(ha)
-    c.settings[f"{s.sid}.soft_start"] = "lavest"
+    c.flow_mode = lambda _s: "lavest"  # økonomi/balance med rum at søge efter
     hs = c.air.setdefault(f"hydro:{s.sid}", {})
     rooms = [{"navn": "Gang", "margen": 0.3, "tendens": 0.0, "om_3t": 0.3}]
     c._low_rooms_sync = lambda _s: [dict(x) for x in rooms]  # noqa: SLF001
@@ -1719,7 +1816,7 @@ async def test_false_short_run_is_undone(ha: HomeAssistant) -> None:
     """En kort kørsel, der viser sig ikke at være en (varmt vand meldte tændt lige efter stoppet – stoppet er væk fra de
     rigtige stop ved næste gennemgang): startløftet går tilbage til det, der gjaldt før, og kørslen tælles ikke."""
     c, s = await _lv_entry(ha)
-    c.settings[f"{s.sid}.soft_start"] = "lavest"
+    c.flow_mode = lambda _s: "lavest"  # økonomi/balance med rum at søge efter
     hs = c.air.setdefault(f"hydro:{s.sid}", {})
     c._low_rooms_sync = lambda _s: [{"navn": "Gang", "margen": 0.2, "tendens": 0.0, "om_3t": 0.2}]  # noqa: SLF001
     stops: list = []
@@ -1929,7 +2026,7 @@ async def test_low_flow_at_the_ceiling_says_so(ha: HomeAssistant) -> None:
     der natten 25/11-2026, mens loftet var 34 °C) – status »loft« og teksten siger, at loftet holder; og når loftet er
     kommet under målet, skriver loggen, at målet følger loftet ned, ikke at det blev hævet."""
     c, s = await _lv_entry(ha)
-    c.settings[f"{s.sid}.soft_start"] = "lavest"
+    c.flow_mode = lambda _s: "lavest"  # økonomi/balance med rum at søge efter
     hs = c.air.setdefault(f"hydro:{s.sid}", {})
     rooms = [{"navn": "Stue", "t": 19.8, "gulv": 20.0, "margen": -0.2, "tendens": 0.0, "om_3t": -0.2}]
     c._low_rooms_sync = lambda _s: [dict(x) for x in rooms]  # noqa: SLF001
@@ -1985,7 +2082,7 @@ async def test_priority_reaches_the_plan_and_preheats_above_the_ceiling(ha: Home
     from custom_components.varmemodel import coordinator as cm
 
     c, s = await _lv_entry(ha)
-    c.settings[f"{s.sid}.soft_start"] = "lavest"
+    c.flow_mode = lambda _s: "lavest"  # økonomi/balance med rum at søge efter
     c.settings[f"{s.sid}.flow_control"] = True
     writes: list = []
     ha.services.async_register("climate", "set_temperature", lambda call: writes.append(call.data["temperature"]))
@@ -2362,7 +2459,7 @@ async def test_frost_price_and_ice_watch_reach_the_plan(ha: HomeAssistant) -> No
 
     ha.states.async_set("binary_sensor.afrimning", "off", {})
     c, s = await _lv_entry(ha, extra_source={"defrost": "binary_sensor.afrimning", "flow_temp": "sensor.frem"})
-    c.settings[f"{s.sid}.soft_start"] = "lavest"
+    c.flow_mode = lambda _s: "lavest"  # økonomi/balance med rum at søge efter
     now = int(time.time())
     w = {"status": "ok", "ref_n": 60, "low_run": 0, "low_hours": 0.0, "since": None, "bounds": None, "ren": 1.0, "snit": 1.0, "slut": 0.9,
          "latest": now - 600, "cycles": [], "defrost": {"n": 4, "gap_min": 50, "dur_min": 3.5, "last": now - 600}, "updated": now,
@@ -2428,7 +2525,7 @@ async def test_heat_up_follows_the_return_by_priority(ha: HomeAssistant) -> None
     uden lært tabel er alt som før."""
     c, s = await _lv_entry(ha, {"boost_entity": "input_boolean.fryser"})
     s.conf.update(compressor="binary_sensor.komp", defrost="binary_sensor.afrim", dhw="binary_sensor.vv", flow_temp="sensor.frem")
-    c.settings[f"{s.sid}.soft_start"] = "lavest"
+    c.flow_mode = lambda _s: "lavest"  # økonomi/balance med rum at søge efter
     hs = c.air.setdefault(f"hydro:{s.sid}", {})
     for e, v in (("binary_sensor.afrim", "off"), ("binary_sensor.vv", "off"), ("sensor.frem", "26.0"), ("binary_sensor.komp", "on"),
                  ("input_boolean.fryser", "off")):
@@ -2530,7 +2627,7 @@ async def test_economy_plans_with_the_heat_pumps_calm_power(ha: HomeAssistant) -
     det, varmepumpen kan yde; uden lært løft er alt som før. Prisloftets hjælper står på status-føleren til fanen."""
     c, s = await _lv_entry(ha, {"price_cap_entity": "input_number.loft", "block_quarters_entity": "sensor.kvarterer"})
     ha.states.async_set("sensor.kvarterer", "0", {"kvarterer": []})
-    c.settings[f"{s.sid}.soft_start"] = "lavest"
+    c.flow_mode = lambda _s: "lavest"  # økonomi/balance med rum at søge efter
     s.accepted["min_power"], s.accepted["max_power"] = {"value": 3.16}, {"value": 5.7}
     c.settings["priority"] = "economy"
     await c.async_replan()

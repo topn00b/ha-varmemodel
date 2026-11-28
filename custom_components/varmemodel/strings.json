@@ -270,15 +270,6 @@
       "air_sp_top": {
         "name": "Highest setpoint"
       },
-      "soft_start": {
-        "name": "Soft start",
-        "state": {
-          "fra": "off",
-          "til": "on",
-          "test": "test (every other start)",
-          "lavest": "seek lowest flow"
-        }
-      },
       "dhw_priority": {
         "name": "Hot water priority",
         "state": {
