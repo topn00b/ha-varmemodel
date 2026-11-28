@@ -2909,6 +2909,8 @@ class VarmemodelCoordinator:
             appr = hs.get("appr")
             if lim is not None and appr is not None:
                 held = min(goal, lim) if appr.get("dækker") else max(want, min(goal, lim))
+                if (b := self._neutral_floor(hs)) is not None:
+                    held = max(held, min(b, goal))  # opvarmningens loft går aldrig under bunden (gulvenes neutrale retur)
                 appr["aktiv"] = held < goal - 0.5
                 goal = held
             elif appr is not None:
@@ -3305,6 +3307,7 @@ class VarmemodelCoordinator:
         a = hs.get("appr") or {}
         if a.get("start_t") != hs.get("start_t"):
             a = {"start_t": hs.get("start_t"), "trim": 0}  # ny start: forfra
+        a.setdefault("trim", 0)
         ret = self._state_num(s.eid(CONF_RETURN))
         comp = self.hass.states.get(s.eid(CONF_COMPRESSOR) or "")
         dhw = self.hass.states.get(s.eid(CONF_DHW) or "")
@@ -3332,6 +3335,9 @@ class VarmemodelCoordinator:
             smp.clear()  # afrimning, varmt vand eller stop: målingen begynder forfra
             a.pop("kw_målt", None)
         v = _num(a.get("v"))
+        if not running:
+            # Før starten viser varmepumpens føler vandet, der har stået koldt i udedelen: regn fra gulvenes neutrale retur
+            ret = self._ret_start(s, hs)
         if ret is not None and not busy and (running or v is None):
             cand = ret + lv["løft"] + a["trim"]
             v = cand if v is None else max(v, cand)

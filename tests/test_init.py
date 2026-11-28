@@ -944,6 +944,20 @@ async def test_floor_follows_live_return_while_heating(ha: HomeAssistant) -> Non
     assert c._neutral_floor(hs) == 26.0  # noqa: SLF001
 
 
+async def test_heating_cap_starts_from_neutral_return(ha: HomeAssistant) -> None:
+    """Opvarmningens loft før starten regnes fra gulvenes neutrale retur, ikke fra varmepumpens kolde føler."""
+    ha.states.async_set("binary_sensor.komp", "off")
+    c, s = await _lv_entry(ha, extra_source={"compressor": "binary_sensor.komp"})
+    hs = c.air.setdefault(f"hydro:{s.sid}", {})
+    ha.states.async_set("sensor.retur", "17.1")
+    c._lift_levels = lambda _s: {"economy": {"løft": 3.0, "kw": 3.1}, "balance": {"løft": 6.0, "kw": 4.4}}  # noqa: SLF001
+    c.priority = lambda: "economy"
+    assert c._lift_cap(s, hs, 30.0) == 20.1  # noqa: SLF001 – uden neutral retur: 17,1 + 3
+    hs.pop("appr", None)
+    hs["neutral"] = {"v": 22.8, "t": round(time.time()), "via": "slukket"}
+    assert c._lift_cap(s, hs, 30.0) == 25.8  # noqa: SLF001 – 22,8 + 3
+
+
 async def test_no_heat_to_floor_loop_raises_the_target(ha: HomeAssistant) -> None:
     """Under drift: fordelerens ind − retur under 0,3 °C i 20 min. = gulvkredsen får næsten ingen varme → målet +1 °C."""
     ha.states.async_set("binary_sensor.komp", "on")
