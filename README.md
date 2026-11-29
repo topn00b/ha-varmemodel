@@ -183,6 +183,7 @@ Attributten `flow_search` viser `værn` (opstart/stopværn og målet), `startlø
 - Det viste varmt vand opdateres efter Varmemodels egen skrivning.
 - Rummets vindled må højst stå for halvdelen af rummets afkøling ved snitvinden.
 - **0.44.1:** falder tanken under »mindst« (fx flere bade i træk), lægges planen for varmt vand igen med det samme – ikke først ved næste kvarter.
+- **0.44.2:** klokkeslæt i indstillingerne (fx nat begynder/slutter) er dropdowns med hele timer i stedet for tidsfelter. Et rum, der er varmere end ventet, er en oplysning og ikke en advarsel. Det faste led i varmebehovet vises som »Varme ud over varmetabet«, når det er et forbrug.
 
 **Luft-luft i rummodellen (0.43.0):** for rum med en luft-luft-kilde lærer rummodellen et led mere: timer, enheden kørte (el ≥ 0,15 kWh i timen tæller som en hel time). Blæseren flytter varm luft også på de lave trin, og den varme følger ikke kWh el.
 - **Uden leddet** endte varmen i rummets »gratis varme«. Så blev rummene forudsagt til at holde meget bedre, når enheden stod, fx i røde perioder, og planen forvarmede for lidt. Med leddet er den gratis varme reel, og planen varmer op før lange blokeringer (op til fuld effekt). Kan rummene ikke holde gulvet minus rød-tillægget, siger den det.

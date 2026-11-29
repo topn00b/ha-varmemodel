@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.44.1';
+  const VERSION = '0.44.2';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -53,6 +53,12 @@
     return `<select data-svc="number.set_value" data-eid="${esc(e)}">${vals.map((v) => `<option value="${v}"${cur !== null && Math.abs(v - cur) < 1e-6 ? ' selected' : ''}>${fmt(v, d)} ${esc(u)}</option>`).join('')}</select>`;
   };
   const hh = (n) => String(n).padStart(2, '0');
+  // Et klokkeslæt som dropdown med hele timer (en gemt værdi uden for de hele timer vises som sig selv): synligt valg, ikke et tidsfelt
+  const hourSel = (e, state) => {
+    const cur = String(state).slice(0, 5);
+    const opts = [...new Set([...Array.from({ length: 24 }, (_, n) => `${hh(n)}:00`), cur])].sort();
+    return `<select data-svc="time.set_value" data-eid="${esc(e)}">${opts.map((o) => `<option value="${o}"${o === cur ? ' selected' : ''}>kl. ${o.endsWith(':00') ? o.slice(0, 2) : o}</option>`).join('')}</select>`;
+  };
   const dayTxt = (d) => {
     const a = new Date(d); a.setHours(0, 0, 0, 0); const b = new Date(); b.setHours(0, 0, 0, 0);
     const k = Math.round((a - b) / 864e5);
@@ -482,9 +488,7 @@
     // Brugstiden som to dropdowns (hele timer) – synlige i boksen, ikke i fold-ud: fra og til; ens = lær den af forbruget
     const useSel = ['dhw_use_start', 'dhw_use_end'].map((k) => {
       const e = vm && vm.e(k); const x = st(h, e); if (!x) return '';
-      const cur = String(x.state).slice(0, 5);
-      const opts = [...new Set([...Array.from({ length: 24 }, (_, n) => `${hh(n)}:00`), cur])].sort();
-      return `<select data-svc="time.set_value" data-eid="${esc(e)}">${opts.map((o) => `<option value="${o}"${o === cur ? ' selected' : ''}>kl. ${o.endsWith(':00') ? o.slice(0, 2) : o}</option>`).join('')}</select>`;
+      return hourSel(e, x.state);
     });
     const useRow = useSel[0] && useSel[1]
       ? `<div class="sr" style="margin:2px 0 6px"><span>Varmt vand bruges fra ${useSel[0]} til ${useSel[1]}</span>${a.brugstid_sat ? '' : '<span class="mut sm">ens = lært af tankens fald</span>'}</div>` : '';
@@ -506,7 +510,7 @@
         const on = (x) => ((k === 'air_sp_top' || k === 'air_sp_low') && num(x) !== null ? `${fmt(num(x), 1)} °C` : (OPT_NAMES[x] || x));
         if (dom === 'select') ctl = `<select data-svc="select.select_option" data-eid="${esc(eid)}">${(a.options || []).map((x) => `<option value="${esc(x)}"${x === s0.state ? ' selected' : ''}>${esc(on(x))}</option>`).join('')}</select>`;
         else if (dom === 'number') ctl = `<input type="number" data-svc="number.set_value" data-eid="${esc(eid)}" value="${esc(s0.state)}" min="${a.min}" max="${a.max}" step="${a.step}"><span class="mut sm"> ${esc(a.unit_of_measurement || '')}</span>`;
-        else if (dom === 'time') ctl = `<input type="time" data-svc="time.set_value" data-eid="${esc(eid)}" value="${esc(String(s0.state).slice(0, 5))}">`;
+        else if (dom === 'time') ctl = hourSel(eid, s0.state);
         else if (dom === 'switch') ctl = `<button class="tg2${s0.state === 'on' ? ' on' : ''}" data-act="${esc(eid)}">${s0.state === 'on' ? 'on' : 'off'}</button>`;
         return `<div class="sr"><span>${esc(name)}</span><span>${ctl}</span></div>`;
       }).join('');
@@ -700,7 +704,11 @@
       o += '</div>' + copBars(ya['seneste_14_døgn'] || [], y);
       o += '<div class="h2">Bygning</div><div class="grid">';
       o += row('Varmetab', `${V(h, hl, 1, 'W/K')} <span class="mut sm">målt ved ${fmt(ha.ude_fra)} til ${fmt(ha.ude_til)} °C ude</span>`);
-      o += row('Tilskud uden for varmepumpen', A(h, hl, ha.gains_w, 0, 'W'));
+      // Det faste led i varmebehovet: positivt = tilskud (sol, mennesker, apparater); negativt = varme, der går andre steder hen
+      const gw = num(ha.gains_w);
+      o += gw !== null && gw < 0
+        ? row('Varme ud over varmetabet', `${A(h, hl, -gw, 0, 'W')} <span class="mut sm" title="Varmemåleren viser mere, end varmetabet til ude forklarer: fx rør, buffer og varme, der stiger op til etagen over">fx rør og etagen over</span>`)
+        : row('Tilskud uden for varmepumpen', `${A(h, hl, ha.gains_w, 0, 'W')} <span class="mut sm">sol, mennesker og apparater</span>`);
       o += row('Afkølingstid', V(h, s.e('cooling'), 0, 'timer'));
       // Vinden i planen (0.40.0): »i planen«, når planen regner vejrudsigtens vind med – ellers hvorfor ikke (kun når tallet findes)
       const wi = at(h, s.plan).vind || {};
@@ -1145,7 +1153,7 @@
           if (!k.flag) continue;
           const base = `${r}: ${fmt(k['målt'])} °C, ventet ${fmt(k.ventet)} °C`;
           if (k.status === 'under') w.push(['❗', `${base} – koldere end ventet: åben dør eller vindue?`]);
-          else w.push(['⚠️', `${base} – varmere end ventet: ekstra varme fra sol, mennesker eller en varmekilde, der kører uden om planen?`]);
+          else w.push(['ℹ️', `${base} – varmere end ventet: ekstra varme fra sol, mennesker, et bad eller en varmekilde uden om planen`]);
         }
       }
       if (D.lowMin >= 30) w.push(['⚠️', `COP ${fmt(D.live, 2)} mod forventet ${fmt(D.exp, 2)} i ${Math.round(D.lowMin)} min.`]);
@@ -1668,7 +1676,7 @@
       g += `<line x1="${X(now)}" x2="${X(now)}" y1="${T}" y2="${H - B}" stroke="var(--primary-text-color,#ddd)" stroke-width="1" stroke-dasharray="2 2"/><text x="${X(now) + 3}" y="${T + 10}" class="ax">nu</text>`;
       const loading = !Object.keys(hist).length;
       return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;margin-top:6px" role="img" aria-label="Fremløb: målt, mål og planens timer 12 timer tilbage og frem">${g}</svg>`
-        + `<div class="sm mut">${loading ? 'henter historik … · ' : ''}<span style="color:${OR}">━</span> målt fremløb (ud) · <span style="color:${BL}">━</span> retur (ind) · <b>━</b> mål i varmepumpen · ╌ planens timer frem · ┄ loft · <span style="color:#2e9e5b">╌</span> bund (gulvenes neutrale retur + 3) · <span style="color:${OR}">▬</span> kompressor on · <span style="color:#d6453d">▮</span> blokeret</div>`;
+        + `<div class="sm mut">${loading ? 'henter historik … · ' : ''}<span style="color:${OR}">━</span> målt fremløb (ud) · <span style="color:${BL}">━</span> retur (ind) · <b>━</b> mål i varmepumpen · ╌ planens timer frem · ┄ loft · <span style="color:#2e9e5b">╌</span> bund${fs.bund_fra ? ` (${esc(fs.bund_fra)})` : ''} · <span style="color:${OR}">▬</span> kompressor on · <span style="color:#d6453d">▮</span> blokeret</div>`;
     }
     // Søg laveste fremløb: status i klart sprog, mål/målt/loft, graf, lært pr. udetemperatur og »Sådan virker det«
     flowPanel(h, main, vm) {
