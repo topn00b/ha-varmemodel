@@ -3,7 +3,8 @@
 Gulvkredsens flow måles ikke direkte. Det regnes af varmebalancen: varmen i timen (kWh varme pr. time = kW) går til gulvkredsen
 og = flow × 4,18 kJ/(kg·K) × (fordelerens fremløb − retur). Kun timer med rolig drift tæller: kompressoren kørte hele timen, ingen
 varmt vand, højst få minutters afrimning, gulvkredsens pumpe kørte (når den er valgt), hver telestat var helt åben eller helt
-lukket, og ΔT og varmen er store nok til, at følernes usikkerhed ikke fylder for meget.
+lukket, kompressoren kørte også hele timen før (ingen opstart), og ΔT og varmen er store nok til, at følernes usikkerhed
+ikke fylder for meget.
 
 Nætterne (kl. 21 → 06) er grundlaget for at se en ændring: hvert rums stigning over natten og stigningen i forhold til rummenes
 snit (så en koldere nat med mere varme ikke ligner en forbedring), telestaternes åbne timer og flowet pr. mønster af åbne kredse.
@@ -44,6 +45,7 @@ def steady_flows(rows: list[dict[str, Any]], valves: list[tuple[str, str]], min_
     ``pump`` None = ingen pumpe valgt; ``v`` = minutter hver telestat var åben, mens kompressoren kørte). ``valves``: (nøgle,
     navn) for rummene med telestat. Giver {"ts", "flow", "mønster", "lukket", "dt", "q"} pr. gyldig time."""
     out: list[dict[str, Any]] = []
+    by_ts = {r["ts"]: r for r in rows}
     for r in rows:
         q, sup, ret = r.get("q"), r.get("sup"), r.get("ret")
         if q is None or sup is None or ret is None:
@@ -52,6 +54,9 @@ def steady_flows(rows: list[dict[str, Any]], valves: list[tuple[str, str]], min_
         if q < min_q or dt < min_dt:
             continue
         if (r.get("comp") or 0) < COMP_MIN or (r.get("dhw") or 0) > DHW_MAX or (r.get("df") or 0) > DEFROST_MAX:
+            continue
+        # Også timen før skal have kørt hele vejen: i timen efter en start er de udglattede følere bagud, og ΔT er for lille
+        if ((by_ts.get(r["ts"] - 3600) or {}).get("comp") or 0) < COMP_MIN:
             continue
         if r.get("pump") is not None and r["pump"] < PUMP_MIN:
             continue

@@ -181,6 +181,10 @@ Attributten `flow_search` viser `værn` (opstart/stopværn og målet), `startlø
   - `nætter`: kl. 21 → 06 i 14 nætter, med varme, ude, hvert rums stigning og stigningen i forhold til rummenes snit, telestaternes åbne timer og flowet pr. mønster
   - `ændringer`: før/efter for hver begivenhed i tiltagskalenderen. Det er medianer af op til fire hele nætter på hver side og flowet pr. mønster fire døgn på hver side.
 - **Begivenheder med »ignorer«** (fx følere i en kop) tæller ikke med i flowet.
+- **Fra 0.42.1:**
+  - Timen efter en opstart tæller ikke, fordi kompressoren også skal have kørt hele timen før.
+  - Varmecentralen (*Rum med varmecentralen*) er ikke med i rummenes snit.
+  - En begivenhed, der nævner en anden kilde, vises ikke under denne kilde.
 - **Kortet** *Energitiltag* viser flowet nu, en graf over nætterne med ændringerne som nummererede streger og en før/efter-tabel pr. ændring.
 - Alt regnes forfra hver time ud fra HA's timestatistik (21 døgn).
 

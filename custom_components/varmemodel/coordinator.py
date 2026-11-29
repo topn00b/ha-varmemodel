@@ -616,8 +616,9 @@ class VarmemodelCoordinator:
                     continue
                 e2 = dt_util.parse_datetime(str(ev.get("end"))) or d
                 text = f"{ev.get('summary') or ''} {ev.get('description') or ''}".lower()
+                src = self.measure_source(text)
                 events.append({"navn": ev.get("summary"), "ts": d.timestamp(), "til": e2.timestamp(),
-                               "ignorer": any(w in text for w in LEARN_IGNORE_WORDS)})
+                               "ignorer": any(w in text for w in LEARN_IGNORE_WORDS), "kilde": src.sid if src else None})
         view = {}
         for s in srcs:
             view[s.sid] = await get_instance(self.hass).async_add_executor_job(self._history_sync, s, sorted(events, key=lambda x: x["ts"]))
@@ -628,7 +629,9 @@ class VarmemodelCoordinator:
         """Timedata for kilden og dens rum de seneste HISTORY_DAYS døgn → flow pr. time, nætter og før/efter pr. ændring."""
         end = dt_util.utcnow().replace(minute=0, second=0, microsecond=0)
         start = end - timedelta(days=HISTORY_DAYS)
-        rooms = [r for r in self.rooms_cfg if r.get("source") == s.sid]
+        # Kildens rum – ikke varmecentralen (fx et uopvarmet teknikrum), som varmes af rørene og ville trække snittet skævt
+        plant = self._id(CONF_PLANT_ROOM)
+        rooms = [r for r in self.rooms_cfg if r.get("source") == s.sid and r["key"] != plant]
         room_ids = {r["key"] for r in rooms}
         outdoor = self._id(CONF_OUTDOOR)
         sup, ret, heat = s.eid(CONF_LOOP_SUPPLY), s.eid(CONF_LOOP_RETURN), s.eid(CONF_HEAT)
@@ -668,8 +671,9 @@ class VarmemodelCoordinator:
                           first, dt_util.as_local(end))
         now_ts = end.timestamp()
         last = flows[-1] if flows and flows[-1]["ts"] >= now_ts - 2 * 3600 else None
+        # Ændringer for denne kilde (en begivenhed, der nævner en anden kilde – fx luft-luft-enheden – hører ikke til her)
         changes = [{"navn": e["navn"], "tid": _ts_local_iso(e["ts"]), "ignorer": e["ignorer"], **hist_compare(e["ts"], nts, flows)}
-                   for e in events if start.timestamp() <= e["ts"] <= now_ts]
+                   for e in events if start.timestamp() <= e["ts"] <= now_ts and e.get("kilde") in (None, s.sid)]
         return {"nu": {"flow": last["flow"], "mønster": last["mønster"], "tid": _ts_local_iso(last["ts"]), "dt": last["dt"], "q": last["q"]}
                 if last else None,
                 "seneste": ({"flow": flows[-1]["flow"], "mønster": flows[-1]["mønster"], "tid": _ts_local_iso(flows[-1]["ts"])} if flows else None),

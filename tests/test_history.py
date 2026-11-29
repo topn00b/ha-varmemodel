@@ -22,14 +22,14 @@ def test_flow_and_patterns() -> None:
 
 
 def test_steady_flows_keeps_only_calm_hours() -> None:
-    """Kun timer med rolig drift tæller: hele timen kompressor og pumpe, intet varmt vand, lidt afrimning, telestater helt
-    åbne eller lukkede, ΔT og varme store nok. Uden valgt pumpe (None) springes pumpekravet over."""
-    rows = [_row(0), _row(3600, comp=50.0), _row(7200, dhw=10.0), _row(10800, df=8.0), _row(14400, pump=30.0),
-            _row(18000, v={"sensor.gang": 60.0, "sensor.kontor": 30.0, "sensor.sov": 0.0}), _row(21600, sup=28.0, ret=27.0),
-            _row(25200, q=1.0), _row(28800, v={"sensor.gang": 60.0, "sensor.kontor": 60.0, "sensor.sov": 0.0}), _row(32400, pump=None),
-            {**_row(36000), "q": None}]
+    """Kun timer med rolig drift tæller: hele timen kompressor (også timen før – ingen opstart) og pumpe, intet varmt vand,
+    lidt afrimning, telestater helt åbne eller lukkede, ΔT og varme store nok. Uden valgt pumpe (None) springes pumpekravet over."""
+    rows = [{**_row(-3600), "q": None}, _row(0), _row(3600, comp=50.0), _row(7200), _row(10800, dhw=10.0), _row(14400, df=8.0),
+            _row(18000, pump=30.0), _row(21600, v={"sensor.gang": 60.0, "sensor.kontor": 30.0, "sensor.sov": 0.0}),
+            _row(25200, sup=28.0, ret=27.0), _row(28800, q=1.0),
+            _row(32400, v={"sensor.gang": 60.0, "sensor.kontor": 60.0, "sensor.sov": 0.0}), _row(36000, pump=None), {**_row(39600), "q": None}]
     f = steady_flows(rows, V)
-    assert [x["ts"] for x in f] == [0, 28800, 32400]
+    assert [x["ts"] for x in f] == [0, 32400, 36000]  # 7200 er timen efter en kort kørsel (opstart)
     assert f[0]["mønster"] == "alle åbne" and f[1]["mønster"] == "Soveværelse lukket" and f[1]["lukket"] == ["Soveværelse"]
     assert f[0]["flow"] == 17.2 and f[0]["dt"] == 3.0
     t = typical_flows(f, 0, min_hours=1)
