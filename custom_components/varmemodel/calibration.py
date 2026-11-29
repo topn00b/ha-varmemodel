@@ -26,7 +26,7 @@ from math import sqrt
 from statistics import median
 from typing import Any
 
-from .const import AIR_RUN_KWH, OFF_MIN_WINDOWS, SUN_MIN_T, SUN_ROOM_MAX, WIND_ROOM_MAX, WIND_ROOM_MIN_T
+from .const import AIR_RUN_KWH, OFF_MIN_WINDOWS, SUN_MIN_T, SUN_ROOM_MAX, WIND_ROOM_COVER, WIND_ROOM_MAX, WIND_ROOM_MIN_T
 
 
 DEFAULT_GROUND = 9.0  # jordtemperatur i ca. 1–2 m dybde, °C
@@ -1164,9 +1164,11 @@ def fit_room(hours: list[RoomHour], block: int = 6, step: int = 3, min_blocks: i
                 # Med sol i modellen tæller kun blokke med vejrdata – en time uden data er ikke »ingen sol« (0.41.0)
                 and not (use_sun and any(h.sun is None for h in cur))
                 and not any((h.neighbours or {}).get(k) is None for k in nuse for h in cur)]
-        # Rummets egen vindfølsomhed (0.43.0), når vinden er kendt i mindst halvdelen af de brugbare blokke (og mindst min_blocks)
+        # Rummets egen vindfølsomhed (0.43.0), når vinden er kendt i mindst WIND_ROOM_COVER af de brugbare blokke (og mindst
+        # min_blocks) – så læres modellen af de blokke, der har vind (0.43.2: 30 % i stedet for halvdelen; vinden samles først
+        # fra en senere dato end rummenes øvrige data, og på 1. sal var vindens virkning tydelig på de nyeste uger)
         nwind = sum(1 for cur, _ in elig if all(h.wind is not None for h in cur))
-        use_wind = nwind >= max(min_blocks, 0.5 * len(elig))
+        use_wind = nwind >= max(min_blocks, WIND_ROOM_COVER * len(elig))
         for cur, prev in elig:
             if use_wind and any(h.wind is None for h in cur):
                 continue

@@ -704,5 +704,9 @@ def test_room_model_learns_its_own_wind() -> None:
     assert v_with["rmse"] < v_without["rmse"]
     nowind = fit_room([replace(h, wind=None) for h in hours])
     assert nowind.extra["wind_k_per_ms"] is None and nowind.extra["wind_mean_ms"] is None
+    # Vind i kun den sidste fjerdedel af timerne (under 30 % af blokkene): intet vindled; i den sidste halvdel: vindled
+    quarter = fit_room([replace(h, wind=None) if h.ts < len(hours) * 0.75 * 3600 else h for h in hours])
+    half = fit_room([replace(h, wind=None) if h.ts < len(hours) * 0.5 * 3600 else h for h in hours])
+    assert quarter.extra["wind_k_per_ms"] is None and half.extra["wind_k_per_ms"] is not None
     assert wind_terms({**ex, "wind_se": 0.05}) == (0.0, 0.0) and wind_terms({**ex, "wind_k_per_ms": -0.01}) == (0.0, 0.0)
 

@@ -179,7 +179,7 @@ Attributten `flow_search` viser `værn` (opstart/stopværn og målet), `startlø
 - **Afprøvningen** tester nu også modellen i 4 timer uden varme. Attributterne `uden_varme_præcision_4_timer`, `uden_varme_skævhed_4_timer` og `uden_varme_vinduer` viser resultatet, og rumkortet viser ⚠ ved mindst 0,3 °C skævhed.
 - **Afprøvningen** følger desuden læringens opstilling: starten er timen før tilførslen. Før var tilførslen forskudt én time.
 - **Anlægskortet** viser gulvkredsens flow ved pumpen.
-- **Rummets egen vind (0.43.1):** når vinden er kendt i mindst halvdelen af et rums brugbare blokke, lærer rummodellen rummets ekstra afkøling pr. m/s (`vind_afkøling_pr_ms`, °C/t ved 20 K, og `vind_snit_ms`).
+- **Rummets egen vind (0.43.1, 0.43.2):** når vinden er kendt i mindst 30 % af et rums brugbare blokke, lærer rummodellen rummets ekstra afkøling pr. m/s (`vind_afkøling_pr_ms`, °C/t ved 20 K, og `vind_snit_ms`).
   - Afkølingen i modellen er afkølingen ved rummets snitvind. Planen regner vejrudsigtens vind med time for time for det rum. Husets fælles vindfaktor bruges så ikke for rummet.
   - Leddet bruges kun, når det er positivt, højst 0,15 og mindst dobbelt så stort som usikkerheden.
 
