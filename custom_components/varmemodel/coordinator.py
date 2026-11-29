@@ -82,6 +82,7 @@ from .air_control import (
     w_lookup,
 )
 from .command import FLOW_HOLD, MIN_GAP, SLACK, Command, step
+from .history import compare as hist_compare, nights as hist_nights, steady_flows, typical_flows
 from .inputs import blocked_hours, build_hours, hourly_forecast, hourly_prices, hourly_sun, hourly_wind, quarter_prices, wind_loss_factor
 from .planner import FLOW_LOW_OPEN_S, FLOW_MAX as FLOW_MAX_C, PRIORITIES, PRIORITY_NAMES, PlanHour, PlanRoom, SourceModel, compare_even, estimate_room, flow_boost_step, make_air_plan, make_plan, merge_choices, simulate_rooms
 from .const import (
@@ -196,6 +197,7 @@ from .const import (
     CONF_PRICE_CAP_ENTITY,
     BLOCK_QUARTERS_MIN,
     WIND_LOSS_RANGE,
+    HISTORY_DAYS,
     WIND_MAX_PCT,
     WIND_MIN_T,
     WIND_NOTE_MIN,
@@ -367,6 +369,8 @@ class VarmemodelCoordinator:
         self.over_cap_from: str | None = None
         self.wind_info: dict[str, Any] = {"brugt": False, "grund": "ikke planlagt endnu"}  # vinden i planen (0.40.0)
         self.sun_info: dict[str, Any] = {"hus": False, "rum": [], "grund": "ikke planlagt endnu"}  # solen i planen (0.41.0)
+        # Historik for gulvkredsen og rummene (0.42.0): flow pr. time, nat for nat og før/efter for ændringer – pr. vandbåren kilde
+        self.history_view: dict[str, dict[str, Any]] = {}
         self.yesterday: dict[str, dict[str, Any]] = {}
         self.measures: list[dict[str, Any]] = []
         self.commands: dict[str, dict[str, Any]] = {}
@@ -505,6 +509,9 @@ class VarmemodelCoordinator:
             async_track_time_change(self.hass, self._on_night, hour=CALIBRATION_HOUR, minute=CALIBRATION_MINUTE, second=0)
         )
         self._unsubs.append(async_track_time_change(self.hass, self._on_replan, minute=[2, 17, 32, 47], second=0))
+        # Historikken regnes hver time, når timens statistik er lavet (og lidt efter start)
+        self._unsubs.append(async_track_time_change(self.hass, self._on_history, minute=8, second=0))
+        self._unsubs.append(async_call_later(self.hass, 150, self._on_history))
         if beid := self._id(CONF_BLOCK_NOW_ENTITY):
             # Blokering lige nu (fx prisloft pr. kvarter): planlæg straks, når den skifter, så varmepumperne følger med
             self._unsubs.append(async_track_state_change_event(self.hass, [beid], self._on_block_now))
@@ -578,6 +585,96 @@ class VarmemodelCoordinator:
 
     async def _on_start_delay(self, _now: datetime) -> None:
         await self.async_calibrate()
+
+    async def _on_history(self, _now: datetime | None = None) -> None:
+        """Gulvkredsens flow, nætterne og før/efter for ændringerne i kalenderen – regnes forfra hver time."""
+        try:
+            await self.async_history()
+        except Exception:  # noqa: BLE001 – historikken må aldrig vælte resten
+            _LOGGER.exception("Historikken kunne ikke regnes")
+
+    async def async_history(self) -> None:
+        srcs = [s for s in self.sources.values() if s.kind == SOURCE_HYDRONIC and s.eid(CONF_HEAT)
+                and s.eid(CONF_LOOP_SUPPLY) and s.eid(CONF_LOOP_RETURN)]
+        if not srcs:
+            self.history_view = {}
+            return
+        events: list[dict[str, Any]] = []
+        if cal := self._id(CONF_MEASURES_CALENDAR):
+            end = dt_util.now()
+            try:
+                resp = await self.hass.services.async_call(
+                    "calendar", "get_events", {"start_date_time": end - timedelta(days=HISTORY_DAYS), "end_date_time": end},
+                    target={"entity_id": cal}, blocking=True, return_response=True)
+            except Exception:  # noqa: BLE001
+                resp = None
+            for ev in ((resp or {}).get(cal) or {}).get("events") or []:
+                d = dt_util.parse_datetime(str(ev.get("start")))
+                if d is None and (dd := dt_util.parse_date(str(ev.get("start")))):
+                    d = datetime.combine(dd, datetime.min.time(), dt_util.get_default_time_zone())
+                if d is None:
+                    continue
+                e2 = dt_util.parse_datetime(str(ev.get("end"))) or d
+                text = f"{ev.get('summary') or ''} {ev.get('description') or ''}".lower()
+                events.append({"navn": ev.get("summary"), "ts": d.timestamp(), "til": e2.timestamp(),
+                               "ignorer": any(w in text for w in LEARN_IGNORE_WORDS)})
+        view = {}
+        for s in srcs:
+            view[s.sid] = await get_instance(self.hass).async_add_executor_job(self._history_sync, s, sorted(events, key=lambda x: x["ts"]))
+        self.history_view = view
+        self._notify()
+
+    def _history_sync(self, s: SourceState, events: list[dict[str, Any]]) -> dict[str, Any]:
+        """Timedata for kilden og dens rum de seneste HISTORY_DAYS døgn → flow pr. time, nætter og før/efter pr. ændring."""
+        end = dt_util.utcnow().replace(minute=0, second=0, microsecond=0)
+        start = end - timedelta(days=HISTORY_DAYS)
+        rooms = [r for r in self.rooms_cfg if r.get("source") == s.sid]
+        room_ids = {r["key"] for r in rooms}
+        outdoor = self._id(CONF_OUTDOOR)
+        sup, ret, heat = s.eid(CONF_LOOP_SUPPLY), s.eid(CONF_LOOP_RETURN), s.eid(CONF_HEAT)
+        want = room_ids | {sup, ret, heat} | ({outdoor} if outdoor else set())
+        stats = statistics_during_period(self.hass, start, end, want, "hour", {"energy": "kWh", "temperature": "°C"}, {"change", "mean"})
+        rows: dict[int, dict[str, Any]] = {}
+        for stat_id, lst in stats.items():
+            for x in lst:
+                rows.setdefault(int(_ts(x["start"])), {})[stat_id] = x
+        pump_min: dict[int, float] = {}
+        if pe := s.eid(CONF_LOOP_PUMP):
+            a = max(start, end - timedelta(days=BACKFILL_DAYS))
+            res = history.get_significant_states(self.hass, a, end, [pe], include_start_time_state=True, significant_changes_only=False)
+            ch = [(x.last_changed.timestamp(), x.state == "on") for x in res.get(pe, []) if isinstance(x, State)
+                  and x.state not in ("unknown", "unavailable")]
+            pump_min = agg.minutes_per_hour(agg.intervals(ch, end.timestamp()), a.timestamp(), end.timestamp())
+        ign = [(e["ts"], max(e["til"], e["ts"] + 3600)) for e in events if e["ignorer"]]
+        valves = [(r["key"], r["name"] or r["key"]) for r in rooms if r.get("valve")]
+        hrows, room_t, q_h, t_out, vmin = [], {}, {}, {}, {}
+        for ts in sorted(rows):
+            r = rows[ts]
+
+            def val(eid: str | None, fld: str) -> float | None:
+                return _num((r.get(eid) or {}).get(fld)) if eid else None
+
+            sc = s.collected.get(str(ts), {})
+            v = (self.collected.get(str(ts), {}) or {}).get("v") or {}
+            room_t[ts] = {k: val(k, "mean") for k in room_ids}
+            q_h[ts], t_out[ts], vmin[ts] = val(heat, "change"), val(outdoor, "mean"), v
+            if any(a <= ts < b for a, b in ign):
+                continue  # fx følere i en kop – timen tæller ikke
+            hrows.append({"ts": ts, "q": q_h[ts], "sup": val(sup, "mean"), "ret": val(ret, "mean"), "comp": sc.get("comp"),
+                          "dhw": sc.get("dhw"), "df": sc.get("df"), "pump": pump_min.get(ts) if pe else None, "v": v})
+        flows = steady_flows(hrows, valves)
+        first = dt_util.as_local(start) + timedelta(days=1)
+        nts = hist_nights(room_t, q_h, t_out, vmin, [(r["key"], r["name"] or r["key"]) for r in rooms], valves, flows,
+                          first, dt_util.as_local(end))
+        now_ts = end.timestamp()
+        last = flows[-1] if flows and flows[-1]["ts"] >= now_ts - 2 * 3600 else None
+        changes = [{"navn": e["navn"], "tid": _ts_local_iso(e["ts"]), "ignorer": e["ignorer"], **hist_compare(e["ts"], nts, flows)}
+                   for e in events if start.timestamp() <= e["ts"] <= now_ts]
+        return {"nu": {"flow": last["flow"], "mønster": last["mønster"], "tid": _ts_local_iso(last["ts"]), "dt": last["dt"], "q": last["q"]}
+                if last else None,
+                "seneste": ({"flow": flows[-1]["flow"], "mønster": flows[-1]["mønster"], "tid": _ts_local_iso(flows[-1]["ts"])} if flows else None),
+                "typisk": typical_flows(flows, now_ts - 7 * 86400), "nætter": nts[-14:], "ændringer": changes[-8:],
+                "timer": len(flows), "fra": _ts_local_iso(start.timestamp())}
 
     async def _on_night(self, _now: datetime) -> None:
         await self.async_calibrate()

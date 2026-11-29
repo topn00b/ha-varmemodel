@@ -113,6 +113,8 @@ SUN_ROOM_MAX = 1.0
 SUN_HOUSE_MAX_KW = 6.0
 SUN_MIN_T = 2.0
 SUN_NOTE_KWH = 0.5
+# Historik (0.42.0): gulvkredsens flow, nætterne og før/efter for ændringerne i kalenderen regnes over så mange døgn
+HISTORY_DAYS = 21
 # En sådan time er delvist fri for vandbårne kilder, når de blokerede kvarterer ligger samlet i den ene ende og mindst så
 # mange kvarterer er frie: den frie del bruges som fortsættelse af nabotimen (fx rødt fra 06:30 → varme til 06:30)
 PARTIAL_FREE_MIN = 2

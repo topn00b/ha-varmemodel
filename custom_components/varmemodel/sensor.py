@@ -12,7 +12,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.util import dt as dt_util
 
 from . import VarmemodelConfigEntry
-from .const import CONF_COMPRESSOR, CONF_DEFROST, CONF_DHW_TEMP, CONF_LOOP_RETURN, CONF_LOOP_SUPPLY, FIT_KEYS, SOURCE_HYDRONIC
+from .const import CONF_COMPRESSOR, CONF_DEFROST, CONF_DHW_TEMP, CONF_HEAT, CONF_LOOP_RETURN, CONF_LOOP_SUPPLY, FIT_KEYS, SOURCE_HYDRONIC
 from .coordinator import SourceState, VarmemodelCoordinator, after_red
 from .entity import VarmemodelEntity
 
@@ -38,6 +38,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: VarmemodelConfigEntry, a
                 ents.append(HotWaterSensor(c, s))
             if s.eid(CONF_LOOP_SUPPLY) and s.eid(CONF_LOOP_RETURN):
                 ents.append(NeutralReturnSensor(c, s))
+                if s.eid(CONF_HEAT):
+                    ents.append(FloorLoopSensor(c, s))
             ents += [PlanNowSensor(c, s), CommandSensor(c, s), PlanValueSensor(c, s, "plan_flow", "flow", "°C", 1),
                      PlanCostSensor(c, s)]
         else:
@@ -255,6 +257,39 @@ class NeutralReturnSensor(SourceEntity, SensorEntity):
             "fordeler_ind": loop.get("ind"), "fordeler_retur": loop.get("retur"),
             "metode": "fordelerens retur, når gulvkredsen har cirkuleret mindst 10 min. uden varme (kompressoren står eller laver "
                       "varmt vand) og ind og retur ligger inden for 0,3 °C; bunden for fremløbet er den + 3 °C",
+        }
+
+
+class FloorLoopSensor(SourceEntity, SensorEntity):
+    """Gulvkredsens flow (0.42.0), regnet af varmebalancen i den seneste time med rolig drift: varmen ÷ (4,18 × fordelerens ΔT).
+    Ukendt, når der ikke har været rolig drift de seneste to timer. Attributterne har flowet pr. mønster af åbne kredse
+    (7 døgn), nat for nat (rummenes stigning, i forhold til snittet, telestaternes timer og flowet) og før/efter for hver
+    ændring i kalenderen."""
+
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = "L/min"
+    _attr_suggested_display_precision = 1
+    _attr_icon = "mdi:pipe"
+    _unrecorded_attributes = frozenset({"typisk", "nætter", "ændringer"})
+
+    def __init__(self, coordinator: VarmemodelCoordinator, s: SourceState) -> None:
+        super().__init__(coordinator, s, "floor_loop")
+
+    def _v(self) -> dict[str, Any]:
+        return self.coordinator.history_view.get(self.src.sid) or {}
+
+    @property
+    def native_value(self) -> float | None:
+        return (self._v().get("nu") or {}).get("flow")
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        v = self._v()
+        return {
+            "mønster": (v.get("nu") or {}).get("mønster"), "tid": (v.get("nu") or {}).get("tid"), "seneste": v.get("seneste"),
+            "typisk": v.get("typisk"), "nætter": v.get("nætter"), "ændringer": v.get("ændringer"), "timer_med_rolig_drift": v.get("timer"),
+            "metode": "flow = varmen i timen ÷ (4,18 × fordelerens fremløb − retur) i timer med rolig drift: kompressoren kørte hele "
+                      "timen, ingen varmt vand, gulvkredsens pumpe kørte, hver telestat helt åben eller lukket, ΔT mindst 1,5 °C",
         }
 
 

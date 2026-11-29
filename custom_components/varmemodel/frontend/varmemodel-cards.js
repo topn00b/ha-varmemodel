@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.41.0';
+  const VERSION = '0.42.0';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -724,10 +724,95 @@
   }
 
   // ------------------------------------------------------------------ energitiltag
+  // ------------------------------------------------------------------ gulvkreds og ændringer (0.42.0)
+  // Nat for nat (kl. 21 → 06): hvert rums stigning i forhold til rummenes snit, med kalenderens ændringer som nummererede
+  // markeringer – så det ses, hvad en justering på fordeleren gjorde. Flowet er regnet af varmen og fordelerens ΔT.
+  const RCOL = [GR, BL, OR, PU, RE, YE, ORT];
+  function loopBox(h, s) {
+    const e = s.e('floor_loop'); const x = st(h, e); if (!x) return '';
+    const a = x.attributes || {}; const nts = a['nætter'] || []; const chg = (a['ændringer'] || []).filter((c) => !c.ignorer);
+    const now = num(x.state);
+    const typ = Object.entries(a.typisk || {}).sort((p, q) => q[1].timer - p[1].timer);
+    let o = `<div class="h2">${esc(s.name)}: fordeler og rum</div>`;
+    o += `<div class="sm">Gulvkredsen nu: <span class="v" data-e="${esc(e)}">${now === null ? '–' : fmt(now, 1) + ' L/min'}</span>`
+      + (a['mønster'] ? ` (${esc(a['mønster'])})` : (a.seneste ? ` <span class="mut">· seneste rolige time ${esc(when(a.seneste.tid))}: ${fmt(a.seneste.flow, 1)} L/min (${esc(a.seneste['mønster'])})</span>` : ''))
+      + (typ.length ? ` · <span class="mut">7 døgn: ${typ.map(([k, v]) => `${esc(k)} ${fmt(v.flow, 1)}`).join(' · ')} L/min</span>` : '') + '</div>';
+    if (nts.length >= 2) {
+      const names = [...new Set(nts.flatMap((n) => Object.keys(n.rel || {})))];
+      const W = 640, H1 = 170, H2 = 70, L = 34, R = 10, n = nts.length;
+      const xs = (i) => L + (n === 1 ? 0 : (i * (W - L - R)) / (n - 1));
+      const vals = nts.flatMap((nn) => Object.values(nn.rel || {})); const mx = Math.max(0.5, ...vals.map((v) => Math.abs(v)));
+      const ys = (v) => 12 + ((H1 - 34) * (mx - v)) / (2 * mx);
+      let g = `<line x1="${L}" x2="${W - R}" y1="${ys(0)}" y2="${ys(0)}" stroke="var(--divider-color)"/>`;
+      for (const v of [mx, -mx]) g += `<text x="${L - 4}" y="${ys(v) + 4}" text-anchor="end">${sgn(v, 1)}</text>`;
+      nts.forEach((nn, i) => { if (i % Math.ceil(n / 7) === 0 || i === n - 1) g += `<text x="${xs(i)}" y="${H1 - 8}" text-anchor="middle">${esc(String(nn.nat).slice(8, 10))}/${esc(String(nn.nat).slice(5, 7))}</text>`; });
+      // ændringerne som lodrette streger: placeret mellem nætterne efter tidspunktet
+      const tx = (t) => { let i = nts.findIndex((nn) => nn.fra > t); if (i < 0) i = n; return i === 0 ? xs(0) - 8 : i >= n ? xs(n - 1) + 8 : (xs(i - 1) + xs(i)) / 2; };
+      chg.forEach((c, k) => { const t = Date.parse(c.tid) / 1000; const X = tx(t); g += `<line x1="${X}" x2="${X}" y1="8" y2="${H1 - 20}" stroke="${ORT}" stroke-dasharray="4 3"/><text x="${X + 3}" y="16" fill="${ORT}">${k + 1}</text>`; });
+      names.forEach((nm, j) => {
+        const col = RCOL[j % RCOL.length];
+        const pts = nts.map((nn, i) => (nn.rel && nn.rel[nm] != null ? [xs(i), ys(nn.rel[nm]), nn] : null)).filter(Boolean);
+        if (pts.length > 1) g += `<polyline fill="none" stroke="${col}" stroke-width="2" points="${pts.map((p) => p[0] + ',' + p[1]).join(' ')}"/>`;
+        pts.forEach((p) => { g += `<circle cx="${p[0]}" cy="${p[1]}" r="3" fill="${col}"><title>${esc(nm)} ${esc(p[2].nat)}: ${sgn(p[2].rel[nm], 2)} °C i forhold til snittet (steg ${sgn(p[2].stigning[nm], 2)} °C, ${fmt(p[2].kwh, 0)} kWh varme, ${fmt(p[2].ude, 1)} °C ude)</title></circle>`; });
+      });
+      // flowet med alle kredse åbne (eller det hyppigste mønster) pr. nat
+      const pat = nts.some((nn) => (nn.flow || {})['alle åbne'] != null) ? 'alle åbne' : (typ[0] || [null])[0];
+      let g2 = '';
+      if (pat) {
+        const fv = nts.map((nn) => (nn.flow || {})[pat] ?? null); const fx = fv.filter((v) => v !== null);
+        if (fx.length) {
+          const lo = Math.min(...fx) - 1, hi = Math.max(...fx) + 1; const yf = (v) => 8 + ((H2 - 24) * (hi - v)) / (hi - lo || 1);
+          fv.forEach((v, i) => { if (v !== null) g2 += `<circle cx="${xs(i)}" cy="${yf(v)}" r="3" fill="${BL}"><title>${esc(nts[i].nat)}: ${fmt(v, 1)} L/min (${esc(pat)})</title></circle>`; });
+          const fp = fv.map((v, i) => (v === null ? null : xs(i) + ',' + yf(v))).filter(Boolean);
+          if (fp.length > 1) g2 += `<polyline fill="none" stroke="${BL}" stroke-width="1.5" points="${fp.join(' ')}"/>`;
+          g2 += `<text x="${L - 4}" y="${yf(hi - 1) + 4}" text-anchor="end">${fmt(hi - 1, 0)}</text><text x="${L - 4}" y="${yf(lo + 1) + 4}" text-anchor="end">${fmt(lo + 1, 0)}</text>`;
+          chg.forEach((c) => { const X = tx(Date.parse(c.tid) / 1000); g2 += `<line x1="${X}" x2="${X}" y1="4" y2="${H2 - 16}" stroke="${ORT}" stroke-dasharray="4 3"/>`; });
+          g2 += `<text x="${W - R}" y="${H2 - 4}" text-anchor="end">L/min, ${esc(pat)}</text>`;
+        }
+      }
+      o += `<svg viewBox="0 0 ${W} ${H1}" style="width:100%">${g}</svg>` + (g2 ? `<svg viewBox="0 0 ${W} ${H2}" style="width:100%">${g2}</svg>` : '');
+      o += `<div class="leg">${names.map((nm, j) => `<span style="color:${RCOL[j % RCOL.length]}">●</span> ${esc(nm)}`).join(' · ')} · rummets stigning kl. 21 → 06 i forhold til snittet (°C)`
+        + `${chg.length ? ' · <span style="color:' + ORT + '">┆</span> ændring' : ''}</div>`;
+    } else {
+      o += '<div class="mut sm">Nætterne vises, når der er mindst to hele nætter med data.</div>';
+    }
+    // før/efter for hver ændring (nyeste først)
+    const u = (txt, v, unit) => (v == null ? '–' : `${txt} ${unit}`);
+    if (chg.length) {
+      o += '<div class="wrap"><table><tr><th>Ændring</th><th>Rum / kreds</th><th class="n">Før</th><th class="n">Efter</th><th class="n">Forskel</th></tr>';
+      [...chg].map((c, k) => [c, k]).reverse().forEach(([c, k]) => {
+        const head = `<td rowspan="RS"><b>${k + 1}</b> ${esc(c.navn)}<div class="mut sm">${esc(whenM(c.tid))} · ${c['nætter_før']} nætter før · ${c['nætter_efter']} efter</div></td>`;
+        const rows = [];
+        for (const [nm, r] of Object.entries(c.rum || {})) {
+          const d = r.rel_før != null && r.rel_efter != null ? r.rel_efter - r.rel_før : null;
+          rows.push(`<td>${esc(nm)} <span class="mut sm">i forhold til snittet</span></td><td class="n">${u(sgn(r.rel_før, 2), r.rel_før, '°C')}</td><td class="n">${u(sgn(r.rel_efter, 2), r.rel_efter, '°C')}</td><td class="n ${d > 0.05 ? 'green' : d < -0.05 ? 'amber' : ''}">${sgn(d, 2)}</td>`);
+          if (r.åben_før != null || r.åben_efter != null) {
+            const dd = r.åben_før != null && r.åben_efter != null ? r.åben_efter - r.åben_før : null;
+            rows.push(`<td class="mut sm">${esc(nm)}: telestat åben om natten</td><td class="n sm">${u(fmt(r.åben_før, 1), r.åben_før, 't')}</td><td class="n sm">${u(fmt(r.åben_efter, 1), r.åben_efter, 't')}</td><td class="n sm">${sgn(dd, 1)}</td>`);
+          }
+        }
+        for (const [pk, f] of Object.entries(c.flow || {})) {
+          if (f.før == null && f.efter == null) continue;
+          const d = f.før != null && f.efter != null ? f.efter - f.før : null;
+          rows.push(`<td>Gulvkreds: ${esc(pk)} <span class="mut sm">(${f.timer_før}/${f.timer_efter} timer)</span></td><td class="n">${u(fmt(f.før, 1), f.før, 'L/min')}</td><td class="n">${u(fmt(f.efter, 1), f.efter, 'L/min')}</td><td class="n">${sgn(d, 1)}</td>`);
+        }
+        if (!rows.length) rows.push('<td colspan="4" class="mut">Venter på data.</td>');
+        o += `<tr>${head.replace('RS', rows.length)}${rows[0]}</tr>` + rows.slice(1).map((r) => `<tr>${r}</tr>`).join('');
+      });
+      o += '</table></div>';
+    }
+    o += how(`lpHow-${s.id}`, 'Sådan er det regnet', 'Gulvkredsens flow måles ikke direkte. Det regnes af varmen: flow = varmen i timen ÷ (4,18 × fordelerens fremløb − retur), '
+      + 'kun i timer med rolig drift (kompressoren kørte hele timen, intet varmt vand, gulvkredsens pumpe kørte, hver telestat helt åben eller lukket, mindst 1,5 °C over fordeleren). '
+      + 'Nætterne (kl. 21 → 06) viser hvert rums stigning i forhold til rummenes snit, så en koldere nat med mere varme ikke ligner en forbedring. '
+      + 'Før og efter sammenligner op til fire hele nætter på hver side af ændringen (medianer) og flowet pr. mønster af åbne kredse i fire døgn på hver side. '
+      + 'Ændringerne kommer fra tiltagskalenderen – skriv dem dér med klokkeslæt. En nat varierer en del, så se på flere nætter før en ny justering.');
+    return o;
+  }
   class TiltagCard extends Base {
     static getStubConfig() { return {}; }
     body(h, vm) {
-      let o = '<div class="h2">Hvor taber rummene varmen hurtigst?</div><div class="wrap"><table><tr><th>Rum</th><th class="n">Falder °C/t ved 20 K</th><th class="n">Tidskonstant</th><th class="n">Brat afkøling pr. døgn</th><th class="n">Udluftninger</th><th>Varmekilde</th></tr>';
+      let o = vm.sources.filter((x) => x.kind === 'hydronic').map((s) => loopBox(h, s)).join('');
+      o += '<div class="h2">Hvor taber rummene varmen hurtigst?</div><div class="wrap"><table><tr><th>Rum</th><th class="n">Falder °C/t ved 20 K</th><th class="n">Tidskonstant</th><th class="n">Brat afkøling pr. døgn</th><th class="n">Udluftninger</th><th>Varmekilde</th></tr>';
       const rows = vm.rooms.map((r) => ({ r, a: at(h, r.model), v: sv(h, r.model) })).filter((x) => x.v !== null).sort((x, y) => y.v - x.v);
       for (const x of rows) {
         const ha = x.r.heat ? at(h, x.r.heat) : {};

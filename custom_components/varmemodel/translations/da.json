@@ -212,6 +212,9 @@
       },
       "neutral_return": {
         "name": "Gulvenes neutrale retur"
+      },
+      "floor_loop": {
+        "name": "Gulvkredsens flow"
       }
     },
     "button": {

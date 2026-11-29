@@ -2146,6 +2146,57 @@ async def test_sun_in_the_plan(ha: HomeAssistant) -> None:
     assert r2.sun_per_h == 0.0 and abs(r2.free_per_h - 0.2 * 0.1) < 1e-9 and c.sun_info["rum"] == []
 
 
+async def test_floor_loop_history_sensor(ha: HomeAssistant, monkeypatch) -> None:
+    """Historik (0.42.0): gulvkredsens flow regnes af timestatistikken (varme og fordelerens ΔT) i timer med rolig drift;
+    sensoren viser den seneste times flow, flowet pr. mønster, nætterne og før/efter for en ændring i kalenderen."""
+    from datetime import datetime as _dt
+
+    from homeassistant.config_entries import ConfigSubentry
+    from homeassistant.core import SupportsResponse
+
+    import custom_components.varmemodel.coordinator as co
+
+    c, s = await _lv_entry(ha, {"measures_calendar": "calendar.tiltag"},
+                           {"loop_supply_temp": "sensor.ford_ind", "loop_return_temp": "sensor.ford_retur"})
+    for name, eid, valve in (("Gang", "sensor.rum_1", "binary_sensor.v1"), ("Kontor", "sensor.rum_2", "binary_sensor.v2")):
+        ha.config_entries.async_add_subentry(c.entry, ConfigSubentry(data={"name": name, "temperature": eid, "heat_source": s.sid,
+                                                                           "valve": valve}, subentry_type="room", title=name, unique_id=None))
+    await ha.async_block_till_done()
+    c = c.entry.runtime_data
+    s = next(iter(c.sources.values()))
+    end = int(time.time() // 3600 * 3600)
+    loc = dt_util.get_default_time_zone()
+    change = end - 2 * 86400 - 3 * 3600  # ændringen for to døgn og 3 timer siden
+    stats: dict[str, list] = {k: [] for k in ("sensor.vp_varme", "sensor.ford_ind", "sensor.ford_retur", "sensor.rum_1", "sensor.rum_2", "sensor.ude")}
+    for ts in range(end - 21 * 86400, end, 3600):
+        after = ts >= change
+        stats["sensor.vp_varme"].append({"start": ts, "change": 3.6})
+        stats["sensor.ford_ind"].append({"start": ts, "mean": 30.0})
+        stats["sensor.ford_retur"].append({"start": ts, "mean": 26.8 if after else 27.0})
+        stats["sensor.ude"].append({"start": ts, "mean": 2.0})
+        hour = _dt.fromtimestamp(ts, loc).hour
+        night_pos = (hour - 21) % 24  # 0 kl. 21 … 8 kl. 05
+        g = 20.0 + (0.7 if after else 0.3) * min(max(night_pos, 0), 9) / 9 if night_pos < 9 else 20.0
+        stats["sensor.rum_1"].append({"start": ts, "mean": g})
+        stats["sensor.rum_2"].append({"start": ts, "mean": 20.0})
+        s.collected[str(ts)] = {"comp": 60.0, "dhw": 0.0, "df": 0.0}
+        c.collected[str(ts)] = {"v": {"sensor.rum_1": 60.0, "sensor.rum_2": 0.0 if after else 60.0}}
+    monkeypatch.setattr(co, "statistics_during_period", lambda hass, a, b, ids, period, units, types: {k: v for k, v in stats.items() if k in ids})
+    ev = {"summary": "Kontor et hak ned", "start": _dt.fromtimestamp(change, loc).isoformat(), "end": _dt.fromtimestamp(change + 900, loc).isoformat()}
+    ha.services.async_register("calendar", "get_events", lambda call: {"calendar.tiltag": {"events": [ev]}}, supports_response=SupportsResponse.ONLY)
+    await c.async_history()
+    await ha.async_block_till_done()
+    st = next(x for x in ha.states.async_all("sensor") if x.entity_id.endswith("floor_loop_flow"))
+    assert float(st.state) == round(3.6 / (4.18 * 3.2) * 60, 1) and st.attributes["unit_of_measurement"] == "L/min"
+    a = st.attributes
+    assert a["mønster"] == "Kontor lukket" and a["typisk"]["Kontor lukket"]["flow"] == 16.1
+    assert a["nætter"] and a["nætter"][-1]["rel"]["Gang"] > a["nætter"][0]["rel"]["Gang"]
+    ch = a["ændringer"][0]
+    assert ch["navn"] == "Kontor et hak ned" and ch["nætter_før"] == 4 and ch["nætter_efter"] >= 1
+    assert ch["flow"]["alle åbne"]["før"] == 17.2 and ch["flow"]["Kontor lukket"]["efter"] == 16.1
+    assert ch["rum"]["Kontor"]["åben_før"] == 9.0 and ch["rum"]["Kontor"]["åben_efter"] == 0.0
+
+
 async def test_own_flow_periods_are_tracked(ha: HomeAssistant) -> None:
     """Perioderne med Varmemodels eget fremløb gemmes med varmekilden: ved en opdatering midt i en periode regnes den fra
     søgningens første logpunkt; kontakten lukker og åbner perioder; gamle perioder ryddes."""

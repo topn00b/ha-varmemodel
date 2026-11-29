@@ -174,6 +174,16 @@ Attributten `flow_search` viser `værn` (opstart/stopværn og målet), `startlø
 
 **Varmemodel mod jævn drift (0.30.0):** hvad havde den samme varme kostet, hvis varmepumpen bare havde kørt jævnt? For hvert afsluttet døgn med priser i planloggen gemmes én række: Varmemodels faktiske drift (målt el × timens pris), varmen lagt jævnt over døgnet, og jævnt med varmepumpen slukket kl. 17–21. De to jævne regnes med husets egen COP-model ved timens udetemperatur og det fremløb, effekten kræver – dog mindst varmepumpens laveste effekt (under den kører den i ryk) – og med rimens faktor. Kun rumvarme i timer uden varmt vand, ens for alle tre, og kun døgn med mindst 18 sådanne timer. Som kontrol står også, hvad samme model giver for Varmemodels egne timer. Attributten `sammenligning` på *Planens pris* har i går, de seneste 7 og 30 døgn og døgnene enkeltvis (62 døgn gemmes); anlæg-kortet viser det i boksen *Varmemodel mod jævn drift*. Jævn drift holder rummene varmere om dagen – oversigten sammenligner kun prisen for den samme varme.
 
+**Gulvkreds og ændringer (0.42.0):** med fordelerens fremløb og retur valgt på en vandbåren kilde (og en varmemåler) får kilden sensoren *Gulvkredsens flow* (L/min).
+- **Flowet** regnes af varmebalancen: varmen i timen ÷ (4,18 × fremløb − retur). Det regnes kun i timer med rolig drift: kompressoren kørte hele timen, intet varmt vand, højst få minutters afrimning, gulvkredsens pumpe kørte, hver telestat var helt åben eller lukket, og der var mindst 1,5 °C over fordeleren.
+- **Sensoren** viser den seneste rolige time (ukendt, når den er over to timer gammel). Attributterne har:
+  - `typisk`: flow pr. mønster af åbne kredse over 7 døgn, fx »alle åbne« og »Soveværelse lukket«
+  - `nætter`: kl. 21 → 06 i 14 nætter, med varme, ude, hvert rums stigning og stigningen i forhold til rummenes snit, telestaternes åbne timer og flowet pr. mønster
+  - `ændringer`: før/efter for hver begivenhed i tiltagskalenderen. Det er medianer af op til fire hele nætter på hver side og flowet pr. mønster fire døgn på hver side.
+- **Begivenheder med »ignorer«** (fx følere i en kop) tæller ikke med i flowet.
+- **Kortet** *Energitiltag* viser flowet nu, en graf over nætterne med ændringerne som nummererede streger og en før/efter-tabel pr. ændring.
+- Alt regnes forfra hver time ud fra HA's timestatistik (21 døgn).
+
 **Sol i planen (0.41.0):** vejrudsigtens skydække og UV giver solen time for time, regnet som i kalibreringen: 1 − skydække/100 i dagslys og 0 om natten.
 - **Rummene:** et rum med et sikkert lært sol-led (°C pr. time med klar sol) får solen med i forudsigelsen time for time. Sikkert betyder positivt, højst 1 °C pr. time og mindst dobbelt så stort som usikkerheden. Et usikkert sol-led lægges som gennemsnit i rummets gratis varme, så snittet stadig passer.
 - **Huset:** når husets *gratis varme fra solen ved klar himmel* (kW, fra vejr-fittet) er lært og sikkert, trækkes solen i forhold til normalen fra varmebehovet. Solrige timer kræver mindre varme, og overskyede timer og nætter lidt mere.
