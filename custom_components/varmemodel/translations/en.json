@@ -10,7 +10,7 @@
           "weather": "Weather (wind, cloud cover, UV)",
           "indoor_temps": "Room temperatures (only if you don't add rooms)",
           "window_days": "Days of data used for calibration",
-          "price_entity": "Electricity price (entity with hourly prices)",
+          "price_entity": "Electricity price incl. tariffs and taxes",
           "price_attribute": "Price: attribute holding the list (empty = auto)",
           "block_entity": "Blocked hours (schedule)",
           "block_codes": "Codes meaning blocked (comma separated)",
@@ -20,7 +20,7 @@
           "plant_room_loss": "Plant room heat loss (W/K)",
           "block_now_entity": "Block right now",
           "block_now_states": "Blocking states",
-          "block_quarters_entity": "Blocked quarter-hours",
+          "block_quarters_entity": "Blocked quarter-hours (optional)",
           "price_cap_entity": "Price cap (number helper)",
           "ground_temp": "Ground temperature"
         },
@@ -28,14 +28,14 @@
           "weather": "E.g. Met.no. Wind, direction, cloud cover and UV are stored hourly so the effect of wind and sun can be calibrated.",
           "indoor_temps": "Otherwise the indoor temperature is the average of the rooms included in the plan.",
           "block_entity": "E.g. a zone schedule. Format: \"HOURINDEX|codes\" (hours since 1970 UTC, one code per hour) or a list with time and value.",
-          "price_entity": "The price should include tariffs. The list needs time (start/t/time) and price (el/value/price) per hour or quarter.",
+          "price_entity": "The price must include tariffs and taxes, e.g. Energi Data Service with automatic tariffs. The list needs time (start/t/time/hour) and price (el/value/price) per quarter-hour or hour – quarter-hour prices are best.",
           "measures_calendar": "Each event is a measure (e.g. sealing). Heat loss is computed before and after its date.",
           "plant_room": "An unheated room (basement/utility room) warmed only by losses from the heating installation. Its loss to the ground is waste heat counted by the heat meter, so it is subtracted before the house heat loss is fitted, and the plan adds it to the demand.",
           "plant_room_loss": "Fixed heat loss of that room to the ground and outside (U·A of walls, floor and door). Kept fixed because it cannot be separated from the house heat loss with little data; a free fit is shown as diagnostics.",
           "block_now_entity": "Entity that blocks heating right now on top of the hourly schedule – e.g. a price status that is red when the quarter-hour price is above your cap. Heat pumps are stopped/not started while it is in one of the states below.",
           "block_now_states": "Comma separated, e.g. “red, on”.",
-          "block_quarters_entity": "Sensor with the attribute “kvarterer” (start times of blocked quarter-hours, e.g. above a price cap). An hour with at least 2 of them is planned as blocked, so heat is placed before it.",
-          "price_cap_entity": "The number helper holding the price cap in currency per kWh electricity that the blocked quarter-hours are derived from. When chosen, the cap is shown in the Varmemodel tab and can be changed there.",
+          "block_quarters_entity": "Leave empty and Varmemodel works out the quarter-hours above the price cap from the electricity price itself. Otherwise a sensor with the attribute “kvarterer” (start times of blocked quarter-hours). An hour with at least 2 of them is planned as blocked, so heat is placed before it.",
+          "price_cap_entity": "The number helper holding the price cap in currency per kWh electricity. Quarter-hours priced above the cap are blocked – no heating. The cap is shown in the Varmemodel tab and can be changed there.",
           "ground_temp": "Typical ground temperature at basement depth (about 8–10 °C in Northern Europe)."
         }
       }
@@ -54,7 +54,7 @@
           "weather": "Weather (wind, cloud cover, UV)",
           "indoor_temps": "Room temperatures (only if you don't add rooms)",
           "window_days": "Days of data used for calibration",
-          "price_entity": "Electricity price (entity with hourly prices)",
+          "price_entity": "Electricity price incl. tariffs and taxes",
           "price_attribute": "Price: attribute holding the list (empty = auto)",
           "block_entity": "Blocked hours (schedule)",
           "block_codes": "Codes meaning blocked (comma separated)",
@@ -64,7 +64,7 @@
           "plant_room_loss": "Plant room heat loss (W/K)",
           "block_now_entity": "Block right now",
           "block_now_states": "Blocking states",
-          "block_quarters_entity": "Blocked quarter-hours",
+          "block_quarters_entity": "Blocked quarter-hours (optional)",
           "price_cap_entity": "Price cap (number helper)",
           "ground_temp": "Ground temperature"
         },
@@ -72,14 +72,14 @@
           "weather": "E.g. Met.no. Wind, direction, cloud cover and UV are stored hourly so the effect of wind and sun can be calibrated.",
           "indoor_temps": "Otherwise the indoor temperature is the average of the rooms included in the plan.",
           "block_entity": "E.g. a zone schedule. Format: \"HOURINDEX|codes\" (hours since 1970 UTC, one code per hour) or a list with time and value.",
-          "price_entity": "The price should include tariffs. The list needs time (start/t/time) and price (el/value/price) per hour or quarter.",
+          "price_entity": "The price must include tariffs and taxes, e.g. Energi Data Service with automatic tariffs. The list needs time (start/t/time/hour) and price (el/value/price) per quarter-hour or hour – quarter-hour prices are best.",
           "measures_calendar": "Each event is a measure (e.g. sealing). Heat loss is computed before and after its date.",
           "plant_room": "An unheated room (basement/utility room) warmed only by losses from the heating installation. Its loss to the ground is waste heat counted by the heat meter, so it is subtracted before the house heat loss is fitted, and the plan adds it to the demand.",
           "plant_room_loss": "Fixed heat loss of that room to the ground and outside (U·A of walls, floor and door). Kept fixed because it cannot be separated from the house heat loss with little data; a free fit is shown as diagnostics.",
           "block_now_entity": "Entity that blocks heating right now on top of the hourly schedule – e.g. a price status that is red when the quarter-hour price is above your cap. Heat pumps are stopped/not started while it is in one of the states below.",
           "block_now_states": "Comma separated, e.g. “red, on”.",
-          "block_quarters_entity": "Sensor with the attribute “kvarterer” (start times of blocked quarter-hours, e.g. above a price cap). An hour with at least 2 of them is planned as blocked, so heat is placed before it.",
-          "price_cap_entity": "The number helper holding the price cap in currency per kWh electricity that the blocked quarter-hours are derived from. When chosen, the cap is shown in the Varmemodel tab and can be changed there.",
+          "block_quarters_entity": "Leave empty and Varmemodel works out the quarter-hours above the price cap from the electricity price itself. Otherwise a sensor with the attribute “kvarterer” (start times of blocked quarter-hours). An hour with at least 2 of them is planned as blocked, so heat is placed before it.",
+          "price_cap_entity": "The number helper holding the price cap in currency per kWh electricity. Quarter-hours priced above the cap are blocked – no heating. The cap is shown in the Varmemodel tab and can be changed there.",
           "ground_temp": "Typical ground temperature at basement depth (about 8–10 °C in Northern Europe)."
         }
       }

@@ -10,7 +10,7 @@
           "weather": "Vejr (vind, skydække, UV)",
           "indoor_temps": "Rumtemperaturer (kun hvis du ikke opretter rum)",
           "window_days": "Dage med data i kalibreringen",
-          "price_entity": "Elpris (entitet med timepriser)",
+          "price_entity": "Elpris inkl. tariffer og afgifter",
           "price_attribute": "Elpris: attribut med listen (tom = find selv)",
           "block_entity": "Blokerede timer (tidsplan)",
           "block_codes": "Koder der betyder blokeret (kommasepareret)",
@@ -20,7 +20,7 @@
           "plant_room_loss": "Varmecentralens varmetab (W/K)",
           "block_now_entity": "Blokering lige nu",
           "block_now_states": "Blokerende tilstande",
-          "block_quarters_entity": "Blokerede kvarterer",
+          "block_quarters_entity": "Blokerede kvarterer (valgfri)",
           "price_cap_entity": "Prisloft (tal-hjælper)",
           "ground_temp": "Jordtemperatur"
         },
@@ -28,14 +28,14 @@
           "weather": "Fx Met.no. Vind, vindretning, skydække og UV gemmes time for time, så vindens og solens betydning kan regnes ud.",
           "indoor_temps": "Husets indetemperatur er ellers snittet af de rum, der tæller med i planen.",
           "block_entity": "Fx en zone-tidsplan. Format: »TIMEINDEKS|koder« (timer siden 1970 UTC, én kode pr. time) eller en liste med tid og værdi.",
-          "price_entity": "Prisen bør være inkl. afgifter. Listen skal have tid (start/t/time) og pris (el/value/price) pr. time eller kvarter.",
+          "price_entity": "Prisen skal være inkl. tariffer og afgifter, fx Energi Data Service med automatiske tariffer. Listen skal have tid (start/t/time/hour) og pris (el/value/price) pr. kvarter eller time – kvarterspriser er bedst.",
           "measures_calendar": "Hver begivenhed er et tiltag (fx tætning). Varmetabet regnes før og efter datoen.",
           "plant_room": "Et uopvarmet rum (kælder/teknikrum), der kun varmes af tab fra varmeinstallationen. Rummets tab til jorden er spildvarme, som varmemåleren tæller med. Det trækkes fra, før husets varmetab fittes, og planen lægger det til behovet.",
           "plant_room_loss": "Rummets faste varmetab til jord og ude (U·A for vægge, gulv og dør). Holdes fast, fordi det ikke kan skilles fra husets varmetab med få data; et frit fit vises som diagnose.",
           "block_now_entity": "Entitet, der blokerer varme lige nu ud over timeplanen – fx en prisstatus, der er rød, når kvarterets pris er over dit loft. Varmepumperne slukkes/startes ikke, mens den står i en af tilstandene nedenfor.",
           "block_now_states": "Kommasepareret, fx »rød, on«.",
-          "block_quarters_entity": "Sensor med attributten »kvarterer« (starttider for blokerede kvarterer, fx over et prisloft). En time med mindst 2 af dem planlægges som blokeret, så varmen lægges før.",
-          "price_cap_entity": "Tal-hjælperen med prisloftet i kr pr. kWh el, som de blokerede kvarterer regnes efter. Vælges den, vises loftet i Varmemodels fane og kan ændres dér.",
+          "block_quarters_entity": "Lad feltet stå tomt, så regner Varmemodel selv kvartererne over prisloftet ud fra elprisen. Ellers en sensor med attributten »kvarterer« (starttider for blokerede kvarterer). En time med mindst 2 af dem planlægges som blokeret, så varmen lægges før.",
+          "price_cap_entity": "Tal-hjælperen med prisloftet i kr pr. kWh el. Kvarterer, hvor elprisen ligger over loftet, er blokeret – ingen varme. Loftet vises i Varmemodels fane og kan ændres dér.",
           "ground_temp": "Typisk jordtemperatur i kælderdybde (ca. 8–10 °C i Danmark)."
         }
       }
@@ -54,7 +54,7 @@
           "weather": "Vejr (vind, skydække, UV)",
           "indoor_temps": "Rumtemperaturer (kun hvis du ikke opretter rum)",
           "window_days": "Dage med data i kalibreringen",
-          "price_entity": "Elpris (entitet med timepriser)",
+          "price_entity": "Elpris inkl. tariffer og afgifter",
           "price_attribute": "Elpris: attribut med listen (tom = find selv)",
           "block_entity": "Blokerede timer (tidsplan)",
           "block_codes": "Koder der betyder blokeret (kommasepareret)",
@@ -64,7 +64,7 @@
           "plant_room_loss": "Varmecentralens varmetab (W/K)",
           "block_now_entity": "Blokering lige nu",
           "block_now_states": "Blokerende tilstande",
-          "block_quarters_entity": "Blokerede kvarterer",
+          "block_quarters_entity": "Blokerede kvarterer (valgfri)",
           "price_cap_entity": "Prisloft (tal-hjælper)",
           "ground_temp": "Jordtemperatur"
         },
@@ -72,14 +72,14 @@
           "weather": "Fx Met.no. Vind, vindretning, skydække og UV gemmes time for time, så vindens og solens betydning kan regnes ud.",
           "indoor_temps": "Husets indetemperatur er ellers snittet af de rum, der tæller med i planen.",
           "block_entity": "Fx en zone-tidsplan. Format: »TIMEINDEKS|koder« (timer siden 1970 UTC, én kode pr. time) eller en liste med tid og værdi.",
-          "price_entity": "Prisen bør være inkl. afgifter. Listen skal have tid (start/t/time) og pris (el/value/price) pr. time eller kvarter.",
+          "price_entity": "Prisen skal være inkl. tariffer og afgifter, fx Energi Data Service med automatiske tariffer. Listen skal have tid (start/t/time/hour) og pris (el/value/price) pr. kvarter eller time – kvarterspriser er bedst.",
           "measures_calendar": "Hver begivenhed er et tiltag (fx tætning). Varmetabet regnes før og efter datoen.",
           "plant_room": "Et uopvarmet rum (kælder/teknikrum), der kun varmes af tab fra varmeinstallationen. Rummets tab til jorden er spildvarme, som varmemåleren tæller med. Det trækkes fra, før husets varmetab fittes, og planen lægger det til behovet.",
           "plant_room_loss": "Rummets faste varmetab til jord og ude (U·A for vægge, gulv og dør). Holdes fast, fordi det ikke kan skilles fra husets varmetab med få data; et frit fit vises som diagnose.",
           "block_now_entity": "Entitet, der blokerer varme lige nu ud over timeplanen – fx en prisstatus, der er rød, når kvarterets pris er over dit loft. Varmepumperne slukkes/startes ikke, mens den står i en af tilstandene nedenfor.",
           "block_now_states": "Kommasepareret, fx »rød, on«.",
-          "block_quarters_entity": "Sensor med attributten »kvarterer« (starttider for blokerede kvarterer, fx over et prisloft). En time med mindst 2 af dem planlægges som blokeret, så varmen lægges før.",
-          "price_cap_entity": "Tal-hjælperen med prisloftet i kr pr. kWh el, som de blokerede kvarterer regnes efter. Vælges den, vises loftet i Varmemodels fane og kan ændres dér.",
+          "block_quarters_entity": "Lad feltet stå tomt, så regner Varmemodel selv kvartererne over prisloftet ud fra elprisen. Ellers en sensor med attributten »kvarterer« (starttider for blokerede kvarterer). En time med mindst 2 af dem planlægges som blokeret, så varmen lægges før.",
+          "price_cap_entity": "Tal-hjælperen med prisloftet i kr pr. kWh el. Kvarterer, hvor elprisen ligger over loftet, er blokeret – ingen varme. Loftet vises i Varmemodels fane og kan ændres dér.",
           "ground_temp": "Typisk jordtemperatur i kælderdybde (ca. 8–10 °C i Danmark)."
         }
       }

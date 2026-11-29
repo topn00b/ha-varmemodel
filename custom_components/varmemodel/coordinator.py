@@ -192,6 +192,7 @@ from .const import (
     CONF_BLOCK_CODES,
     CONF_BLOCK_NOW_ENTITY,
     CONF_BLOCK_QUARTERS_ENTITY,
+    CONF_PRICE_CAP_ENTITY,
     BLOCK_QUARTERS_MIN,
     PARTIAL_FREE_MIN,
     LEARN_IGNORE_WORDS,
@@ -352,6 +353,10 @@ class VarmemodelCoordinator:
         # Røde perioder med kvarterer [(fra, til)] (timeplanens blokerede timer + blokerede kvarterer) til visning og starttider
         self.red_spans: list[tuple[int, int]] = []
         self._red_q: set[int] = set()
+        # Kvarterer over prisloftet (unix-sekunder) og hvor de kom fra: »entitet« (blokerede kvarterer) eller »elprisen«
+        # (Varmemodel regner dem selv ud fra prisentitetens kvarterspriser og prisloftet) – til fanen
+        self.over_cap_q: set[int] = set()
+        self.over_cap_from: str | None = None
         self.yesterday: dict[str, dict[str, Any]] = {}
         self.measures: list[dict[str, Any]] = []
         self.commands: dict[str, dict[str, Any]] = {}
@@ -1941,6 +1946,17 @@ class VarmemodelCoordinator:
         return out
 
     # ------------------------------------------------------------ planlægning
+    def price_cap(self) -> float | None:
+        """Prisloftet i kr pr. kWh el fra brugerens tal-hjælper (None uden hjælper eller uden et tal)."""
+        if (eid := self._id(CONF_PRICE_CAP_ENTITY)) and (st := self.hass.states.get(eid)):
+            return _num(st.state)
+        return None
+
+    def over_cap_count(self, now: float | None = None) -> int:
+        """Kvarterer over prisloftet fra det igangværende kvarter og frem (i dag og i morgen, så langt priserne rækker)."""
+        now = time.time() if now is None else now
+        return sum(1 for q in self.over_cap_q if q >= now - 900)
+
     def live_blocked(self) -> bool:
         """Blokeret lige nu af »Blokering lige nu«-entiteten (fx et prisloft pr. kvarter), ud over timeplanens blokeringer."""
         eid = self._id(CONF_BLOCK_NOW_ENTITY)
@@ -4333,9 +4349,11 @@ class VarmemodelCoordinator:
         price_eid = self._id(CONF_PRICE_ENTITY)
         prices: dict[int, float] = {}
         qprices: dict[int, float] = {}
+        cap_q: dict[int, float] = {}  # pris pr. kvarter til prisloftet: kvarterspriserne – eller timeprisen i timens fire kvarterer
         if price_eid and (st := self.hass.states.get(price_eid)):
             prices = hourly_prices(dict(st.attributes), self.conf.get(CONF_PRICE_ATTR) or None, self._parse_local)
             qprices = quarter_prices(dict(st.attributes), self.conf.get(CONF_PRICE_ATTR) or None, self._parse_local)
+            cap_q = dict(qprices) or {h + j * 900: p for h, p in prices.items() for j in range(4)}
             if h0 not in prices:
                 # Listen starter ofte med næste time: brug den nærmeste kendte pris for den aktuelle time
                 later = sorted(t for t in prices if t > h0)
@@ -4352,12 +4370,22 @@ class VarmemodelCoordinator:
             codes = [c.strip() for c in str(self.conf.get(CONF_BLOCK_CODES) or "r").split(",") if c.strip()]
             blocks = blocked_hours(bst.state, dict(bst.attributes), codes, self._parse_local)
             red_q = {int(k) + j * 900 for k, b in blocks.items() if b for j in range(4)}
+        qs: set[int] | None = None
         if (qeid := self._id(CONF_BLOCK_QUARTERS_ENTITY)) and (qst := self.hass.states.get(qeid)):
+            qs = quarter_starts(qst.attributes.get("kvarterer") or [], self._parse_local)
+            self.over_cap_from = "entitet"
+        elif not self._id(CONF_BLOCK_QUARTERS_ENTITY) and (cap := self.price_cap()) is not None and cap_q:
+            # Uden en entitet med kvartererne regner Varmemodel dem selv: de kvarterer, hvor elprisen (inkl. tariffer og
+            # afgifter, som prisentiteten giver den) ligger over prisloftet – samme regel som før, nu i Varmemodel (29/11-2026)
+            qs = over_cap_quarters(cap_q, cap)
+            self.over_cap_from = "elprisen"
+        else:
+            self.over_cap_from = None
+        self.over_cap_q = qs or set()
+        if qs is not None:
             # Blokerede kvarterer (fx over et prisloft): en time med mindst BLOCK_QUARTERS_MIN af dem planlægges som blokeret,
             # så varmen lægges før – i stedet for en kørsel, der klippes over midt i timen (24/11-2026)
-            items = qst.attributes.get("kvarterer") or []
-            qs = quarter_starts(items, self._parse_local)
-            for k, n in quarter_block_counts(items, self._parse_local).items():
+            for k, n in quarter_counts(qs).items():
                 if n >= BLOCK_QUARTERS_MIN:
                     # Ligger de blokerede kvarterer samlet i den ene ende af en ellers fri time, er resten af timen fri for
                     # vandbårne kilder – som fortsættelse af nabotimen, så kørslen ikke klippes en halv time for tidligt
@@ -4781,6 +4809,20 @@ def after_red(ts: float, spans: list[tuple[int, int]]) -> float:
         if a <= ts < b:
             ts = b
     return ts
+
+
+def over_cap_quarters(qprices: dict[int, float], cap: float) -> set[int]:
+    """Kvarterer (start i unix-sekunder), hvor prisen ligger over prisloftet – strengt over, som brugerens egen regel."""
+    return {int(q) // 900 * 900 for q, p in qprices.items() if p is not None and p > cap}
+
+
+def quarter_counts(quarters: set[int]) -> dict[int, int]:
+    """Antal kvarterer pr. time (timens start i unix-sekunder)."""
+    cnt: dict[int, int] = {}
+    for q in quarters:
+        k = int(q // 3600 * 3600)
+        cnt[k] = cnt.get(k, 0) + 1
+    return cnt
 
 
 def quarter_block_counts(items: list[Any], parse: Callable[[str], datetime | None]) -> dict[int, int]:

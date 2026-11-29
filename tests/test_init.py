@@ -1315,6 +1315,26 @@ def test_quarter_block_counts() -> None:
     assert c[h6] == 2 and c[h10] == 1
 
 
+def test_over_cap_quarters_and_eds_prices() -> None:
+    """Kvarterer over prisloftet (strengt over) og antal pr. time; Energi Data Services prisliste (»hour« som datetime,
+    »price«) læses som kvarterspriser, mens lister med rene tal og tarif-ordbogen springes over."""
+    from datetime import datetime, timezone
+
+    from custom_components.varmemodel.coordinator import over_cap_quarters, quarter_counts
+    from custom_components.varmemodel.inputs import hourly_prices, quarter_prices
+
+    h = int(datetime(2026, 11, 29, 16, 0, tzinfo=timezone.utc).timestamp())
+    q = {h: 3.9, h + 900: 4.0, h + 1800: 4.01, h + 2700: 4.2, h + 3600: 5.0}
+    assert over_cap_quarters(q, 4.0) == {h + 1800, h + 2700, h + 3600}
+    assert quarter_counts({h + 1800, h + 2700, h + 3600}) == {h: 2, h + 3600: 1}
+    eds = {"raw_today": [{"hour": datetime.fromtimestamp(h + j * 900, timezone.utc), "price": 1.5 + j / 100} for j in range(8)],
+           "raw_tomorrow": None, "today": [1.5, 1.51], "tariffs": {"additional_tariffs": {"elafgift": 0.01}, "tariffs": {"0": 0.14}}}
+    qp = quarter_prices(eds, None, lambda s: None)
+    assert len(qp) == 8 and qp[h] == 1.5 and abs(qp[h + 7 * 900] - 1.57) < 1e-9
+    hp = hourly_prices(eds, None, lambda s: None)
+    assert abs(hp[h] - 1.515) < 1e-9 and abs(hp[h + 3600] - 1.555) < 1e-9
+
+
 def test_red_spans_with_quarters() -> None:
     """Røde perioder samles fra kvarterer, og en start i et rødt kvarter flyttes til periodens slut (rød 10:00–10:15 → 10:15)."""
     from datetime import datetime
@@ -1959,6 +1979,45 @@ async def test_partial_hour_before_block_is_planned_and_stopped_at_red(ha: HomeA
     # luft-luft og resten af huset regner stadig timen som blokeret (fælles timer)
     d = c.plan_inputs[s.sid][0]
     assert d[2].free == 0.5 and d[2].blocked is False and d[3].blocked is True
+
+
+async def test_over_cap_quarters_from_the_price_itself(ha: HomeAssistant) -> None:
+    """Uden en entitet med blokerede kvarterer regner Varmemodel dem selv ud fra prisentitetens kvarterspriser og prisloftet:
+    samme plan som med entiteten (delvist fri time før de dyre kvarterer); status viser antal og kilde til fanen.
+    Med kun timepriser blokerer en time over loftet alle sine fire kvarterer; uden loft blokeres intet."""
+    from datetime import datetime as _dt
+
+    loc = dt_util.get_default_time_zone()
+    h0 = int(time.time() // 3600 * 3600)
+    iso = lambda ts: _dt.fromtimestamp(ts, loc).isoformat()  # noqa: E731
+    red0 = h0 + 2 * 3600 + 1800
+    ha.states.async_set("input_number.loft", "3.0", {"min": 0, "max": 10, "step": 0.01})
+    c, s = await _lv_entry(ha, {"price_cap_entity": "input_number.loft"})
+    ha.states.async_set("sensor.pris", "1.0", {"raw_today": [
+        {"start": iso(h0 + j * 900), "value": 3.5 if red0 <= h0 + j * 900 < red0 + 38 * 900 else (2.1 if h0 + j * 900 >= h0 + 7200 else 1.0)}
+        for j in range(96)]})
+    await c.async_replan()
+    hrs = c.plans[s.sid]["hours"]
+    h2 = next(x for x in hrs if x["ts"] == h0 + 7200)
+    assert [x["blocked"] for x in hrs[:5]] == [False, False, False, True, True]
+    assert h2["free"] == 0.5 and h2["price"] == 2.1
+    assert c.red_spans == [(red0, red0 + 38 * 900)]
+    assert c.over_cap_from == "elprisen" and c.over_cap_count() == 38
+    st = ha.states.get(er.async_get(ha).async_get_entity_id("sensor", DOMAIN, f"{c.entry.entry_id}_status"))
+    assert st.attributes["prisloft"] == {"kvarterer": 38, "regnet_af": "elprisen"}
+    assert st.attributes["følere"]["kvarterer_over_loft"] is None
+    # Kun timepriser: timen over loftet blokerer sine fire kvarterer
+    items = [{"t": _dt.fromtimestamp(h0 + k * 3600, loc).strftime("%Y-%m-%dT%H"), "el": 3.2 if k == 4 else 1.0} for k in range(24)]
+    ha.states.async_set("sensor.pris", "1.0", {"timer": items})
+    await c.async_replan()
+    assert c.over_cap_q == {h0 + 4 * 3600 + j * 900 for j in range(4)}
+    assert [x["blocked"] for x in c.plans[s.sid]["hours"][:6]] == [False, False, False, False, True, False]
+    # Uden et tal i loftet: intet blokeret, og fanen viser ingen kvarterer
+    ha.states.async_set("input_number.loft", "unknown")
+    await c.async_replan()
+    assert c.over_cap_from is None and c.over_cap_q == set() and not any(x["blocked"] for x in c.plans[s.sid]["hours"])
+    st = ha.states.get(er.async_get(ha).async_get_entity_id("sensor", DOMAIN, f"{c.entry.entry_id}_status"))
+    assert st.attributes["prisloft"] is None
 
 
 async def test_own_flow_periods_are_tracked(ha: HomeAssistant) -> None:
@@ -2643,6 +2702,7 @@ async def test_economy_plans_with_the_heat_pumps_calm_power(ha: HomeAssistant) -
     assert c.plan_inputs[s.sid][1].p_max == 5.7 and "rolige område" not in c.plans[s.sid]["reason"]
     st = ha.states.get(er.async_get(ha).async_get_entity_id("sensor", DOMAIN, f"{c.entry.entry_id}_status"))
     assert st.attributes["følere"]["prisloft"] == "input_number.loft" and st.attributes["følere"]["kvarterer_over_loft"] == "sensor.kvarterer"
+    assert st.attributes["prisloft"] == {"kvarterer": 0, "regnet_af": "entitet"}
 
 
 async def test_compare_with_even_operation_is_kept_per_day(ha: HomeAssistant) -> None:

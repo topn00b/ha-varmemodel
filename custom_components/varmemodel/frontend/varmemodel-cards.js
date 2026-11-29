@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.38.2';
+  const VERSION = '0.39.0';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -360,7 +360,9 @@
     if (cur !== null && !vals.some((v) => Math.abs(v - cur) < 0.005)) vals.push(cur);
     vals.sort((x, y) => x - y);
     const sel = `<select data-svc="${esc(String(eid).split('.')[0])}.set_value" data-eid="${esc(eid)}">${vals.map((v) => `<option value="${v}"${cur !== null && Math.abs(v - cur) < 0.005 ? ' selected' : ''}>${fmt(v, 2)} kr</option>`).join('')}</select>`;
-    const q = st(h, f.kvarterer_over_loft); const nq = q ? num(q.state) : null;
+    // Kvartererne fra entiteten – eller regnet af Varmemodel selv ud fra elprisen, når der ikke er valgt en entitet (0.39.0)
+    const pl = at(h, vm.status).prisloft || {};
+    const q = st(h, f.kvarterer_over_loft); const nq = q ? num(q.state) : (pl.kvarterer ?? null);
     const over = nq === null ? '' : nq > 0 ? `${fmt(nq, 0)} kvarterer (${fmt(nq / 4, 1)} timer) ligger over loftet i dag og i morgen.` : 'Ingen kvarterer over loftet i dag eller i morgen.';
     const many = nq !== null && nq >= 48 ? ' <span class="amber">Sæt loftet op, hvis høje priser er blevet det normale – ellers er huset blokeret en stor del af døgnet.</span>' : '';
     return `<div class="b"><div class="pvh">Prisloft ${sel}<span class="mut sm"> pr. kWh el · gemmes i din egen hjælper</span></div>`
