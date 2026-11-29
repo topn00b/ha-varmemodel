@@ -844,9 +844,11 @@ def make_air_plan(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 0
     for r in planned:
         s = sim[r.name]
         k = min(range(n), key=lambda j: s[j] - floor_at(r, j))
-        if s[k] < floor_at(r, k):
-            plan.warnings.append(f"{r.name}: {s[k]:.1f} °C {lab(hours[k].ts)} er under gulvet ({r.t_min:.1f}"
-                                 + (f", må gå {red_allowance:.1f} under i rød)" if red_allowance and hours[k].blocked else ")"))
+        if s[k] < floor_at(r, k) - 0.05:  # under følernes 0,1 °C er ikke et problem (»17,5 er under 17,5«)
+            al = allowance(economy, red_allowance, hours[k].blocked)
+            plan.warnings.append(f"{r.name}: {s[k]:.1f} °C {lab(hours[k].ts)} er under "
+                                 + (f"grænsen {floor_at(r, k):.1f} °C (gulvet {r.t_min:.1f} må gå {al:.1f} under)" if al
+                                    else f"gulvet ({r.t_min:.1f})"))
             first = next((j for j in range(n) if s[j] < floor_at(r, j)), k)
             plan.problems.append({"rum": r.name, "ts": hours[k].ts, "temp": round(s[k], 1), "grænse": round(floor_at(r, k), 1),
                                   "under": round(floor_at(r, k) - s[k], 2), "fra_ts": hours[first].ts, "blokeret": bool(hours[k].blocked)})
