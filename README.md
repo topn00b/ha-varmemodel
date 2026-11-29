@@ -174,6 +174,13 @@ Attributten `flow_search` viser `værn` (opstart/stopværn og målet), `startlø
 
 **Varmemodel mod jævn drift (0.30.0):** hvad havde den samme varme kostet, hvis varmepumpen bare havde kørt jævnt? For hvert afsluttet døgn med priser i planloggen gemmes én række: Varmemodels faktiske drift (målt el × timens pris), varmen lagt jævnt over døgnet, og jævnt med varmepumpen slukket kl. 17–21. De to jævne regnes med husets egen COP-model ved timens udetemperatur og det fremløb, effekten kræver – dog mindst varmepumpens laveste effekt (under den kører den i ryk) – og med rimens faktor. Kun rumvarme i timer uden varmt vand, ens for alle tre, og kun døgn med mindst 18 sådanne timer. Som kontrol står også, hvad samme model giver for Varmemodels egne timer. Attributten `sammenligning` på *Planens pris* har i går, de seneste 7 og 30 døgn og døgnene enkeltvis (62 døgn gemmes); anlæg-kortet viser det i boksen *Varmemodel mod jævn drift*. Jævn drift holder rummene varmere om dagen – oversigten sammenligner kun prisen for den samme varme.
 
+**Prioriteten bestemmer, hvad der sker i blokerede timer (0.46.0):**
+- **Økonomi** varmer aldrig i en blokeret periode. Rummene må falde.
+- **Balance og komfort** må varme i en blokeret periode, når et rum er målt mere end »Må gå under gulvet i røde timer med« under sit gulv – til rummet er 0,3 °C over den grænse igen. Aldrig i et kvarter over prisloftet. Planen lægger det nødvendige i de blokerede timer og mærker dem »hold«.
+- Den anbefalede styring har attributten `red_hold`, så en ekstern vagt kan se, at varmen i en blokeret periode er Varmemodels egen.
+- **Kredsenes åbne-andel** viser også rum uden telestat, simuleret: hvor stor en del af tiden rummet var under gulvet + båndet, altså hvor meget en telestat ville have kaldt.
+- Planens tekst om et rum under grænsen viser den grænse, der gælder.
+
 **Rettelser efter en uafhængig gennemgang (0.45.0):**
 - **Forudsigelsen følger naborummene.** Et naborum, der selv er et rum i Varmemodel, regnes med sin egen forudsigelse time for time – ikke med temperaturen nu i hele perioden. Rum ved siden af en luft-luft-pumpe blev før regnet 1–2,5 °C for varme, når pumpen stod i en blokering. Afprøvet mod fire røde aftener: fejlen ved blokeringens slutning faldt fra 1,05 til 0,57 °C.
 - **Under gulvet: det største tal gælder.** »Økonomi: må gå under gulvet med« og »Må gå under gulvet i røde timer med« lægges ikke længere sammen. Økonomi-tallet gælder kun på prioriteten økonomi, og en luft-luft-kilde kan have sit eget tal. Kortet viser, hvad tallene giver.

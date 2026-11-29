@@ -177,6 +177,7 @@ from .const import (
     GUARD_DAY_S,
     PRICE_HOLD_S,
     PRICE_REF_START_S,
+    RED_HOLD_HYST,
     DHW_FINISH_MAX_S,
     DHW_FINISH_RISE,
     DHW_FINISH_WAIT_S,
@@ -698,7 +699,8 @@ class VarmemodelCoordinator:
             if any(a <= ts < b for a, b in ign):
                 continue  # fx følere i en kop – timen tæller ikke
             hrows.append({"ts": ts, "q": q_h[ts], "sup": val(sup, "mean"), "ret": val(ret, "mean"), "comp": sc.get("comp"),
-                          "dhw": sc.get("dhw"), "df": sc.get("df"), "pump": pump_min.get(ts) if pe else None, "v": v})
+                          "dhw": sc.get("dhw"), "df": sc.get("df"), "pump": pump_min.get(ts) if pe else None, "v": v,
+                          "vs": (self.collected.get(str(ts), {}) or {}).get("vs") or {}})
         flows = steady_flows(hrows, valves)
         first = dt_util.as_local(start) + timedelta(days=1)
         nts = hist_nights(room_t, q_h, t_out, vmin, [(r["key"], r["name"] or r["key"]) for r in rooms], valves, flows,
@@ -712,8 +714,10 @@ class VarmemodelCoordinator:
                 if last else None,
                 "seneste": ({"flow": flows[-1]["flow"], "mønster": flows[-1]["mønster"], "tid": _ts_local_iso(flows[-1]["ts"])} if flows else None),
                 "typisk": typical_flows(flows, now_ts - 7 * 86400), "nætter": nts[-14:], "ændringer": changes[-8:],
-                "åben": {**open_shares(hrows, valves, lambda ts: dt_util.as_local(dt_util.utc_from_timestamp(ts)).date().isoformat()),
-                         "altid": [r["name"] or r["key"] for r in rooms if r.get("always_open")]},
+                "åben": {**open_shares(hrows, valves, lambda ts: dt_util.as_local(dt_util.utc_from_timestamp(ts)).date().isoformat(),
+                                       virtual=[(r["key"], r["name"] or r["key"]) for r in rooms if r.get("always_open") and not r.get("valve")]),
+                         "altid": [r["name"] or r["key"] for r in rooms if r.get("always_open")],
+                         "bånd": self.setting(CONF_COMFORT_OFFSET)},
                 "timer": len(flows), "fra": _ts_local_iso(start.timestamp())}
 
     async def _on_night(self, _now: datetime) -> None:
@@ -1412,7 +1416,8 @@ class VarmemodelCoordinator:
         done = [int(k) for k in self.collected]
         starts.append(max(done) + agg.HOUR if done else earliest)
         need = (["ws"] if self._id(CONF_WEATHER) else []) + (["airchk"] if self._room_temps() else []) + \
-            (["vchk"] if any(r["valve"] for r in self.rooms_cfg) else [])
+            (["vchk"] if any(r["valve"] for r in self.rooms_cfg) else []) + \
+            (["vschk"] if any(r.get("always_open") and not r["valve"] for r in self.rooms_cfg) else [])
         missing = [int(k) for k, v in self.collected.items() if any(n not in v for n in need) and int(k) >= earliest]
         start = max(min(starts + ([min(missing)] if missing else [])), earliest)
         if start >= end:
@@ -1525,6 +1530,39 @@ class VarmemodelCoordinator:
                 for h, mins in agg.minutes_per_hour(v_iv, start, end).items():
                     if h in house:
                         house[h].setdefault("v", {})[r["key"]] = mins
+
+        # ---- rum uden telestat (»altid åben«): simuleret kald på varme (0.46.0) – de minutter, rummet var under gulvet +
+        # båndet, mens kompressoren kørte: det, en telestat ville have gjort. Kun til oversigten over kredsenes åbne-andel
+        # (rummets kreds er stadig altid åben i varmefordelingen)
+        virt = [r for r in self.rooms_cfg if r.get("always_open") and not r["valve"]]
+        if virt:
+            band = self.setting(CONF_COMFORT_OFFSET)
+            for h in house:
+                house[h]["vschk"] = 1
+            for r in virt:
+                # gulvets forløb (indstillingen kan være ændret undervejs) – ellers det faste gulv
+                if r["min_entity"]:
+                    floors = [(st.last_updated.timestamp(), v) for st in changes(r["min_entity"]) if (v := _num(st.state)) is not None]
+                else:
+                    floors = [(start, v)] if (v := _num(r["min"])) is not None else []
+                if not floors:
+                    continue
+                ch = []
+                k = 0
+                for st in changes(r["key"]):
+                    t = _num(st.state)
+                    if t is None:
+                        continue
+                    ts = st.last_updated.timestamp()
+                    while k + 1 < len(floors) and floors[k + 1][0] <= ts:
+                        k += 1
+                    ch.append((ts, t < floors[k][1] + band))
+                v_iv = agg.intervals(ch, end)
+                if comp_iv_hyd is not None:
+                    v_iv = agg.intersect(v_iv, comp_iv_hyd)
+                for h, mins in agg.minutes_per_hour(v_iv, start, end).items():
+                    if h in house:
+                        house[h].setdefault("vs", {})[r["key"]] = mins
         return house, per_source
 
     # ------------------------------------------------------------ kalibrering
@@ -2350,10 +2388,54 @@ class VarmemodelCoordinator:
         a = self.air.get(s.sid) or {}
         return int(a.get("writes") or 0) if a.get("wday") == day else 0
 
+    def _red_hold(self, s: SourceState, rooms: list[tuple[float, float]], blocked: bool, now: float) -> bool:
+        """Varme i en blokeret (rød) periode på balance og komfort (0.46.0, brugeren 29/11-2026: »økonomi må leve med det,
+        balance må tænde«): når et af kildens rum er målt mere end »må gå under gulvet i røde timer« under sit gulv, må
+        kilden varme, til alle rum er RED_HOLD_HYST over den grænse igen. Aldrig på økonomi og aldrig i et kvarter over
+        prisloftet. ``rooms``: (målt temperatur, gulv) for kildens rum med gulv."""
+        st = self.air.setdefault(f"redhold:{s.sid}", {})
+        prio = self.air_setting(s, AIR_PRIORITY) if s.kind != SOURCE_HYDRONIC else self.priority()
+        capped = int(now // 900 * 900) in self.over_cap_q
+        if not blocked or prio == "economy" or capped or not rooms:
+            st.clear()
+            return False
+        allow = self.setting(CONF_RED_ALLOWANCE)
+        worst = min(t - (t_min - allow) for t, t_min in rooms)
+        if st.get("on"):
+            if worst >= RED_HOLD_HYST:
+                st.clear()
+        elif worst < 0:
+            st.update(on=True, since=round(now))
+        return bool(st.get("on"))
+
+    def red_hold_on(self, s: SourceState) -> bool:
+        return bool((self.air.get(f"redhold:{s.sid}") or {}).get("on"))
+
+    def _floor_rooms(self, s: SourceState) -> list[tuple[float, float]]:
+        """(målt temperatur, gulv) for kildens rum, der er med i planen og har både måling og gulv."""
+        out = []
+        for r in self.rooms_cfg:
+            if self.room_source(r) is not s or not r["in_plan"]:
+                continue
+            t, held = self._held_num(r["key"])
+            t_min = self._state_num(r["min_entity"]) if r["min_entity"] else (_num(r["min"]) if r["min"] is not None else None)
+            if t is not None and t_min is not None:
+                out.append((t, t_min))
+        return out
+
+    def _hold_hours(self, s: SourceState, hours: list[PlanHour]) -> set[int] | None:
+        """De blokerede timer, hvor kilden må varme for at holde rummene (balance og komfort): alle blokerede timer uden
+        kvarterer over prisloftet. None på økonomi."""
+        prio = self.air_setting(s, AIR_PRIORITY) if s.kind != SOURCE_HYDRONIC else self.priority()
+        if prio == "economy":
+            return None
+        cap_h = {int(q // 3600 * 3600) for q in self.over_cap_q}
+        return {h.ts for h in hours if h.blocked and h.ts not in cap_h}
+
     def _hydro_blocked(self, s: SourceState, cur: dict[str, Any] | None, now: float | None = None) -> bool:
         """Blokeret lige nu for den vandbårne kilde – men ikke, mens »jeg fryser« gælder: den manuelle tilsidesættelse varmer
-        også i rød og over prisloftet (0.45.0)."""
-        if (self.plans.get(s.sid) or {}).get("boost"):
+        også i rød og over prisloftet (0.45.0). Og ikke, mens kilden holder rummene i rød på balance/komfort (0.46.0)."""
+        if (self.plans.get(s.sid) or {}).get("boost") or self.red_hold_on(s):
             return False
         return self._blocked_now(cur, now)
 
@@ -2971,7 +3053,7 @@ class VarmemodelCoordinator:
         await self.async_replan()
 
     def _air_step(self, s: SourceState, clim: str, p: Any, show: list[PlanRoom], on: bool, blocked: bool, now: float,
-                  p_w: float | None = None) -> dict[str, Any]:
+                  p_w: float | None = None, shift: float = 0.0) -> dict[str, Any]:
         """Stigen for en luft-luft-kilde: hvilket trin (blæser + setpunkt) planens »varme« skal køre på.
 
         Lærer samtidig forbrug pr. trin og starttrin pr. udetemperatur ud fra det, der faktisk kører –
@@ -3044,6 +3126,11 @@ class VarmemodelCoordinator:
         allow = self.setting(CONF_RED_ALLOWANCE)
         pre = {k: round(v - allow, 2) for k, v in pre.items() if v - allow > 0}
         meas = [r for r in show if r.t_min > -50 and not r.held]
+        if shift:
+            # Hold i rød (balance/komfort, 0.46.0): rummene måles mod grænsen i røde timer (gulvet minus ``shift``), uden
+            # forvarmning – der varmes kun, til de er oppe ved den igen
+            pre = {}
+            meas = [replace(r, t_min=r.t_min - shift) for r in meas]
         margins = {r.name: round(r.t_now - r.t_min - pre.get(r.name, 0.0), 2) for r in meas}
         # Ned kun når alle rum er over gulv + forvarmning + rummodellens egen usikkerhed (ingen fast margen)
         down_ok = bool(meas) and all(r.t_now - r.t_min - pre.get(r.name, 0.0) >= r.margin for r in meas)
@@ -3251,6 +3338,9 @@ class VarmemodelCoordinator:
         a["tp"] = {r.name: r.t_now for r in meas}
         w = a.get("w", {})
         cur = ladder[min(i, len(ladder) - 1)] if i is not None else None
+        if shift:
+            # Hold i rød: rummene er målt mod grænsen i røde timer, ikke mod gulvet
+            reason = _dk_txt((reason or "").replace("under gulvet", f"under grænsen i røde timer (gulvet minus {shift:.1f} °C)"))
         if pre and margins and all(margins[r] + pre.get(r, 0.0) >= 0 for r in margins):
             # Rummene er over deres gulv, men under kravet før en blokering (gulv + forvarmning): sig det, som det er (0.44.0)
             reason = (reason or "").replace("rummene er under gulvet", "rummene mangler forvarmning før blokeringen").replace(
@@ -3442,10 +3532,11 @@ class VarmemodelCoordinator:
         except Exception:  # noqa: BLE001 – en vagt må aldrig stoppe styringen
             _LOGGER.debug("%s: vagten for gulvkreds og følere fejlede", s.name, exc_info=True)
         cur = next((x for x in hours if x.get("ts") == h0), None)
+        hold = self._red_hold(s, self._floor_rooms(s), self._blocked_now(cur, now) and not (self.plans.get(sid) or {}).get("boost"), now)
         blocked = self._hydro_blocked(s, cur, now)
         cmd = step(Command.load(self.commands.get(sid)), now, dt_util.now().date().isoformat(),
-                   bool(cur and cur["heat_kw"] > 0), (round(cur["flow"]) if cur and cur.get("flow") is not None else None), blocked)
-        self.commands[sid] = cmd.dump()
+                   bool(cur and cur["heat_kw"] > 0) or hold, (round(cur["flow"]) if cur and cur.get("flow") is not None else None), blocked)
+        self.commands[sid] = {**cmd.dump(), "red_hold": hold}
         full = bool(s.conf.get(CONF_ONOFF_TARGET) and self.settings.get(f"{sid}.{HYDRO_SWITCH}"))
         if full:
             await self._hydro_apply(s, cmd.on, blocked, hours)
@@ -4671,7 +4762,8 @@ class VarmemodelCoordinator:
         past = [rq.get(h0 - k * 3600, 0.0) for k in range(6, 0, -1)]
         mk = lambda em: partial(make_air_plan, hours, show, e_min, em, past_q=past, label=_clock,  # noqa: E731
                                 comfort=self.setting(CONF_COMFORT_OFFSET), red_allowance=self.setting(CONF_RED_ALLOWANCE),
-                                economy=self.economy_for(s), eff_curve=curve if len(curve) >= 3 else None, red_spans=self.red_spans)
+                                economy=self.economy_for(s), eff_curve=curve if len(curve) >= 3 else None, red_spans=self.red_spans,
+                                hold_hours=self._hold_hours(s, hours))
         p = await self.hass.async_add_executor_job(mk(e_max))
         ast["plan_uncapped"] = False
         if capped and p.problems and e_full > e_max + 1e-6:
@@ -4700,9 +4792,16 @@ class VarmemodelCoordinator:
                 "vind": self.wind_info, "sol": self.sun_info}
         # Anbefalet styring: luft-luft reagerer hurtigt – mindst 30 min. tændt, 15 min. slukket, højst én ændring pr. 15 min.
         cur = p.hours[0] if p.hours and p.hours[0]["ts"] == h0 else None
+        blocked_now = bool(cur and cur["blocked"]) or self.live_blocked()
+        # Balance og komfort: et rum mere end »røde timer«-tallet under gulvet → varm i blokeringen, til rummene er oppe igen
+        hold = self._red_hold(s, [(r.t_now, r.t_min) for r in show if r.t_min > -50 and not r.held], blocked_now, now)
+        blocked_now = blocked_now and not hold
         cmd = step(Command.load(self.commands.get(s.sid)), now, dt_util.now().date().isoformat(),
-                   bool(cur and cur["heat_kw"] > 0), None, (bool(cur and cur["blocked"]) or self.live_blocked()), min_on=1800, min_off=900, min_gap=900)
+                   bool(cur and cur["heat_kw"] > 0 and not cur["blocked"]) or hold, None, blocked_now, min_on=1800, min_off=900, min_gap=900)
         d = cmd.dump()
+        d["red_hold"] = hold
+        if hold and cmd.on:
+            d["reason"] = _dk_txt(f"varmer i rød: et rum er mere end {self.setting(CONF_RED_ALLOWANCE):.1f} °C under gulvet")
         # Setpunkt når styringen står på »tændt« – også når den holder sine 30 min., mens planens time er 0
         caps = [r.t_max for r in show if r.t_max is not None]
         sp = cur.get("setpoint") if cur and cur.get("setpoint") is not None else (min(caps) - 0.5 if caps else None)
@@ -4737,7 +4836,8 @@ class VarmemodelCoordinator:
                         self._air_rise[s.sid] = await get_instance(self.hass).async_add_executor_job(self._rise_sync, rr, 1800)
                     except Exception:  # noqa: BLE001
                         _LOGGER.debug("Rolig opstart: stigning kunne ikke læses", exc_info=True)
-                d.update(self._air_step(s, clim, p, show, cmd.on, (bool(cur and cur["blocked"]) or self.live_blocked()), now, p_w))
+                d.update(self._air_step(s, clim, p, show, cmd.on, blocked_now, now, p_w,
+                                        shift=self.setting(CONF_RED_ALLOWANCE) if hold else 0.0))
             except Exception:  # noqa: BLE001 – stigen må aldrig vælte planen
                 _LOGGER.exception("Luft-luft-stigen fejlede")
         self.commands[s.sid] = d

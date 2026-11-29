@@ -9,6 +9,7 @@ from custom_components.varmemodel.planner import (
     PlanRoom,
     SourceModel,
     compare_even,
+    make_air_plan,
     make_plan,
     merge_choices,
     simulate_rooms,
@@ -907,3 +908,22 @@ def test_neighbour_pull_is_bounded() -> None:
     assert NB_MAX_PULL == 0.5
     # første time: præcis halvvejs hver (0,5 × 20), derefter står de stille ved 20 – ingen pendling
     assert out["A"][0] == 20.0 and out["B"][0] == 20.0 and out["A"][-1] == 20.0 and out["B"][-1] == 20.0
+
+
+def test_air_plan_holds_rooms_in_blocked_hours_on_balance() -> None:
+    """Balance og komfort må varme i blokerede timer, når et rum ellers kom mere end »røde timer«-tallet under gulvet
+    (0.46.0). På økonomi (ingen ``hold_hours``) varmes der aldrig i blokerede timer – rummet falder, og planen melder det."""
+    hs = hours(9, t_out=lambda i: -5.0, blocked=lambda i: i >= 1)  # blokeret fra næste time og perioden ud
+    room = PlanRoom(name="Værelse", t_now=19.6, t_min=19.5, heat_now=1.0, heat_delayed=0.0, cool_per_hk=0.02, margin=0.1)
+    eco = make_air_plan(hs, [room], e_min=0.3, e_max=1.0, red_allowance=1.0)
+    assert all(h["heat_kw"] == 0 for h in eco.hours if h["blocked"]) and min(eco.rooms["Værelse"]) < 18.5 - 0.05 and eco.problems
+    hold = {h.ts for h in hs if h.blocked}
+    bal = make_air_plan(hs, [room], e_min=0.3, e_max=1.0, red_allowance=1.0, hold_hours=hold)
+    held = [h for h in bal.hours if h["hold"]]
+    # kun det nødvendige i blokeringen: rummet holdes ved grænsen (gulv − 1,0), ikke ved gulvet
+    assert held and all(h["blocked"] and h["heat_kw"] > 0 for h in held) and not bal.problems
+    assert min(bal.rooms["Værelse"]) >= 18.5 - 0.05 and min(bal.rooms["Værelse"]) < 19.0
+    assert "blokerede timer" in bal.reason and bal.el_kwh > eco.el_kwh
+    # en time over prisloftet er ikke med i ``hold_hours``: dér varmes der ikke, heller ikke på balance
+    part = make_air_plan(hs, [room], e_min=0.3, e_max=1.0, red_allowance=1.0, hold_hours=hold - {hs[5].ts})
+    assert next(h for h in part.hours if h["ts"] == hs[5].ts)["heat_kw"] == 0

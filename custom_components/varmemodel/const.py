@@ -40,6 +40,10 @@ DHW_FINISH_START_S = 1200  # … og aldrig færdig før så længe efter opvarmn
 # flyttes ned til det, der er set. En pause efter en opvarmning (varmepumpens egen ventetid) tæller ikke.
 DHW_WATCH_S = 1200
 DHW_WATCH_AFTER_RUN_S = 3600
+# Balance og komfort må varme i en blokeret (rød) periode, når et rum er mere end »må gå under gulvet i røde timer« under
+# sit gulv (brugeren 29/11-2026: »økonomi må leve med det, balance må tænde«). Varmen holder, til alle rum er så meget over
+# den grænse igen. Aldrig over prisloftet, og aldrig på økonomi (0.46.0)
+RED_HOLD_HYST = 0.3
 GUARD_DAY_S = 20 * 3600  # kalibreringens værn (±10 %) gælder pr. døgn: flere kalibreringer inden for så længe måles mod den første (0.45.0)
 PRICE_REF_START_S = 1200  # de første priser efter en start gemmes først som »kendte« efter så længe (kilden kan mangle tariffer lige efter start)
 PRICE_HOLD_S = 1800  # afviger den friske prisliste fra den kendte, holdes de kendte priser højst så længe – så er den nye rigtig (0.45.0)

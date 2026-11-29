@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.45.0';
+  const VERSION = '0.46.0';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -772,7 +772,7 @@
       const chgDays = new Set(chg.map((c) => String(c.tid).slice(0, 10)));
       const pct = (d, nm) => (d && d.rum && d.rum[nm] != null ? `${fmt(d.rum[nm], 0)} %` : '–');
       const cellS = 'display:inline-block;width:9px;height:14px;margin-right:2px;border-radius:2px;vertical-align:middle;';
-      const names = Object.keys(ou).sort((p, q) => ou[q] - ou[p]);
+      const names = Object.keys(ou).sort((p, q) => ou[q] - ou[p]); const sim = new Set(op.simuleret || []);
       o += '<div class="h2" style="margin-top:10px">Kredsenes åbne-andel</div>'
         + `<div class="sm mut" style="margin-bottom:4px">Så stor en del af tiden med rumvarme kaldte rummets telestat på varme (seneste 7 døgn: ${fmt((op.uge || {}).timer, 0)} timers drift). Kredse, der skal følges ad, bør ligge nogenlunde ens.</div>`
         + `<div class="wrap"><table><tr><th>Rum</th><th>7 døgn</th><th class="n">I går</th><th class="n">I dag</th><th>${od.length} døgn, ældst først</th></tr>`;
@@ -783,12 +783,12 @@
           return v == null ? `<span style="${cellS}${mark}background:var(--divider-color)" title="${esc(tip)}"></span>`
             : `<span style="${cellS}${mark}background:${BL};opacity:${(0.12 + (0.88 * v) / 100).toFixed(2)}" title="${esc(tip)}"></span>`;
         }).join('');
-        o += `<tr><td>${esc(nm)}</td><td style="white-space:nowrap"><span style="display:inline-block;width:90px;height:8px;border-radius:4px;background:var(--divider-color);vertical-align:middle;overflow:hidden">`
+        o += `<tr><td>${esc(nm)}${sim.has(nm) ? ' <span class="mut sm" title="Rummet har ingen telestat: tallet viser, hvor stor en del af tiden det var under gulvet + båndet – så meget ville en telestat have kaldt">simuleret</span>' : ''}</td><td style="white-space:nowrap"><span style="display:inline-block;width:90px;height:8px;border-radius:4px;background:var(--divider-color);vertical-align:middle;overflow:hidden">`
           + `<span style="display:block;height:8px;width:${Math.max(0, Math.min(100, ou[nm]))}%;background:${BL};border-radius:4px"></span></span> ${fmt(ou[nm], 0)} %</td>`
           + `<td class="n">${pct(dayOf(yIso), nm)}</td><td class="n">${pct(dayOf(tIso), nm)}</td><td style="white-space:nowrap">${cells}</td></tr>`;
       }
-      for (const nm of op.altid || []) o += `<tr><td>${esc(nm)}</td><td colspan="4" class="mut">altid åben (ingen telestat)</td></tr>`;
-      o += `</table></div><div class="sm mut">Mørkere felt = åben en større del af døgnets drift${chgDays.size ? ` · <span style="color:${ORT}">▔</span> = ændring i kalenderen den dag` : ''} · hold musen over et felt for tallet.</div>`;
+      for (const nm of (op.altid || []).filter((x) => ou[x] == null)) o += `<tr><td>${esc(nm)}</td><td colspan="4" class="mut">altid åben (ingen telestat)</td></tr>`;
+      o += `</table></div><div class="sm mut">${sim.size ? `Simuleret: rummet har ingen telestat og får altid vand. Tallet viser, hvor stor en del af tiden det var under gulvet + ${fmt(op['bånd'], 1)} °C – så meget ville en telestat have kaldt. ` : ''}Mørkere felt = åben en større del af døgnets drift${chgDays.size ? ` · <span style="color:${ORT}">▔</span> = ændring i kalenderen den dag` : ''} · hold musen over et felt for tallet.</div>`;
     }
     if (nts.length >= 2) {
       const names = [...new Set(nts.flatMap((n) => Object.keys(n.rel || {})))];

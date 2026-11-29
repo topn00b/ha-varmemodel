@@ -119,14 +119,20 @@ def nights(room_t: dict[int, dict[str, float | None]], q_h: dict[int, float | No
 
 
 def open_shares(rows: list[dict[str, Any]], valves: list[tuple[str, str]], day_of: Any, days: int = 14,
-                week: int = 7) -> dict[str, Any]:
+                week: int = 7, virtual: list[tuple[str, str]] | None = None) -> dict[str, Any]:
     """Kredsenes åbne-andel (0.45.0): så stor en del af den tid, varmepumpen leverede rumvarme, kaldte rummets telestat på
     varme – pr. døgn og samlet for de seneste ``week`` døgn. Kredse, der skal følges ad, bør ligge nogenlunde ens; en kreds,
     der næsten altid er lukket, får mere, end rummet bruger, og en, der altid er åben, bestemmer fremløbet.
 
     ``rows`` som til ``steady_flows`` (``comp``/``dhw`` i minutter, ``v`` = minutter hver telestat var åben, mens
     kompressoren kørte). ``day_of``: funktion fra timens start til lokal dato (ISO). Timer med under 5 minutters rumvarme
-    tæller ikke. Giver {"døgn": [{"dag", "timer", "rum": {navn: %}}], "uge": {"timer", "rum": {navn: %}}}."""
+    tæller ikke. Giver {"døgn": [{"dag", "timer", "rum": {navn: %}}], "uge": {"timer", "rum": {navn: %}}}.
+
+    ``virtual`` (0.46.0): rum uden telestat (kredsen er altid åben). Rækkernes ``vs`` har de minutter, rummet var under
+    gulvet + båndet, mens kompressoren kørte – det, en telestat ville have kaldt. De regnes som de andre og nævnes i
+    "simuleret", så kortet kan mærke dem."""
+    valves = [*valves, *(virtual or [])]
+    vkeys = {k for k, _n in virtual or []}
     by: dict[str, dict[str, Any]] = {}
     for r in rows:
         mins = (r.get("comp") or 0.0) - (r.get("dhw") or 0.0)
@@ -134,10 +140,11 @@ def open_shares(rows: list[dict[str, Any]], valves: list[tuple[str, str]], day_o
             continue
         a = by.setdefault(day_of(r["ts"]), {"min": 0.0, "v": {}})
         a["min"] += mins
-        v = r.get("v") or {}
+        v, vs = r.get("v") or {}, r.get("vs") or {}
         for key, name in valves:
-            if v.get(key) is not None:
-                a["v"][name] = a["v"].get(name, 0.0) + min(float(v[key]), mins)
+            x = vs.get(key) if key in vkeys else v.get(key)
+            if x is not None:
+                a["v"][name] = a["v"].get(name, 0.0) + min(float(x), mins)
     keys = sorted(by)[-days:]
     out = [{"dag": d, "timer": round(by[d]["min"] / 60, 1), "rum": {n: round(100 * m / by[d]["min"]) for n, m in by[d]["v"].items()}}
            for d in keys]
@@ -145,7 +152,8 @@ def open_shares(rows: list[dict[str, Any]], valves: list[tuple[str, str]], day_o
     tot = sum(by[d]["min"] for d in wk)
     names = [name for _key, name in valves]
     uge = {n: round(100 * sum(by[d]["v"].get(n, 0.0) for d in wk) / tot) for n in names if any(n in by[d]["v"] for d in wk)} if tot > 0 else {}
-    return {"døgn": out, "uge": {"timer": round(tot / 60, 1), "rum": uge}}
+    return {"døgn": out, "uge": {"timer": round(tot / 60, 1), "rum": uge},
+            "simuleret": [n for k, n in virtual or [] if n in uge]}
 
 
 def _med(vals: list[float]) -> float | None:

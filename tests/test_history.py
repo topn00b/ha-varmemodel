@@ -105,4 +105,10 @@ def test_open_share_per_loop_and_day() -> None:
     assert d0["timer"] == 3.5 and d0["rum"] == {"Gang": 100, "Kontor": 57} and "Soveværelse" not in d0["rum"]
     assert d1["rum"] == {"Gang": 100, "Kontor": 57, "Soveværelse": 29} and d2["rum"]["Kontor"] == 0
     assert out["uge"]["timer"] == 10.5 and out["uge"]["rum"] == {"Gang": 100, "Kontor": 38, "Soveværelse": 19}
-    assert open_shares([], V, day) == {"døgn": [], "uge": {"timer": 0.0, "rum": {}}}
+    assert open_shares([], V, day) == {"døgn": [], "uge": {"timer": 0.0, "rum": {}}, "simuleret": []}
+    # Et rum uden telestat (altid åben): simuleret kald fra rækkernes »vs« (minutter under gulv + bånd, mens kompressoren kørte)
+    for r in rows:
+        r["vs"] = {"sensor.bad": 45.0}
+    sim = open_shares(rows, V, day, virtual=[("sensor.bad", "Bad")])
+    assert sim["simuleret"] == ["Bad"] and sim["uge"]["rum"]["Bad"] == 79 and sim["døgn"][0]["rum"]["Bad"] == 79
+    assert sim["uge"]["rum"]["Gang"] == 100  # de rigtige telestater er uændrede

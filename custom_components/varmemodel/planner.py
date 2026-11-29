@@ -740,8 +740,13 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
 def make_air_plan(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 0.3, e_max: float = 1.0,
                   past_q: list[float] | None = None, label: Callable[[int], str] | None = None,
                   preload: float = 0.0, comfort: float = 0.0, red_allowance: float = 0.0, economy: float = 0.0,
-                  eff_curve: list[tuple[float, float]] | None = None, red_spans: list[tuple[int, int]] | None = None) -> Plan:
+                  eff_curve: list[tuple[float, float]] | None = None, red_spans: list[tuple[int, int]] | None = None,
+                  hold_hours: set[int] | None = None) -> Plan:
     """Plan for en luft-luft-varmepumpe i kWh el pr. time (rummodellerne lærer grader pr. kWh el).
+
+    ``hold_hours`` (0.46.0): de blokerede timer, hvor der må varmes for at holde rummene højst ``red_allowance`` under
+    gulvet (balance og komfort – ikke på økonomi, og ikke timer over prisloftet). Planen lægger kun det nødvendige dér, efter
+    at de frie timer er brugt, og mærker timerne med »hold«.
 
     ``eff_curve``: stigens lærte virkning [(kW el, °C pr. kWh el)] pr. trin. Med mindst tre punkter regner planen med, at
     de høje trin giver mindre varme pr. kWh el: rummene får el × virkning (i forhold til virkningen midt i området), og en
@@ -839,6 +844,28 @@ def make_air_plan(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 0
         if not added:
             skip.add((r.name, i_bad))
 
+    # Hold i blokerede timer (balance og komfort): falder et rum under grænsen i en blokeret time, lægges det nødvendige i
+    # timen selv – ellers i den nærmeste tilladte blokerede time før den
+    held: set[int] = set()
+    if hold_hours:
+        for _ in range(4 * n):
+            bad = min((i for r in planned for i, t in enumerate(sim[r.name])
+                       if hours[i].blocked and hours[i].ts in hold_hours and t < floor_at(r, i) - 0.05), default=None)
+            if bad is None:
+                break
+            j = bad
+            while j >= 0 and hours[j].blocked and (hours[j].ts not in hold_hours or q[j] >= e_max - 1e-9):
+                j -= 1
+            if j < 0 or not hours[j].blocked:
+                break
+            a = e_min if q[j] == 0 else min(AIR_STEP, e_max - q[j])
+            q[j] += a
+            sim2 = sim_q()
+            if capped and new_over_cap(sim2, sim):
+                q[j] -= a
+                break
+            sim = sim2
+            held.add(j)
     plan.rooms = sim
     lab = label or (lambda ts: f"om {(ts - hours[0].ts) // 3600} t")
     for r in planned:
@@ -865,7 +892,7 @@ def make_air_plan(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 0
             setpoint = sp if sp is not None else round(2 * (max((need(r, i) for r in planned), default=21.0) + 1.0)) / 2
         plan.hours.append({"ts": h.ts, "heat_kw": e, "el_kw": e, "flow": None, "setpoint": setpoint,
                            "price": round(h.price, 3), "t_out": round(h.t_out, 1), "blocked": h.blocked, "cop": None,
-                           "cost": round(e * h.price, 2), "preload": round(pq[i], 2), **_wind_out(h)})
+                           "cost": round(e * h.price, 2), "preload": round(pq[i], 2), "hold": i in held, **_wind_out(h)})
         plan.el_kwh += e
         plan.cost_kr += e * h.price
     plan.el_kwh = round(plan.el_kwh, 1)
@@ -874,6 +901,8 @@ def make_air_plan(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 0
     on = sum(1 for x in plan.hours if x["heat_kw"] > 0)
     if pre_txt:
         notes.insert(0, pre_txt)
+    if held:
+        notes.append(f"varmer i {len(held)} blokerede timer, så rummene højst går {red_allowance:.1f} °C under gulvet")
     plan.reason = (f"{on} timer, {plan.el_kwh} kWh el for ca. {plan.cost_kr} kr" + "".join(" – " + x for x in notes)
                    + (" – " + "; ".join(plan.warnings) if plan.warnings else ""))
     return plan

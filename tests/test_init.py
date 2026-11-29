@@ -924,6 +924,32 @@ async def test_calibration_guard_is_per_day(ha: HomeAssistant) -> None:
     assert s.accepted["heat_loss"]["value"] == 114.4  # næste døgn: udgangspunktet er flyttet med (104 + 10 %)
 
 
+async def test_balance_may_heat_in_red_when_a_room_is_too_cold(ha: HomeAssistant) -> None:
+    """Balance og komfort må varme i en blokeret periode, når et rum er mere end »røde timer«-tallet under gulvet – til
+    rummet er 0,3 °C over den grænse igen. Aldrig på økonomi og aldrig i et kvarter over prisloftet (0.46.0)."""
+    from custom_components.varmemodel.planner import PlanHour
+
+    c, s = await _lv_entry(ha)
+    now = time.time()
+    c.settings["red_allowance"] = 1.0
+    c.settings["priority"] = "economy"
+    assert c._red_hold(s, [(18.0, 20.0)], True, now) is False  # noqa: SLF001 – økonomi lever med det
+    c.settings["priority"] = "balance"
+    assert c._red_hold(s, [(19.2, 20.0)], True, now) is False  # noqa: SLF001 – 0,8 under: inden for tallet
+    assert c._red_hold(s, [(18.9, 20.0), (20.5, 20.0)], True, now) is True  # noqa: SLF001 – 1,1 under: varm
+    assert c.red_hold_on(s) and c._hydro_blocked(s, {"blocked": True}) is False  # noqa: SLF001
+    assert c._red_hold(s, [(19.2, 20.0)], True, now) is True  # noqa: SLF001 – holder, til rummet er ved 19,3
+    assert c._red_hold(s, [(19.3, 20.0)], True, now) is False and not c.red_hold_on(s)  # noqa: SLF001
+    assert c._hydro_blocked(s, {"blocked": True}) is True  # noqa: SLF001
+    assert c._red_hold(s, [(18.0, 20.0)], False, now) is False  # noqa: SLF001 – ikke blokeret: intet at holde
+    c.over_cap_q = {int(now // 900 * 900)}
+    assert c._red_hold(s, [(18.0, 20.0)], True, now) is False  # noqa: SLF001 – over prisloftet varmes der aldrig
+    c.over_cap_q = set()
+    assert c._hold_hours(s, [PlanHour(ts=0, price=1.0, t_out=0.0, blocked=True), PlanHour(ts=3600, price=1.0, t_out=0.0)]) == {0}  # noqa: SLF001
+    c.settings["priority"] = "economy"
+    assert c._hold_hours(s, [PlanHour(ts=0, price=1.0, t_out=0.0, blocked=True)]) is None  # noqa: SLF001
+
+
 async def test_live_block_entity(ha: HomeAssistant) -> None:
     """»Blokering lige nu«: fx prisstatus rød, når kvarterets pris er over loftet."""
     ha.states.async_set("sensor.prisstatus", "gul")
