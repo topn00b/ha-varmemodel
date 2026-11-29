@@ -709,4 +709,8 @@ def test_room_model_learns_its_own_wind() -> None:
     half = fit_room([replace(h, wind=None) if h.ts < len(hours) * 0.5 * 3600 else h for h in hours])
     assert quarter.extra["wind_k_per_ms"] is None and half.extra["wind_k_per_ms"] is not None
     assert wind_terms({**ex, "wind_se": 0.05}) == (0.0, 0.0) and wind_terms({**ex, "wind_k_per_ms": -0.01}) == (0.0, 0.0)
+    # Loft over vindens andel (0.44.0): højst halvdelen af afkølingen ved snitvinden
+    big = {"wind_k_per_ms": 0.04, "wind_se": 0.005, "wind_mean_ms": 4.0}
+    assert wind_terms(big)[0] == 0.04 / 20 and abs(wind_terms(big, 0.2)[0] - 0.5 * 0.2 / 4.0 / 20) < 1e-12
+    assert wind_terms(ex, f.value)[0] == wk  # et normalt led røres ikke
 

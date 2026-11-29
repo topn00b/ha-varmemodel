@@ -123,6 +123,7 @@ OFF_MIN_WINDOWS = 8  # så mange 4-timers vinduer uden varme skal der være, fø
 WIND_ROOM_MAX = 0.15
 WIND_ROOM_MIN_T = 2.0
 WIND_ROOM_COVER = 0.3  # vindens dækning af rummets brugbare blokke, før vindleddet læres (af blokkene med vind)
+WIND_ROOM_SHARE = 0.5  # vinden må højst stå for så stor en del af rummets afkøling ved snitvinden
 # Historik (0.42.0): gulvkredsens flow, nætterne og før/efter for ændringerne i kalenderen regnes over så mange døgn
 HISTORY_DAYS = 21
 # En sådan time er delvist fri for vandbårne kilder, når de blokerede kvarterer ligger samlet i den ene ende og mindst så

@@ -931,6 +931,16 @@ class VarmemodelCoordinator:
         sw_e, tg_e, fb_e = s.eid(CONF_DHW_SWITCH), s.eid(CONF_DHW_TARGET), s.eid(CONF_DHW_FALLBACK)
         if not plan or not sw_e:
             return
+        if recheck:
+            # Efter en skrivning: vis det, varmepumpen står på nu – ikke det, den stod på, da planen blev lagt (0.44.0:
+            # »Varmepumpen: on (højt) – planen er en anden« stod i op til et kvarter, efter Varmemodel selv havde slukket)
+            on2, tg2 = self._dhw_seen(sw_e, tg_e)
+            lim = d.get("limits") or {}
+            th, tn = lim.get("high"), lim.get("normal")
+            act2 = None if on2 is None else ("off" if not on2 else "high" if tg2 is not None and th is not None and tn is not None
+                                             and tg2 >= th - 0.25 and th > tn else "normal")
+            d["actual"], d["agree"] = {"state": act2, "target": tg2}, (None if act2 is None else act2 == plan["state"])
+            self._notify()
         st = self.air.setdefault(f"dhw:{s.sid}", {})
         day = dt_util.now().date().isoformat()
         if st.get("day") != day:
@@ -1791,7 +1801,7 @@ class VarmemodelCoordinator:
             blind_h = (time.time() - float(est["since"])) / 3600
             margin = max(margin, min(EST_MARGIN_MAX, margin + acc * max(0.0, blind_h / 6 - 1)))
         sun_k, sun_mean, sun_free = self.room_sun(ex)
-        wind_k, wind_mean = wind_terms(ex)
+        wind_k, wind_mean = wind_terms(ex, _num(fitd.get("value")))
         return PlanRoom(
             name=r["name"] or r["key"], t_now=t_room, t_min=t_min,
             heat_now=float(src.get("now") or 0.0), heat_delayed=float(src.get("delayed") or 0.0),
@@ -3043,6 +3053,10 @@ class VarmemodelCoordinator:
         a["tp"] = {r.name: r.t_now for r in meas}
         w = a.get("w", {})
         cur = ladder[min(i, len(ladder) - 1)] if i is not None else None
+        if pre and margins and all(margins[r] + pre.get(r, 0.0) >= 0 for r in margins):
+            # Rummene er over deres gulv, men under kravet før en blokering (gulv + forvarmning): sig det, som det er (0.44.0)
+            reason = (reason or "").replace("rummene er under gulvet", "rummene mangler forvarmning før blokeringen").replace(
+                "er under gulvet", "mangler forvarmning før blokeringen")
         a["view"] = {"klima": clim, "trin": i, "mål_trin": tgt, "el_mål_w": round(el_now * 1000) if el_now else None, "nat": night, "maks_blæser": cap,
                      "min_blæser": fmin if fmin in fans else None, "prioritet": prio,
                      "styrer": bool(self.air_setting(s, AIR_SWITCH)), "grund": _dk_txt(reason),

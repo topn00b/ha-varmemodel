@@ -26,7 +26,7 @@ from math import sqrt
 from statistics import median
 from typing import Any
 
-from .const import AIR_RUN_KWH, OFF_MIN_WINDOWS, SUN_MIN_T, SUN_ROOM_MAX, WIND_ROOM_COVER, WIND_ROOM_MAX, WIND_ROOM_MIN_T
+from .const import AIR_RUN_KWH, OFF_MIN_WINDOWS, SUN_MIN_T, SUN_ROOM_MAX, WIND_ROOM_COVER, WIND_ROOM_MAX, WIND_ROOM_MIN_T, WIND_ROOM_SHARE
 
 
 DEFAULT_GROUND = 9.0  # jordtemperatur i ca. 1–2 m dybde, °C
@@ -1333,10 +1333,13 @@ def sun_terms(ex: dict[str, Any]) -> tuple[float, float, float]:
     return 0.0, 0.0, sk * mean
 
 
-def wind_terms(ex: dict[str, Any]) -> tuple[float, float]:
+def wind_terms(ex: dict[str, Any], value: float | None = None) -> tuple[float, float]:
     """Et rums vind, som planen bruger den (0.43.0): (ekstra afkøling pr. time pr. grad pr. m/s, rummets snitvind). Kun et sikkert
     vindled (positivt, højst WIND_ROOM_MAX °C/t ved 20 K pr. m/s, mindst WIND_ROOM_MIN_T gange usikkerheden) – ellers (0, 0):
-    rummets afkøling er allerede afkølingen ved snitvinden."""
+    rummets afkøling er allerede afkølingen ved snitvinden.
+
+    ``value`` (rummets afkøling ved 20 K og snitvind): vinden må højst stå for WIND_ROOM_SHARE af den (0.44.0) – ellers ville
+    et rum, hvor tallene ikke kan skille vind fra resten, slet ikke køle i stille vejr og dobbelt i blæst."""
     def num(v: Any) -> float | None:
         try:
             return float(v) if v is not None else None
@@ -1345,6 +1348,8 @@ def wind_terms(ex: dict[str, Any]) -> tuple[float, float]:
     w, se, mean = num(ex.get("wind_k_per_ms")), num(ex.get("wind_se")), num(ex.get("wind_mean_ms"))
     if w is None or mean is None or se is None or not 0 < w <= WIND_ROOM_MAX or w < WIND_ROOM_MIN_T * se:
         return 0.0, 0.0
+    if value is not None and value > 0 and mean > 0:
+        w = min(w, WIND_ROOM_SHARE * value / mean)
     return w / 20, mean
 
 
@@ -1366,7 +1371,7 @@ def validate_room(hours: list[RoomHour], fit: Fit, window: int = 6, step: int = 
     srcs = {k: (float(v.get("now") or 0.0), float(v.get("delayed") or 0.0)) for k, v in ex["sources"].items()}
     runs = {k: float(v.get("run") or 0.0) for k, v in ex["sources"].items()}
     nbs = {k: float(v.get("per_h_k") or 0.0) for k, v in (ex.get("neighbours") or {}).items()}
-    wk, wmean = wind_terms(ex)
+    wk, wmean = wind_terms(ex, fit.value)
     by = {h.ts: h for h in hours}
 
     def run(t0: int, w: int, need_off: bool) -> float | None:
