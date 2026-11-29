@@ -106,6 +106,13 @@ WIND_MAX_PCT = 8.0
 WIND_MIN_T = 2.0
 WIND_LOSS_RANGE = (0.85, 1.25)
 WIND_NOTE_MIN = 0.03  # planens begrundelse nævner vinden, når den flytter varmetabet mindst 3 % i en time
+# Sol i planen (0.41.0): et rums lærte sol-led (°C pr. time med klar sol) og husets gratis varme ved klar himmel (kW) bruges, når de
+# er positive, rimelige (højst SUN_ROOM_MAX / SUN_HOUSE_MAX_KW) og mindst SUN_MIN_T gange deres usikkerhed. Ellers lægges solens
+# gennemsnit i rummets gratis varme, så snittet stadig passer. Begrundelsen nævner solen fra SUN_NOTE_KWH kWh varme i planen.
+SUN_ROOM_MAX = 1.0
+SUN_HOUSE_MAX_KW = 6.0
+SUN_MIN_T = 2.0
+SUN_NOTE_KWH = 0.5
 # En sådan time er delvist fri for vandbårne kilder, når de blokerede kvarterer ligger samlet i den ene ende og mindst så
 # mange kvarterer er frie: den frie del bruges som fortsættelse af nabotimen (fx rødt fra 06:30 → varme til 06:30)
 PARTIAL_FREE_MIN = 2

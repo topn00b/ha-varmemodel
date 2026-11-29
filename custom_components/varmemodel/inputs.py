@@ -147,6 +147,19 @@ def hourly_wind(items: list[dict[str, Any]], parse_local: Callable[[str], dateti
     return out
 
 
+def hourly_sun(items: list[dict[str, Any]], parse_local: Callable[[str], datetime | None]) -> dict[int, float]:
+    """Sol pr. time fra weather.get_forecasts (type hourly), som kalibreringen regner den: 1 − skydække/100 i dagslys
+    (UV-indeks over 0), 0 om natten. En time uden skydække eller UV i udsigten er ukendt (mangler i resultatet)."""
+    out: dict[int, float] = {}
+    for f in items or []:
+        ts = parse_time(f.get("datetime"), parse_local)
+        cc, uv = _num(f.get("cloud_coverage")), _num(f.get("uv_index"))
+        if ts is None or cc is None or uv is None:
+            continue
+        out[ts // 3600 * 3600] = round(max(0.0, min(1.0, 1 - cc / 100)), 3) if uv > 0 else 0.0
+    return out
+
+
 def wind_loss_factor(v: float | None, pct: float, mean: float, lo: float = 0.85, hi: float = 1.25) -> float:
     """Varmetabets faktor i en time med vinden ``v`` (m/s): (1 + w·v) ÷ (1 + w·middel), w = ``pct``/100 pr. m/s.
 

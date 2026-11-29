@@ -51,6 +51,7 @@ from .calibration import (
     lift_levels,
     steady_slots,
     sun_factor,
+    sun_terms,
     validate_room,
 )
 from .dhw import DhwHour, TankModel, learn_tank, plan_dhw, run_pause
@@ -81,7 +82,7 @@ from .air_control import (
     w_lookup,
 )
 from .command import FLOW_HOLD, MIN_GAP, SLACK, Command, step
-from .inputs import blocked_hours, build_hours, hourly_forecast, hourly_prices, hourly_wind, quarter_prices, wind_loss_factor
+from .inputs import blocked_hours, build_hours, hourly_forecast, hourly_prices, hourly_sun, hourly_wind, quarter_prices, wind_loss_factor
 from .planner import FLOW_LOW_OPEN_S, FLOW_MAX as FLOW_MAX_C, PRIORITIES, PRIORITY_NAMES, PlanHour, PlanRoom, SourceModel, compare_even, estimate_room, flow_boost_step, make_air_plan, make_plan, merge_choices, simulate_rooms
 from .const import (
     AIR_ANCHOR_BELOW,
@@ -198,6 +199,9 @@ from .const import (
     WIND_MAX_PCT,
     WIND_MIN_T,
     WIND_NOTE_MIN,
+    SUN_HOUSE_MAX_KW,
+    SUN_MIN_T,
+    SUN_NOTE_KWH,
     PARTIAL_FREE_MIN,
     LEARN_IGNORE_WORDS,
     AIR_EFF_BACKFILL_DAYS,
@@ -362,6 +366,7 @@ class VarmemodelCoordinator:
         self.over_cap_q: set[int] = set()
         self.over_cap_from: str | None = None
         self.wind_info: dict[str, Any] = {"brugt": False, "grund": "ikke planlagt endnu"}  # vinden i planen (0.40.0)
+        self.sun_info: dict[str, Any] = {"hus": False, "rum": [], "grund": "ikke planlagt endnu"}  # solen i planen (0.41.0)
         self.yesterday: dict[str, dict[str, Any]] = {}
         self.measures: list[dict[str, Any]] = []
         self.commands: dict[str, dict[str, Any]] = {}
@@ -1672,10 +1677,12 @@ class VarmemodelCoordinator:
             # Uden måling vokser usikkerheden: + rummets præcision for hver 6 timer ud over de første 6, højst 1 °C
             blind_h = (time.time() - float(est["since"])) / 3600
             margin = max(margin, min(EST_MARGIN_MAX, margin + acc * max(0.0, blind_h / 6 - 1)))
+        sun_k, sun_mean, sun_free = self.room_sun(ex)
         return PlanRoom(
             name=r["name"] or r["key"], t_now=t_room, t_min=t_min,
             heat_now=float(src.get("now") or 0.0), heat_delayed=float(src.get("delayed") or 0.0),
-            cool_per_hk=float(fitd["value"]) / 20, free_per_h=float(ex.get("free_heat_k_per_day") or 0.0) / 24,
+            cool_per_hk=float(fitd["value"]) / 20, free_per_h=float(ex.get("free_heat_k_per_day") or 0.0) / 24 + sun_free,
+            sun_per_h=sun_k, sun_mean=sun_mean,
             margin=margin, accuracy=acc, neighbours=nbs, held=held, estimated=est is not None,
             t_max=_num(r.get("max")) if r.get("max") is not None else None,
             # Termostat: målt andel af kildens varme (ventil-data) og lukketemperatur = gulv + bånd (kun vandbårne rum)
@@ -1989,6 +1996,46 @@ class VarmemodelCoordinator:
             h.loss = round(wind_loss_factor(v, wm["pct_pr_ms"], wm["middel_ms"], lo, hi), 4)
             n += 1
         return {**wm, "timer": n}
+
+    def sun_model(self) -> dict[str, Any]:
+        """Husets gratis varme fra solen til planen (fra vejr-fittet sammen med vindtallet): {"brugt": True, "kw_klar",
+        "usikkerhed", "snit"} – eller {"brugt": False, "grund"}. Bruges, når tallet er positivt, højst SUN_HOUSE_MAX_KW og
+        mindst SUN_MIN_T gange sin usikkerhed."""
+        for s in self.sources.values():
+            if s.kind != SOURCE_HYDRONIC:
+                continue
+            a = s.accepted.get("wind_effect") or {}
+            ex = a.get("extra") or {}
+            kw, se, mean = _num(ex.get("sun_kw_clear")), _num(ex.get("sun_kw_se")), _num(ex.get("sun_mean"))
+            if kw is None or a.get("source") not in ("fit", "beholdt"):
+                return {"brugt": False, "grund": "endnu ikke lært"}
+            if not 0 < kw <= SUN_HOUSE_MAX_KW:
+                return {"brugt": False, "kw_klar": kw, "grund": "uden for det rimelige område"}
+            if se is None or kw < SUN_MIN_T * se:
+                return {"brugt": False, "kw_klar": kw, "usikkerhed": se, "grund": "for usikkert endnu"}
+            if mean is None:
+                return {"brugt": False, "kw_klar": kw, "grund": "mangler kalibreringens gennemsnitlige sol"}
+            return {"brugt": True, "kw_klar": kw, "usikkerhed": se, "snit": mean}
+        return {"brugt": False, "grund": "ingen vandbåren kilde"}
+
+    def room_sun(self, ex: dict[str, Any]) -> tuple[float, float, float]:
+        """Et rums sol til planen ud fra rummodellen – samme regel som afprøvningen (``calibration.sun_terms``)."""
+        return sun_terms(ex)
+
+    def _apply_sun(self, hours: list[PlanHour], fs: dict[int, float]) -> dict[str, Any]:
+        """Solen ind i planens timer: vejrudsigtens sol pr. time (til rummenes sol-led) og husets gratis varme fra solen i
+        forhold til normalen (kW). Uden sikre tal er alt som før."""
+        hm = self.sun_model()
+        rooms = [r["name"] or r["key"] for r in self.rooms_cfg if self.room_sun((self.rooms.get(r["key"]) or {}).get("extra") or {})[0] > 0]
+        if not hm.get("brugt") and not rooms:
+            return {"hus": False, "rum": [], "grund": hm.get("grund"), **({"kw_klar": hm["kw_klar"]} if "kw_klar" in hm else {})}
+        for h in hours:
+            v = fs.get(h.ts)
+            h.sun = v
+            if hm.get("brugt") and v is not None:
+                h.sun_kw = round(hm["kw_klar"] * (v - hm["snit"]), 3)
+        return {"hus": bool(hm.get("brugt")), "rum": rooms, **({"kw_klar": hm["kw_klar"]} if "kw_klar" in hm else {}),
+                **({} if hm.get("brugt") else {"grund": hm.get("grund")}), "timer": sum(1 for h in hours if h.sun is not None)}
 
     def price_cap(self) -> float | None:
         """Prisloftet i kr pr. kWh el fra brugerens tal-hjælper (None uden hjælper eller uden et tal)."""
@@ -4319,7 +4366,7 @@ class VarmemodelCoordinator:
                 "rooms_band": {r.name: round(r.margin, 2) for r in show}, "caps": {r.name: r.t_max for r in show if r.t_max is not None},
                 "e_min": round(e_min, 2), "e_max": round(e_max, 2), "preload_window": p.preload,
                 "comfort_offset": self.setting(CONF_COMFORT_OFFSET), "red_allowance": self.setting(CONF_RED_ALLOWANCE),
-                "vind": self.wind_info}
+                "vind": self.wind_info, "sol": self.sun_info}
         # Anbefalet styring: luft-luft reagerer hurtigt – mindst 30 min. tændt, 15 min. slukket, højst én ændring pr. 15 min.
         cur = p.hours[0] if p.hours and p.hours[0]["ts"] == h0 else None
         cmd = step(Command.load(self.commands.get(s.sid)), now, dt_util.now().date().isoformat(),
@@ -4447,6 +4494,7 @@ class VarmemodelCoordinator:
         self.red_spans = spans_from_quarters(self._red_q)
         fc: dict[int, float] = {}
         fw: dict[int, float] = {}  # vejrudsigtens vind pr. time (m/s)
+        fs: dict[int, float] = {}  # vejrudsigtens sol pr. time (0–1)
         if w := self._id(CONF_WEATHER):
             try:
                 resp = await self.hass.services.async_call("weather", "get_forecasts", {"type": "hourly"}, target={"entity_id": w},
@@ -4455,6 +4503,7 @@ class VarmemodelCoordinator:
                 fc = hourly_forecast(items, self._parse_local)
                 wst = self.hass.states.get(w)
                 fw = hourly_wind(items, self._parse_local, wst.attributes.get("wind_speed_unit") if wst else None)
+                fs = hourly_sun(items, self._parse_local)
             except Exception:  # noqa: BLE001
                 missing.append("vejrudsigt")
         out_eid = self._id(CONF_OUTDOOR)
@@ -4468,6 +4517,7 @@ class VarmemodelCoordinator:
                         "bruger": "vejrudsigten" if t_now is not None else "5 °C (ingen vejrudsigt)"}
         hours, safety = build_hours(h0, prices, fc, blocks, t_now, PLAN_HORIZON_H)
         self.wind_info = self._apply_wind(hours, fw)
+        self.sun_info = self._apply_sun(hours, fs)
         await self._estimate_missing(now, t_now)
         # »Jeg fryser«: gælder fra den blev slået til, i højst boost_hours timer og kun til næste blokerede periode starter
         boost_on, boost_h, boost_note = False, 0, None
@@ -4675,6 +4725,7 @@ class VarmemodelCoordinator:
                 p.reason += (f" – rim: i de koldeste varmetimer får huset {round((1 - min(fz)) * 100)} % mindre af den målte varme end i "
                              f"gennemsnit (afrimningerne tager varme fra gulvvandet) – planen regner med det")
             p.reason += wind_note(p.hours)
+            p.reason += sun_note(p.hours)
             p.reason += flow_cap_note(p.hours, p.warnings, model.p_max)
             if (eco := self.setting(CONF_ECONOMY)) > 0:
                 p.reason += f" – økonomi: rummene må gå {eco:.2f} °C under gulvet"
@@ -4739,7 +4790,7 @@ class VarmemodelCoordinator:
                 p.warnings.append("nødplan uden priser: flad pris, rummene holdes over komfortgulvet")
                 p.reason = "Nødplan uden priser: " + p.reason
             plans[sid] = {"hours": p.hours, "rooms": fc_all, "rooms_planned": [r.name for r in rooms], "cautious": cold, "safety": safety,
-                          "vind": self.wind_info,
+                          "vind": self.wind_info, "sol": self.sun_info,
                           "rooms_band": {r.name: round(r.margin, 2) for r in show}, "demand_kwh": p.demand_kwh, "heat_kwh": p.heat_kwh,
                           "el_kwh": p.el_kwh, "cost_kr": p.cost_kr, "reason": p.reason, "warnings": p.warnings,
                           "problems": p.problems, "target": round(target, 1), "rooms_skipped": skipped,
@@ -4832,6 +4883,16 @@ def wind_note(hours: list[dict[str, Any]]) -> str:
                 "– planen regner med det")
     if 1 - mn["loss"] >= WIND_NOTE_MIN:
         return f" – stille vejr: ned til −{round((1 - mn['loss']) * 100)} % varmetab – planen regner med det"
+    return ""
+
+
+def sun_note(hours: list[dict[str, Any]]) -> str:
+    """Planens begrundelse om solen: husets gratis varme fra solen i planens timer i forhold til normalen (mindst SUN_NOTE_KWH)."""
+    tot = sum(x.get("sun_kw") or 0.0 for x in hours)
+    if tot >= SUN_NOTE_KWH:
+        return f" – sol: ca. {tot:.1f} kWh varme mere fra solen end normalt – planen regner med det"
+    if tot <= -SUN_NOTE_KWH:
+        return f" – overskyet: ca. {-tot:.1f} kWh varme mindre fra solen end normalt – planen regner med det"
     return ""
 
 

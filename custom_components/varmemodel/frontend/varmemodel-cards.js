@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.40.0';
+  const VERSION = '0.41.0';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -699,6 +699,11 @@
       const wi = at(h, s.plan).vind || {};
       const wTxt = wi.brugt ? ' <span class="mut sm">i planen</span>' : (wi.pct_pr_ms != null && wi.grund ? ` <span class="mut sm">ikke i planen: ${esc(wi.grund)}</span>` : '');
       o += row('Ekstra varmetab pr. m/s vind', V(h, s.e('wind_effect'), 1, '%') + wTxt);
+      // Solen i planen (0.41.0): husets gratis varme ved klar himmel og de rum, hvis forudsigelse regner solen med
+      const so = at(h, s.plan).sol || {};
+      if (so.kw_klar != null) o += row('Gratis varme fra solen ved klar himmel', `${fmt(so.kw_klar, 1)} kW`
+        + (so.hus ? ' <span class="mut sm">i planen</span>' : so.grund ? ` <span class="mut sm">ikke i planen: ${esc(so.grund)}</span>` : ''));
+      if ((so.rum || []).length) o += row('Sol i rummenes forudsigelse', esc(so.rum.join(', ')));
       o += '</div><div class="h2">Anlæg</div><div class="grid">';
       o += row('Største effekt', V(h, s.e('max_power'), 2, 'kW'));
       o += row('Laveste stabile effekt', V(h, s.e('min_power'), 2, 'kW'));

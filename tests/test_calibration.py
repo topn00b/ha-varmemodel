@@ -607,3 +607,47 @@ def test_frost_fade_shows_the_drop_towards_a_defrost() -> None:
     slots = [Slot(1_800_000_000 + 300 * i, 0.5, 0.5 / (3.0 - 0.1 * i), 1.0, 33.0, 10.0 + 5 * i) for i in range(8)]
     c = frost_cycles(slots, {"a": 4.0, "b": 0.1, "c": -0.03, "d": 0.0})[0]
     assert c["cop_ren"] == 2.9 and c["cop_slut"] == 2.35
+
+
+def test_room_model_learns_sun_only_from_hours_with_weather() -> None:
+    """Sol i rummodellen (0.41.0): rummet varmes 0,15 °C pr. time med klar sol. Med vejrdata i over halvdelen af timerne lærer
+    modellen sol-leddet af de blokke, der har vejrdata (timer uden data er ikke »ingen sol«), og gemmer usikkerhed og
+    gennemsnitlig sol. Afprøvningen regner solen med; ``sun_terms`` bruger et sikkert led time for time og lægger et
+    usikkert som gennemsnit i den gratis varme."""
+    from dataclasses import replace
+
+    from custom_components.varmemodel.calibration import RoomHour, fit_room, sun_terms, validate_room
+
+    rnd = random.Random(21)
+    s_true, b_true, a_true = 0.15, 0.005, 0.03
+    t, hours, n = 20.5, [], 24 * 50
+    for i in range(n):
+        t_out = 4 + 4 * math.sin(i / 70)
+        q = 4.0 if (i % 24) < 8 else 0.0
+        hod = i % 24
+        clear = 1.0 if (i // 24) % 3 == 0 else (0.4 if (i // 24) % 3 == 1 else 0.0)  # klart, let skyet, overskyet
+        sun = clear if 9 <= hod < 15 else 0.0
+        t = t + a_true * q + b_true * (t_out - t) + s_true * sun + rnd.gauss(0, 0.01)
+        known = i >= n * 0.4  # vejrdata i de sidste 60 % af timerne
+        hours.append(RoomHour(ts=i * 3600, t_room=t, t_out=t_out, q=q, sun=sun if known else None))
+    f = fit_room(hours)
+    ex = f.extra
+    assert f.source == "fit" and abs(ex["sun_k_per_clear_hour"] - s_true) < 0.03 and ex["sun_se"] < 0.02
+    assert 0.05 < ex["sun_mean_per_hour"] < 0.15
+    sk, mean, add = sun_terms(ex)
+    assert sk == ex["sun_k_per_clear_hour"] and mean == ex["sun_mean_per_hour"] and add == 0.0
+    known_h = [h for h in hours if h.sun is not None]
+    v = validate_room(known_h, f)
+    assert v is not None and v["rmse"] < 0.1 and abs(v["bias"]) < 0.05
+    assert validate_room(hours, f)["rmse"] < 0.2  # timer uden vejrdata regnes med den gennemsnitlige sol
+    # Uden sol i afprøvningen ville rummene ventes for kolde på klare dage og for varme på overskyede
+    nosun = replace(f, extra={**ex, "sun_k_per_clear_hour": None})
+    assert validate_room(known_h, nosun)["rmse"] > v["rmse"] + 0.05
+    # Usikkert sol-led: gennemsnittet i den gratis varme; urimeligt (negativt): også kun gennemsnittet
+    assert sun_terms({**ex, "sun_se": 0.2}) == (0.0, 0.0, ex["sun_k_per_clear_hour"] * ex["sun_mean_per_hour"])
+    assert sun_terms({**ex, "sun_k_per_clear_hour": -0.1})[0] == 0.0
+    assert sun_terms({"sun_k_per_clear_hour": None}) == (0.0, 0.0, 0.0)
+    # Under halvdelen af timerne med vejrdata: intet sol-led endnu (solen ligger i den gratis varme)
+    few = [replace(h, sun=None) if h.ts < n * 0.6 * 3600 else h for h in hours]
+    assert fit_room(few).extra["sun_k_per_clear_hour"] is None
+

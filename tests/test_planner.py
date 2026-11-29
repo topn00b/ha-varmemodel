@@ -782,3 +782,31 @@ def test_wind_loss_raises_demand_and_cooling() -> None:
     assert d["hours"][0]["loss"] == 1.2 and "loss" not in d["hours"][12]
     assert plan_from_dump(d).demand_kwh == p1.demand_kwh
 
+
+def test_sun_in_rooms_and_house_demand() -> None:
+    """Sol (0.41.0): rummets sol-led giver varme i solrige timer (gennemsnittet, når timen ikke har sol i udsigten), og husets
+    gratis varme fra solen i forhold til normalen trækkes fra behovet – overskyet (under 0) lægger til."""
+    from custom_components.varmemodel.planner import plan_from_dump, plan_input_dump, simulate_rooms
+
+    r = PlanRoom(name="a", t_now=20.0, t_min=18.0, heat_now=0.1, heat_delayed=0.1, cool_per_hk=0.01, sun_per_h=0.2, sun_mean=0.1)
+    hs = hours(6)
+    base = simulate_rooms([r], hs, [0.0] * 6)["a"][-1]  # ingen sol i udsigten: gennemsnittet
+    for h in hs:
+        h.sun = 1.0
+    sunny = simulate_rooms([r], hs, [0.0] * 6)["a"][-1]
+    for h in hs:
+        h.sun = 0.0
+    dull = simulate_rooms([r], hs, [0.0] * 6)["a"][-1]
+    assert dull < base < sunny and abs((sunny - dull) - 6 * 0.2) < 0.05
+    p0 = make_plan(hours(), M, [], 20.5)
+    hw = hours()
+    for h in hw[:6]:
+        h.sun, h.sun_kw = 1.0, 0.5
+    for h in hw[6:12]:
+        h.sun, h.sun_kw = 0.0, -0.2
+    p1 = make_plan(hw, M, [], 20.5)
+    assert abs((p0.demand_kwh - p1.demand_kwh) - (6 * 0.5 - 6 * 0.2)) < 0.02
+    assert p1.hours[0]["sun"] == 1.0 and p1.hours[0]["sun_kw"] == 0.5 and p1.hours[6]["sun_kw"] == -0.2 and "sun" not in p0.hours[0]
+    d = plan_input_dump(hw, M, [], 20.5)
+    assert d["hours"][0]["sun_kw"] == 0.5 and plan_from_dump(d).demand_kwh == p1.demand_kwh
+

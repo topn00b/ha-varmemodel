@@ -2082,6 +2082,70 @@ async def test_wind_in_the_plan(ha: HomeAssistant) -> None:
     assert c.wind_info == {"brugt": False, "pct_pr_ms": -2.0, "grund": "uden for det rimelige område"}
 
 
+async def test_sun_in_the_plan(ha: HomeAssistant) -> None:
+    """Sol i planen (0.41.0): vejrudsigtens skydække og UV giver sol pr. time. Et rum med et sikkert sol-led varmes i de solrige
+    timer i forudsigelsen, og husets gratis varme fra solen i forhold til normalen trækkes fra behovet (overskyet lægger til).
+    Uden lærte tal er planen uændret."""
+    from datetime import datetime as _dt
+
+    from homeassistant.config_entries import ConfigSubentry
+    from homeassistant.core import SupportsResponse
+
+    loc = dt_util.get_default_time_zone()
+    h0 = int(time.time() // 3600 * 3600)
+    # De første 6 timer klart i dagslys, derefter overskyet i dagslys
+    fc = [{"datetime": _dt.fromtimestamp(h0 + k * 3600, loc).isoformat(), "temperature": 0.0, "cloud_coverage": 0.0 if k < 6 else 100.0,
+           "uv_index": 1.0} for k in range(30)]
+    ha.services.async_register("weather", "get_forecasts", lambda call: {"weather.hjem": {"forecast": fc}},
+                               supports_response=SupportsResponse.ONLY)
+    ha.states.async_set("weather.hjem", "sunny", {"temperature": 0.0, "wind_speed": 10.0, "wind_speed_unit": "km/h"})
+    ha.states.async_set("sensor.rum_1", "20.5", {"state_class": "measurement"})
+    ha.states.async_set("input_number.min_1", "19")
+    c, s = await _lv_entry(ha, {"weather": "weather.hjem"})
+    ha.config_entries.async_add_subentry(c.entry, ConfigSubentry(data={"name": "Stue", "temperature": "sensor.rum_1",
+                                                                       "minimum_entity": "input_number.min_1", "heat_source": s.sid},
+                                                                 subentry_type="room", title="Stue", unique_id=None))
+    await ha.async_block_till_done()
+    c = c.entry.runtime_data
+    s = next(iter(c.sources.values()))
+    room = {"sources": {"Luft-vand": {"now": 0.03, "delayed": 0.02}}, "accuracy_6h_k": 0.2, "free_heat_k_per_day": 0.0}
+    c.rooms["sensor.rum_1"] = {"value": 0.1, "extra": dict(room)}
+    await c.async_replan()
+    p0 = c.plans[s.sid]
+    assert c.sun_info["hus"] is False and c.sun_info["rum"] == [] and all("sun" not in x for x in p0["hours"])
+    # Sikkert sol-led i rummet: 0,2 °C pr. klar time, gennemsnit 0,1
+    c.rooms["sensor.rum_1"] = {"value": 0.1, "extra": {**room, "sun_k_per_clear_hour": 0.2, "sun_se": 0.02, "sun_mean_per_hour": 0.1}}
+    # Huset: 1 kW ved klar himmel, gennemsnitlig sol 0,1
+    s.accepted["wind_effect"] = {"value": 1.0, "source": "fit", "extra": {"wind_pct_se": 5.0, "wind_mean_ms": 4.0,
+                                                                          "sun_kw_clear": 1.0, "sun_kw_se": 0.2, "sun_mean": 0.1}}
+    await c.async_replan()
+    p1 = c.plans[s.sid]
+    assert c.sun_info["hus"] is True and c.sun_info["rum"] == ["Stue"] and c.sun_info["kw_klar"] == 1.0
+    assert p1["hours"][0]["sun"] == 1.0 and p1["hours"][0]["sun_kw"] == 0.9 and p1["hours"][6]["sun_kw"] == -0.1
+    n = len(p1["hours"])
+    assert abs((p0["demand_kwh"] - p1["demand_kwh"]) - (6 * 0.9 - (n - 6) * 0.1)) < 0.05
+    assert c.wind_info["brugt"] is False  # vindtallet er for usikkert (1 % mod 5 % usikkerhed)
+    st = next(x for x in ha.states.async_all("sensor") if x.entity_id.endswith("plan_now"))
+    assert st.attributes["sol"]["hus"] is True and st.attributes["plan"][0]["sun_kw"] == 0.9
+    assert ("sol: ca." in p1["reason"]) or ("overskyet: ca." in p1["reason"])
+    # Rummets forudsigelse: varmere i de klare timer end uden sol-led (samme plan-input)
+    from custom_components.varmemodel.planner import simulate_rooms
+
+    hh, _m, rooms, _t, kw = c.plan_inputs[s.sid]
+    r = next(x for x in rooms if x.name == "Stue")
+    assert r.sun_per_h == 0.2 and r.sun_mean == 0.1
+    from dataclasses import replace as _rp
+
+    a = simulate_rooms([r], hh[:6], [0.0] * 6)["Stue"][-1]
+    b = simulate_rooms([_rp(r, sun_per_h=0.0)], hh[:6], [0.0] * 6)["Stue"][-1]
+    assert abs((a - b) - 6 * 0.2) < 0.02
+    # Usikkert sol-led: gennemsnittet lægges i den gratis varme, ingen sol time for time
+    c.rooms["sensor.rum_1"]["extra"]["sun_se"] = 0.5
+    await c.async_replan()
+    r2 = next(x for x in c.plan_inputs[s.sid][2] if x.name == "Stue")
+    assert r2.sun_per_h == 0.0 and abs(r2.free_per_h - 0.2 * 0.1) < 1e-9 and c.sun_info["rum"] == []
+
+
 async def test_own_flow_periods_are_tracked(ha: HomeAssistant) -> None:
     """Perioderne med Varmemodels eget fremløb gemmes med varmekilden: ved en opdatering midt i en periode regnes den fra
     søgningens første logpunkt; kontakten lukker og åbner perioder; gamle perioder ryddes."""
