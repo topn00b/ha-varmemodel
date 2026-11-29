@@ -27,6 +27,13 @@ DHW_CONTROL = "dhw_control"  # kontakt: Varmemodel styrer varmt vand (fra = kun 
 DHW_PRIORITY = "dhw_priority"  # varmt vands egen prioritet: økonomi – balance – komfort
 DHW_TIMES = (("dhw_use_start", "00:00"), ("dhw_use_end", "00:00"))  # brugstiden: fra–til (ens = hele døgnet / det lærte)
 DHW_MAX_WRITES = 48  # sikring mod en løbsk løkke: højst så mange skrivninger til varmt vand pr. døgn
+# Efter varmepumpens egen opvarmning (0.44.3): stiger tanken stadig mod målet (fx en elpatron, der tager toppen over
+# varmepumpens egen grænse), er opvarmningen stadig i gang og får lov at køre færdig
+DHW_FINISH_GAP = 0.25  # så tæt på målet er opvarmningen færdig (°C)
+DHW_FINISH_RISE = 0.3  # tanken skal stige mindst så meget mellem to tjek for at tælle som »stiger« (°C)
+DHW_FINISH_WAIT_S = 360  # uden stigning så længe varmer intet længere
+DHW_FINISH_MAX_S = 3600  # og aldrig længere end det efter varmepumpens stop
+DHW_FINISH_CHECK_S = 120  # tjek tanken igen så ofte, mens den kører færdig
 CONF_WINDOW_DAYS = "window_days"
 CONF_WEATHER = "weather"
 

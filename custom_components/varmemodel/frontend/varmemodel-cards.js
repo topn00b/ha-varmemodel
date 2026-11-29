@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.44.2';
+  const VERSION = '0.44.3';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -453,6 +453,8 @@
     if (a.tank != null) {
       line += nr ? `Næste opvarmning ${when(nr.kl)} til ${fmt(nr['mål'], 0)} °C (ca. ${nr.min} min., ${fmt(nr.kwh_el, 1)} kWh el, ${fmt(nr.kr, 1)} kr).` : 'Ingen opvarmning i planen.';
       if (a.bad_nu) line += ' »Bad nu« er slået til.';
+      // Varmepumpen er stoppet ved sin egen grænse, men tanken stiger stadig mod målet (fx en elpatron): kører færdig (0.44.3)
+      if (a['kører_færdig']) line += ` Varmepumpen er stoppet, men tanken stiger stadig mod ${fmt(a.varmepumpens_mål, 0)} °C – opvarmningen kører færdig.`;
     }
     const under = a.timer_under_mindst ? `<span class="amber">Under »mindst« (${fmt(a.mindst, 0)} °C) fra ${when(a.under_fra)} i ${a.timer_under_mindst} t af brugstiden – der kan ikke varmes i blokerede timer.</span> ` : '';
     const lo = low ? `Laveste i brugstiden: ${fmt(low.tank, 1)} °C ${when(low.kl)}. ` : '';

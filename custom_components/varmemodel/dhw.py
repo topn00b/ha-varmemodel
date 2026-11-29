@@ -170,6 +170,31 @@ class DhwHour:
     hour: int  # lokal time på døgnet (til forbruget)
 
 
+def finishing(fin: dict[str, Any] | None, run_on: bool, on: bool | None, tank: float, target: float | None, now: float,
+              gap: float = 0.25, rise: float = 0.3, wait: float = 360.0, max_s: float = 3600.0) -> dict[str, Any] | None:
+    """Kører en opvarmning stadig færdig, efter varmepumpen selv er stoppet (0.44.3)?
+
+    Varmepumpens kompressor kan have sin egen grænse under målet, og en elpatron tager resten. Varmepumpen melder da
+    opvarmningen slut, mens tanken stadig stiger. ``fin`` følger tanken: {"t0": varmepumpen stoppede, "t": seneste stigning,
+    "tank": tanken dér}. Mens varmepumpen varmer (``run_on``), huskes tanken. Bagefter er opvarmningen i gang, så længe
+    tanken stiger mindst ``rise`` mellem to tjek – til målet er nået (inden for ``gap``), tanken ikke er steget i ``wait``
+    sekunder, eller der er gået ``max_s``. Giver den nye tilstand; None = helt færdig (eller varmt vand er slået fra)."""
+    if not on or target is None:
+        return None
+    if run_on:
+        return {"t0": None, "t": now, "tank": tank}
+    if not fin or tank >= target - gap:
+        return None
+    t0 = fin.get("t0") or now
+    if now - t0 > max_s:
+        return None
+    if tank >= float(fin.get("tank") or 0.0) + rise:
+        return {"t0": t0, "t": now, "tank": tank}
+    if now - float(fin.get("t") or 0.0) > wait:
+        return None
+    return {**fin, "t0": t0}
+
+
 def plan_dhw(hours: list[DhwHour], tank: float, m: TankModel, t_min: float, t_normal: float, t_high: float,
              priority: str = "balance", boost: bool = False, frac0: float = 1.0, use: list[bool] | None = None,
              running: float | None = None) -> dict[str, Any]:

@@ -2556,12 +2556,28 @@ async def test_hot_water_control_writes_the_plan(ha: HomeAssistant) -> None:
     await c.async_replan()
     await ha.async_block_till_done()
     assert not calls and c.dhw[s.sid]["plan"]["state"] == "normal" and c.dhw[s.sid]["running"] and c.dhw[s.sid]["agree"]
+    # Varmepumpen stopper ved sin egen grænse under målet, men tanken stiger stadig (en elpatron tager toppen):
+    # opvarmningen kører færdig – der slukkes ikke (0.44.3)
+    ha.states.async_set("binary_sensor.vv", "off", {})
+    ha.states.async_set("sensor.tank", "43.5", {"state_class": "measurement", "unit_of_measurement": "°C"})
+    await ha.async_block_till_done()
+    await c.async_replan()
+    await ha.async_block_till_done()
+    d = c.dhw[s.sid]
+    assert not calls and d["plan"]["state"] == "normal" and d["running"] and d["tail"] and c.air[f"dhw:{s.sid}"]["fin"]["tank"] == 43.5
+    hw = next(x for x in ha.states.async_all("sensor") if x.entity_id.endswith("hot_water"))
+    assert hw.attributes["kører_færdig"] is True and hw.attributes["opvarmning_i_gang"] is True
+    # tanken står stille, men kun kort: der ventes stadig
+    await c.async_replan()
+    await ha.async_block_till_done()
+    assert not calls and c.dhw[s.sid]["tail"]
     # opvarmningen er færdig: fra
     ha.states.async_set("binary_sensor.vv", "off", {})
     ha.states.async_set("sensor.tank", "45.5", {"state_class": "measurement", "unit_of_measurement": "°C"})
     await c.async_replan()
     await ha.async_block_till_done()
     assert calls == [("switch", "turn_off", {"entity_id": "switch.vv"})] and c.dhw[s.sid]["plan"]["state"] == "off"
+    assert not c.dhw[s.sid]["tail"] and "fin" not in c.air[f"dhw:{s.sid}"]
     calls.clear()
     ha.states.async_set("switch.vv", "off", {})
     # blokeret lige nu og kold tank: der tændes ikke

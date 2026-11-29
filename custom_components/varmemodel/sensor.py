@@ -327,7 +327,7 @@ class HotWaterSensor(SourceEntity, SensorEntity):
             "opvarmninger": p.get("runs"), "kwh_el": p.get("el"), "kr": p.get("kr"),
             "plan": [{"t": _ts_local(x["ts"]), "mål": x["target"], "varmer": x["run"], "min": x["min"], "kwh_el": x["el"], "kr": x["kr"],
                       "start": x["start"], "slut": x["tank"], "blokeret": x["blocked"], "brugstid": x.get("use")} for x in p.get("hours") or []],
-            "brugstid": d.get("use"), "brugstid_sat": d.get("use_set"), "opvarmning_i_gang": d.get("running"),
+            "brugstid": d.get("use"), "brugstid_sat": d.get("use_set"), "opvarmning_i_gang": d.get("running"), "kører_færdig": d.get("tail"),
             "mindst": lim.get("min"), "normalt": lim.get("normal"), "højt": lim.get("high"),
             "prioritet": d.get("priority"), "bad_nu": d.get("boost"),
             "varmepumpen_nu": act.get("state"), "varmepumpens_mål": act.get("target"), "enig": d.get("agree"),

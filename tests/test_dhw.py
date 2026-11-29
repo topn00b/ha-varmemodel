@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from custom_components.varmemodel.dhw import DhwHour, TankModel, learn_tank, plan_dhw
+from custom_components.varmemodel.dhw import DhwHour, TankModel, finishing, learn_tank, plan_dhw
 
 M = TankModel(loss=0.02, amb=20.0, draw=[0.0] * 7 + [4.0] + [0.0] * 11 + [3.0] + [0.0] * 4, heat=0.3, el=0.12, gap=3.0)
 
@@ -159,3 +159,29 @@ def test_pause_after_a_run_is_learned_from_the_compressor() -> None:
     assert run_pause(runs[:1], [(-600.0, 5000.0)]) == 0.0  # kørte videre hen over skiftet
     assert run_pause(runs[:1], [(-600.0, 1800.0)]) is None  # ingen rumvarme bagefter: intet at lære
     assert run_pause([(0.0, 120.0)], [(-600.0, 5000.0)]) is None  # for kort til at være en opvarmning
+
+
+def test_heating_keeps_going_while_the_tank_still_rises() -> None:
+    """Varmepumpen stopper ved sin egen grænse under målet, og en elpatron tager resten: opvarmningen er i gang, så længe
+    tanken stiger mod målet – til målet er nået, tanken står stille længe nok, eller der er gået for lang tid."""
+    # mens varmepumpen varmer, huskes tanken
+    f = finishing(None, True, True, 40.0, 45.0, 1000.0)
+    assert f == {"t0": None, "t": 1000.0, "tank": 40.0}
+    # varmepumpen stopper ved 42: tanken er steget siden sidst → kører færdig, og stoppet tidsstemples
+    f = finishing(f, False, True, 42.0, 45.0, 1100.0)
+    assert f == {"t0": 1100.0, "t": 1100.0, "tank": 42.0}
+    # to minutter senere er den steget igen
+    f = finishing(f, False, True, 42.6, 45.0, 1220.0)
+    assert f == {"t0": 1100.0, "t": 1220.0, "tank": 42.6}
+    # en lille stigning tæller ikke, men der ventes endnu
+    f2 = finishing(f, False, True, 42.7, 45.0, 1340.0)
+    assert f2 == f
+    # ingen stigning længe nok: intet varmer længere
+    assert finishing(f, False, True, 42.7, 45.0, 1220.0 + 361) is None
+    # målet nået (inden for 0,25 °C): færdig
+    assert finishing(f, False, True, 44.8, 45.0, 1340.0) is None
+    # aldrig længere end en time efter varmepumpens stop – også selv om tanken stiger
+    assert finishing({"t0": 1100.0, "t": 4600.0, "tank": 43.0}, False, True, 44.0, 45.0, 4701.0) is None
+    # uden en opvarmning forud, uden mål eller med varmt vand slået fra: ingenting
+    assert finishing(None, False, True, 42.0, 45.0, 1100.0) is None
+    assert finishing(f, False, True, 42.0, None, 1100.0) is None and finishing(f, False, False, 42.0, 45.0, 1100.0) is None

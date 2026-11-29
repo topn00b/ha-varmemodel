@@ -55,7 +55,7 @@ from .calibration import (
     wind_terms,
     validate_room,
 )
-from .dhw import DhwHour, TankModel, learn_tank, plan_dhw, run_pause
+from .dhw import DhwHour, TankModel, finishing, learn_tank, plan_dhw, run_pause
 from .air_control import (
     LEARN_HOLD,
     POWERFUL,
@@ -155,6 +155,11 @@ from .const import (
     CONF_DHW_TARGET,
     CONF_DHW_TEMP,
     DHW_CONTROL,
+    DHW_FINISH_CHECK_S,
+    DHW_FINISH_GAP,
+    DHW_FINISH_MAX_S,
+    DHW_FINISH_RISE,
+    DHW_FINISH_WAIT_S,
     DHW_MAX_WRITES,
     DHW_PRIORITY,
     DHW_SETTINGS,
@@ -853,15 +858,27 @@ class VarmemodelCoordinator:
         # Varmepumpen nu: til/fra og målet, så planen kan sammenlignes med det, der står i varmepumpen
         on, tg_v = self._dhw_seen(s.eid(CONF_DHW_SWITCH), s.eid(CONF_DHW_TARGET))
         run_st = self.hass.states.get(s.eid(CONF_DHW) or "")
-        # en opvarmning i gang regnes færdig til det mål, varmepumpen står på
-        going = tg_v if (run_st is not None and run_st.state == "on" and on and tg_v is not None and tg_v > tank) else None
+        # en opvarmning i gang regnes færdig til det mål, varmepumpen står på – også når varmepumpen selv er stoppet, men
+        # tanken stadig stiger mod målet (fx en elpatron, der tager toppen over kompressorens egen grænse, 0.44.3: uden det
+        # slukkede Varmemodel varmt vand ved 42 °C, tre sekunder efter kompressoren stoppede, og målet 45 °C blev aldrig nået)
+        run_on = run_st is not None and run_st.state == "on"
+        fin = finishing(st.get("fin"), run_on, on, tank, tg_v, now, DHW_FINISH_GAP, DHW_FINISH_RISE, DHW_FINISH_WAIT_S, DHW_FINISH_MAX_S)
+        if fin:
+            st["fin"] = fin
+        else:
+            st.pop("fin", None)
+        tail = bool(fin) and not run_on  # varmepumpen er stoppet, men tanken kører færdig
+        if tail and not self._stopped and not self._dhw_pending.get(f"r:{s.sid}"):
+            # se til tanken igen om lidt: stiger den stadig?
+            self._dhw_pending[f"r:{s.sid}"] = async_call_later(self.hass, DHW_FINISH_CHECK_S, partial(self._dhw_refresh, s.sid))
+        going = tg_v if ((run_on or tail) and on and tg_v is not None and tg_v > tank) else None
         plan = await self.hass.async_add_executor_job(
             partial(plan_dhw, hrs, tank, model, t_min, t_normal, t_high, prio, boost, frac0, use, going))
         actual = None if on is None else ("off" if not on else "high" if tg_v is not None and tg_v >= t_high - 0.25 and t_high > t_normal else "normal")
         ctl = self.dhw_control(s)
         self.dhw[s.sid] = {"plan": plan, "tank": tank, "model": st.get("model"), "learned": bool(model.hours or model.runs),
                            "limits": {"min": t_min, "normal": t_normal, "high": t_high}, "boost": boost, "priority": prio,
-                           "running": going is not None,
+                           "running": going is not None, "tail": tail and going is not None,
                            "use": plan.get("use"), "use_set": use is not None, "control": ctl,
                            "actual": {"state": actual, "target": tg_v}, "agree": None if actual is None else actual == plan["state"],
                            "writes": st.get("writes") if st.get("day") == dt_util.now().date().isoformat() else 0, "last": st.get("last"),
