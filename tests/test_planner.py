@@ -810,3 +810,15 @@ def test_sun_in_rooms_and_house_demand() -> None:
     d = plan_input_dump(hw, M, [], 20.5)
     assert d["hours"][0]["sun_kw"] == 0.5 and plan_from_dump(d).demand_kwh == p1.demand_kwh
 
+
+def test_air_unit_running_term_in_rooms() -> None:
+    """Kører-leddet (0.43.0): et rum med run_per_h får den varme i de timer, kilden kører (ud over pr. kWh), ikke i pauser."""
+    from custom_components.varmemodel.planner import simulate_rooms
+
+    r = PlanRoom(name="a", t_now=20.0, t_min=18.0, heat_now=0.2, heat_delayed=0.0, cool_per_hk=0.0, run_per_h=0.15)
+    hs = hours(4)
+    on = simulate_rooms([r], hs, [0.4, 0.4, 0.0, 0.0])["a"]
+    assert abs(on[1] - (20.0 + 2 * (0.2 * 0.4 + 0.15))) < 1e-9 and on[3] == on[1]
+    half = simulate_rooms([r], hs[:1], [0.075])["a"][0]  # halvdelen af AIR_RUN_KWH: halvt kører-led
+    assert abs(half - (20.0 + 0.2 * 0.075 + 0.075)) < 1e-9
+

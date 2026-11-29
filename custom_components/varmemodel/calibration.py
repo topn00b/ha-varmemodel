@@ -26,7 +26,7 @@ from math import sqrt
 from statistics import median
 from typing import Any
 
-from .const import SUN_MIN_T, SUN_ROOM_MAX
+from .const import AIR_RUN_KWH, OFF_MIN_WINDOWS, SUN_MIN_T, SUN_ROOM_MAX
 
 
 DEFAULT_GROUND = 9.0  # jordtemperatur i ca. 1–2 m dybde, °C
@@ -1105,7 +1105,13 @@ def _inp(h: RoomHour, k: str) -> float | None:
     return h.inputs.get(k) if h.inputs is not None else h.q
 
 
-def fit_room(hours: list[RoomHour], block: int = 6, step: int = 3, min_blocks: int = 40, min_coverage: float = 0.6) -> Fit:
+def run_frac(v: float | None) -> float:
+    """Andel af timen en luft-luft-enhed kørte, ud fra timens el (kWh): 1 fra AIR_RUN_KWH og op, delvist under."""
+    return 0.0 if v is None else min(1.0, max(v, 0.0) / AIR_RUN_KWH)
+
+
+def fit_room(hours: list[RoomHour], block: int = 6, step: int = 3, min_blocks: int = 40, min_coverage: float = 0.6,
+             run_keys: frozenset[str] | set[str] = frozenset()) -> Fit:
     """Hvordan et rum opfører sig, lært af historikken (blokke à 6 timer).
 
     Temperaturændring over blokken = Σ_kilder (a·kWh nu + a2·kWh de foregående 6
@@ -1117,6 +1123,10 @@ def fit_room(hours: list[RoomHour], block: int = 6, step: int = 3, min_blocks: i
     standardfejl) – ellers bruges hele perioden uden den.
     Blokke med udluftning udelades, og afvigere (over 3× den typiske afvigelse)
     sorteres fra, før der tilpasses igen.
+
+    Luft-luft-kilder (``run_keys``, 0.43.0) får et led mere: timer, enheden kørte (``run_frac``). Blæseren flytter varm
+    luft også på de lave trin, og den varme følger ikke kWh el – uden leddet ender den i den gratis varme, og rummene
+    forudsiges at holde meget bedre, end de gør, når enheden er slukket.
 
     Værdien er rummets afkøling i °C pr. time ved 20 graders forskel mellem inde
     og ude – det tal falder, når rummet bliver bedre isoleret.
@@ -1164,6 +1174,9 @@ def fit_room(hours: list[RoomHour], block: int = 6, step: int = 3, min_blocks: i
                 r.append(sum(h.sun or 0.0 for h in cur))
             for k in nuse:
                 r.append(sum(h.neighbours[k] - cur[0].t_room for h in cur))
+            for k in use:
+                if k in run_keys:
+                    r.append(sum(run_frac(_inp(h, k)) for h in cur))
             rows.append(r)
             # Ændringen over de samme 6 timer, som tilførslen er summeret over (fra timen før blokken til dens sidste time).
             # Før 0.10.0 dækkede ændringen kun 5 timer, så alle rum blev forudsagt ca. 17 % for langsomt.
@@ -1188,7 +1201,7 @@ def fit_room(hours: list[RoomHour], block: int = 6, step: int = 3, min_blocks: i
         sc = 2 * len(use) + 2  # solens søjle: efter kilderne, afkølingen og den gratis varme
         sun_mean = sum(r[sc] for r in rows2) / (len(rows2) * block) if use_sun and rows2 else None
         return {"use": use, "nuse": nuse, "beta": beta, "se": se, "n": len(rows2), "r2": r2, "rmse": rmse, "outliers": len(rows) - len(keep),
-                "touts": touts, "sun_mean": sun_mean}
+                "touts": touts, "sun_mean": sun_mean, "rk": [k for k in use if k in run_keys]}
 
     best = fit(dense, ndense) if dense else None
     added: list[str] = []
@@ -1232,6 +1245,10 @@ def fit_room(hours: list[RoomHour], block: int = 6, step: int = 3, min_blocks: i
         return Fit(None, best["n"], best["r2"], rmse, lo, hi, note="rummet falder ikke med kulden – for lidt data", extra=base_extra)
     per_source = {k: {"now": round(beta[2 * i], 4), "delayed": round(beta[2 * i + 1], 4),
                       "total": round(beta[2 * i] + beta[2 * i + 1], 4), "se_now": round(se[2 * i], 4)} for i, k in enumerate(use)}
+    nr0 = nb0 + len(nuse)  # luft-luft-kildernes kører-led står sidst
+    for i, k in enumerate(best.get("rk") or []):
+        per_source[k]["run"] = round(beta[nr0 + i], 4)  # °C pr. time, enheden kører (ud over kWh el)
+        per_source[k]["se_run"] = round(se[nr0 + i], 4)
     first = per_source[use[0]]
     return Fit(
         round(b * 20, 3), best["n"], best["r2"], rmse and round(rmse, 2), lo, hi, "fit",
@@ -1295,12 +1312,15 @@ def sun_terms(ex: dict[str, Any]) -> tuple[float, float, float]:
     return 0.0, 0.0, sk * mean
 
 
-def validate_room(hours: list[RoomHour], fit: Fit, window: int = 6, step: int = 3, min_windows: int = 20) -> dict[str, Any] | None:
+def validate_room(hours: list[RoomHour], fit: Fit, window: int = 6, step: int = 3, min_windows: int = 20,
+                  off_window: int = 4) -> dict[str, Any] | None:
     """Rummodellen afprøvet, som planen bruger den: 6 timer frem fra den målte starttemperatur med den målte tilførsel.
 
     Giver en ærlig præcision (afvigere tæller med) og en eventuel skævhed. Solen regnes som i planen (``sun_terms``) med den
-    målte sol i timen.
-    Tidsvinduer med udluftning eller manglende data springes over."""
+    målte sol i timen. Tidsvinduer med udluftning eller manglende data springes over.
+
+    Desuden (0.43.0) afprøvet i ``off_window`` timer, hvor kilderne stod (fx røde perioder): ``off`` = præcision, skævhed og
+    antal vinduer. En negativ skævhed her betyder, at rummet falder hurtigere uden varme, end modellen tror."""
     ex = fit.extra or {}
     if fit.value is None or not ex.get("sources"):
         return None
@@ -1308,27 +1328,41 @@ def validate_room(hours: list[RoomHour], fit: Fit, window: int = 6, step: int = 
     sun_k, sun_mean, sun_free = sun_terms(ex)
     free = float(ex.get("free_heat_k_per_day") or 0.0) / 24 + sun_free
     srcs = {k: (float(v.get("now") or 0.0), float(v.get("delayed") or 0.0)) for k, v in ex["sources"].items()}
+    runs = {k: float(v.get("run") or 0.0) for k, v in ex["sources"].items()}
     nbs = {k: float(v.get("per_h_k") or 0.0) for k, v in (ex.get("neighbours") or {}).items()}
     by = {h.ts: h for h in hours}
-    errs: list[float] = []
-    for t0 in sorted(by)[::step]:
-        win = [by.get(t0 + k * 3600) for k in range(window + 1)]
-        prev = [by.get(t0 + (k - window) * 3600) for k in range(window)]
-        if any(h is None or h.t_room is None or h.aired for h in win) or any(h is None for h in prev):
-            continue
-        t, ok = win[0].t_room, True
-        for h, hp in zip(win[:-1], prev):
-            qs = [(_inp(h, k), _inp(hp, k)) for k in srcs]
-            tn = [(h.neighbours or {}).get(k) for k in nbs]
+
+    def run(t0: int, w: int, need_off: bool) -> float | None:
+        """Afvigelsen (målt − forudsagt) efter ``w`` timer: fra timen før ``t0`` (start) med tilførslen i timerne t0 … t0+w−1
+        til den sidste af dem – samme opstilling som læringen (0.43.0: før var tilførslen forskudt én time). None, når data
+        mangler (eller kilderne kørte, når ``need_off``)."""
+        start = by.get(t0 - 3600)
+        hrs = [by.get(t0 + k * 3600) for k in range(w)]
+        prev = [by.get(t0 + (k - window) * 3600) for k in range(w)]
+        if start is None or start.t_room is None or any(h is None or h.t_room is None or h.aired for h in hrs) or any(h is None for h in prev):
+            return None
+        t = start.t_room
+        for h, hp in zip(hrs, prev):
+            qs = [(_inp(h, s), _inp(hp, s)) for s in srcs]
+            tn = [(h.neighbours or {}).get(n) for n in nbs]
             if h.t_out is None or any(a is None or b is None for a, b in qs) or any(x is None for x in tn):
-                ok = False
-                break
+                return None
+            if need_off and any(max(a, 0.0) > 0.02 for a, _b in qs):
+                return None
             t = (t + sum(an * max(a, 0.0) + ad * max(b, 0.0) for (an, ad), (a, b) in zip(srcs.values(), qs)) + cool * (h.t_out - t) + free
                  + sun_k * (h.sun if h.sun is not None else sun_mean)
+                 + sum(runs[s] * run_frac(a) for s, (a, _b) in zip(srcs, qs))
                  + sum(kk * (x - t) for kk, x in zip(nbs.values(), tn)))
-        if ok:
-            errs.append(win[-1].t_room - t)
+        return hrs[-1].t_room - t
+
+    ts_all = sorted(by)
+    errs = [e for t0 in ts_all[::step] if (e := run(t0, window, False)) is not None]
+    errs_off = [e for t0 in ts_all if (e := run(t0, off_window, True)) is not None]  # alle starttimer: vinduerne er få
     if len(errs) < min_windows:
         return None
     n = len(errs)
-    return {"rmse": round(sqrt(sum(e * e for e in errs) / n), 2), "bias": round(sum(errs) / n, 2), "n": n}
+    out = {"rmse": round(sqrt(sum(e * e for e in errs) / n), 2), "bias": round(sum(errs) / n, 2), "n": n}
+    if len(errs_off) >= OFF_MIN_WINDOWS:
+        m = len(errs_off)
+        out["off"] = {"rmse": round(sqrt(sum(e * e for e in errs_off) / m), 2), "bias": round(sum(errs_off) / m, 2), "n": m}
+    return out

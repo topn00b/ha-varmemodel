@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.42.1';
+  const VERSION = '0.43.0';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -96,6 +96,11 @@
   const sensorsOf = (h, s) => at(h, s.kind === 'hydronic' ? s.plan : s.e('el_yesterday'))['følere'] || {};
 
   // Rummets præcision over 6 timer: den afprøvede (modellen kørt frem med målt tilførsel), ellers fittets
+  // Afprøvet uden varme (0.43.0): 4 timer, hvor kilden stod (fx rødt). Over 0,3 °C skævhed markeres – så ville rummet falde
+  // hurtigere (negativ) eller langsommere (positiv) i pauserne, end planen regner med
+  const offTip = (a) => (a.uden_varme_vinduer ? ` · uden varme (${a.uden_varme_vinduer} gange 4 t): ±${fmt(a['uden_varme_præcision_4_timer'], 2)}, skævhed ${sgn(a['uden_varme_skævhed_4_timer'], 2)} °C` : '');
+  const offWarn = (a) => (a.uden_varme_vinduer && Math.abs(num(a['uden_varme_skævhed_4_timer']) ?? 0) >= 0.3
+    ? ` <span class="amber" title="Uden varme falder rummet ${num(a['uden_varme_skævhed_4_timer']) < 0 ? 'hurtigere' : 'langsommere'} end modellen regner med (skævhed ${sgn(a['uden_varme_skævhed_4_timer'], 2)} °C på 4 timer)">⚠ uden varme ${sgn(a['uden_varme_skævhed_4_timer'], 1)}</span>` : '');
   const P6 = (a) => (a['præcision_6_timer_afprøvet'] != null ? Math.max(a['præcision_6_timer_afprøvet'], a['præcision_6_timer'] ?? 0) : a['præcision_6_timer']);
   // Pålidelighed for et tal fra Varmemodel
   function rel(s) {
@@ -638,7 +643,7 @@
               + `<td class="n">${a.tidskonstant_timer != null ? A(h, d.r.model, a.tidskonstant_timer, 0, 't') : '–'}</td>`
               + `<td class="n">${Object.entries(per).map(([k, v]) => `${A(h, d.r.model, v, 3)} <span class="mut sm">${esc(k)}</span>`).join('<br>') || '–'}</td>`
               + `<td class="n">${d.r.heat ? `${V(h, d.r.heat, 1, 'kWh')} <span class="mut sm">${fmt(at(h, d.r.heat).andel_af_gulvvarmen_pct, 0)} %</span>` : '–'}</td>`
-              + `<td class="n">${P6(a) != null ? `<span title="${a['præcision_6_timer_afprøvet'] != null ? `afprøvet på ${a['afprøvede_vinduer']} gange 6 timer · skævhed ${sgn(a['skævhed_6_timer_afprøvet'], 2)} °C · fittet ±${fmt(a['præcision_6_timer'], 2)}` : 'fra fittet'}">±${A(h, d.r.model, P6(a), 2, '°C')}</span>` : '–'}</td>`
+              + `<td class="n">${P6(a) != null ? `<span title="${a['præcision_6_timer_afprøvet'] != null ? `afprøvet på ${a['afprøvede_vinduer']} gange 6 timer · skævhed ${sgn(a['skævhed_6_timer_afprøvet'], 2)} °C · fittet ±${fmt(a['præcision_6_timer'], 2)}` : 'fra fittet'}${offTip(a)}">±${A(h, d.r.model, P6(a), 2, '°C')}</span>${offWarn(a)}` : '–'}</td>`
               + `<td>${d.valve === 'altid åben' ? 'altid åben' : d.valve ? `<span class="v ${d.vs === 'on' ? 'orange' : ''}" data-e="${esc(d.valve)}">${d.vs === 'on' ? 'åben' : d.vs === 'off' ? 'lukket' : '–'}</span>` : '–'}</td>`;
           }
           o += '</tr>';
@@ -1217,6 +1222,13 @@
         const txt = D.pumpOn === false ? 'off' : D.pumpOn ? 'on' : (k ? 'trin ' + k : ps);
         p.pump = [txt.trim() || '–', cfg.pump_running || cfg.pump, { bg: D.pumpOn ? GR : null }];
       }
+      // Gulvkredsens flow ved pumpen (0.43.0): regnet af varmen og fordelerens ΔT i den seneste rolige time – klik viser historikken
+      const fe = main.e && main.e('floor_loop'); const fs0 = st(h, fe);
+      if (fs0) {
+        const fv = num(fs0.state); const fa = fs0.attributes || {};
+        p.loopflow = fv !== null ? [`flow ≈ ${fmt(fv, 1)} L/min`, fe, { bg: BL }]
+          : [fa.seneste ? `flow sidst ${fmt(fa.seneste.flow, 1)} L/min` : 'flow –', fe, { cls: 'usikker' }];
+      }
       return p;
     }
     // Et rum: navn, telestat, målt mod forudsigelsen fra 6 timer før, og de næste timer
@@ -1323,6 +1335,7 @@
           g += TX(492, bf ? 392 : 360, 'fremløb → retur', 'm') + TX(492, bf ? 410 : 378, 'eller baglæns træk', 'm');
         }
         if (p.pump) g += '<rect x="560" y="220" width="160" height="80" rx="40" class="comp"/>' + TX(640, 252, sc.pump_name || 'Pumpe', 'ttl') + P(640, 280, 136, p.pump, 28);
+        if (p.loopflow) g += p.pump ? P(640, 322, 176, p.loopflow, 26) : P(1015, 470, 150, p.loopflow, 26);
         if (bf) g += '<rect x="580" y="430" width="180" height="80" rx="8" class="comp"/>' + TX(670, 464, sc.buffer_name || 'Buffer', 'ttl') + TX(670, 486, 'i returen', 'm c');
         // lodret over returens følere (D/C), så ud og ind står over for hinanden
         if (p.a) g += SEN(380, 260, 'A') + TX(380, 188, 'VP ud', 'm c') + P(380, 214, 96, p.a);
@@ -1763,6 +1776,7 @@
           g += TX(bf ? 170 : 200, bf ? 632 : 440, 'fremløb ↔ retur', 'm');
         }
         if (p.pump) g += '<rect x="370" y="500" width="140" height="70" rx="35" class="comp"/>' + TX(450, 530, sc.pump_name || 'Pumpe', 'ttl') + P(440, 554, 112, p.pump, 24);
+        if (p.loopflow && p.pump) g += P(440, 590, 150, p.loopflow, 22);
         if (bf) g += '<rect x="10" y="520" width="140" height="80" rx="8" class="comp"/>' + TX(80, 556, sc.buffer_name || 'Buffer', 'ttl') + TX(80, 578, 'i returen', 'm c');
         // Følerne i samme søjler som varmepumpens ind (x 135) og ud (x 385); smalle, så de går fri af cirklerne på rørene
         if (p.a) g += SEN(440, 405, 'A') + TX(385, 381, 'VP ud', 'm c') + P(385, 405, 74, p.a);

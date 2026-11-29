@@ -20,6 +20,8 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+from .const import AIR_RUN_KWH
+
 
 @dataclass
 class PlanHour:
@@ -61,6 +63,7 @@ class PlanRoom:
     t_close: float | None = None  # rummets termostat lukker kredsen ved denne temperatur (gulv + bånd); None = altid åben
     sun_per_h: float = 0.0  # °C pr. time med klar sol (rummets lærte sol-led, 0.41.0); 0 = solen ligger i den gratis varme
     sun_mean: float = 0.0  # kalibreringens gennemsnitlige sol pr. time – bruges, når timen ikke har sol i vejrudsigten
+    run_per_h: float = 0.0  # °C pr. time, rummets luft-luft-kilde kører (0.43.0) – ud over virkningen pr. kWh el
 
 
 @dataclass
@@ -248,6 +251,7 @@ def simulate_rooms(rooms: list[PlanRoom], hours: list[PlanHour], q: list[float],
             q_delay = given[r.name][i - 6] if i >= 6 else past[i]
             t = (t + r.heat_now * qe + r.heat_delayed * q_delay + r.cool_per_hk * h.loss * (h.t_out - t) + r.free_per_h
                  + r.sun_per_h * (h.sun if h.sun is not None else r.sun_mean)
+                 + (r.run_per_h * min(1.0, max(qe, 0.0) / AIR_RUN_KWH) if r.run_per_h else 0.0)
                  + sum(k * (tn - t) for k, tn in r.neighbours))
             given[r.name].append(qe)
             temps[r.name] = t
@@ -271,8 +275,9 @@ def estimate_room(r: PlanRoom, t0: float, ts0: float, end: float, q5: dict[int, 
         q = max(q5.get(b, 0.0), 0.0) * f
         qd = max(q5.get(b - 6 * 3600, 0.0), 0.0) * f
         h = f * step / 3600
+        run = min(1.0, q / (AIR_RUN_KWH * f * step / 3600)) if r.run_per_h and f > 0 else 0.0
         t = (t + r.heat_now * q + r.heat_delayed * qd
-             + (r.cool_per_hk * (out5.get(b, t_out) - t) + r.free_per_h + r.sun_per_h * r.sun_mean
+             + (r.cool_per_hk * (out5.get(b, t_out) - t) + r.free_per_h + r.sun_per_h * r.sun_mean + r.run_per_h * run
                 + sum(k * (tn - t) for k, tn in r.neighbours)) * h)
         ts = nxt
     return t

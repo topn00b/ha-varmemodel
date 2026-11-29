@@ -229,11 +229,12 @@ async def test_guarded_room_validates_stored_model(ha: HomeAssistant, entry: Moc
     c.rooms["sensor.rum_1"] = {"v": CALIB_VERSION, "value": 0.10, "extra": prev_extra, "t_out_min": 0.0, "t_out_max": 5.0}
     new = Fit(0.30, 50, 0.7, 0.2, 0.0, 5.0, "fit", {"sources": {"A": {"now": 0.05, "delayed": 0.0}}, "validated_6h_k": 0.1})
     # Rummet følger præcis den model, der gemmes: hele den forrige model (0.10.0: værdi og koefficienter holdes sammen)
+    # Timens temperatur er efter timens tilførsel – samme opstilling som læringen (0.43.0)
     t, rh = 20.0, []
     for i in range(200):
         q = 3.0 if i % 12 < 6 else 0.0
-        rh.append(RoomHour(ts=1_700_000_000 + i * 3600, t_room=round(t, 4), t_out=2.0, inputs={"A": q}))
         t = t + 0.03 * q + 0.10 / 20 * (2.0 - t)
+        rh.append(RoomHour(ts=1_700_000_000 + i * 3600, t_room=round(t, 4), t_out=2.0, inputs={"A": q}))
 
     def fake(_h, keep=None):
         if keep is not None:

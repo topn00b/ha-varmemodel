@@ -1453,7 +1453,10 @@ class VarmemodelCoordinator:
             # Ny regnemetode (CALIB_VERSION) eller ny opbygning er en ny model – den gamle ±10 %-grænse gælder ikke
             new_shape = f.value is not None and prev is not None and (prev.get("v") != CALIB_VERSION or
                 set((pe.get("sources") or {})) != set((f.extra.get("sources") or {}))
-                or set((pe.get("neighbours") or {})) != set((f.extra.get("neighbours") or {})))
+                or set((pe.get("neighbours") or {})) != set((f.extra.get("neighbours") or {}))
+                # luft-luft-kildens kører-led (0.43.0) kommer til eller forsvinder: også en ny opbygning
+                or any(("run" in ((pe.get("sources") or {}).get(k) or {})) != ("run" in (v or {}))
+                       for k, v in (f.extra.get("sources") or {}).items()))
             if new_shape:
                 value, note = f.value, "ny model (ny regnemetode, varmekilder eller naboer ændret)"
             else:
@@ -1466,11 +1469,14 @@ class VarmemodelCoordinator:
                 value = prev["value"]
             if keep_prev and value is not None and eid in room_hours:
                 # Vagten beholder den forrige model: afprøv den, der faktisk bruges, så præcisionen passer til den
-                for k in ("validated_6h_k", "validated_bias_6h_k", "validated_windows"):
+                for k in ("validated_6h_k", "validated_bias_6h_k", "validated_windows", "validated_off_6h_k", "validated_off_bias_6h_k",
+                          "validated_off_windows"):
                     extra.pop(k, None)
                 val = await self.hass.async_add_executor_job(validate_room, room_hours[eid], Fit(value, extra=extra))
                 if val is not None:
                     extra.update(validated_6h_k=val["rmse"], validated_bias_6h_k=val["bias"], validated_windows=val["n"])
+                    if off := val.get("off"):
+                        extra.update(validated_off_6h_k=off["rmse"], validated_off_bias_6h_k=off["bias"], validated_off_windows=off["n"])
             self.rooms[eid] = {"v": CALIB_VERSION if not keep_prev else (prev or {}).get("v"),
                                "value": value, "guard": note, "n": f.n, "r2": None if f.r2 is None else round(f.r2, 2),
                                "t_out_min": f.t_out_min, "t_out_max": f.t_out_max, "note": f.note,
@@ -1682,13 +1688,16 @@ class VarmemodelCoordinator:
                 nb = {self._label(n): rt.get(n) for n in room.get("neighbours") or []}
                 rh.append(RoomHour(ts=h.ts, t_room=rt.get(eid), t_out=h.t_out, sun=sun_factor(h),
                                    aired=eid in (c.get("air") or []), inputs=inputs, neighbours=nb or None))
-            out[eid] = fit_room(rh)
+            out[eid] = fit_room(rh, run_keys={x.name for x in self.sources.values() if x.kind != SOURCE_HYDRONIC})
             if keep is not None:
                 keep[eid] = rh
             # Ærlig præcision: modellen afprøvet 6 timer frem med målt tilførsel, som planen og tjekket bruger den
             if (val := validate_room(rh, out[eid])) is not None:
                 out[eid].extra["validated_6h_k"] = val["rmse"]
                 out[eid].extra["validated_bias_6h_k"] = val["bias"]
+                if off := val.get("off"):
+                    # Afprøvet i vinduer uden varme (fx røde perioder): her viser det sig, om den gratis varme er reel
+                    out[eid].extra.update(validated_off_6h_k=off["rmse"], validated_off_bias_6h_k=off["bias"], validated_off_windows=off["n"])
                 out[eid].extra["validated_windows"] = val["n"]
         return out
 
@@ -1782,6 +1791,7 @@ class VarmemodelCoordinator:
         return PlanRoom(
             name=r["name"] or r["key"], t_now=t_room, t_min=t_min,
             heat_now=float(src.get("now") or 0.0), heat_delayed=float(src.get("delayed") or 0.0),
+            run_per_h=float(src.get("run") or 0.0),
             cool_per_hk=float(fitd["value"]) / 20, free_per_h=float(ex.get("free_heat_k_per_day") or 0.0) / 24 + sun_free,
             sun_per_h=sun_k, sun_mean=sun_mean,
             margin=margin, accuracy=acc, neighbours=nbs, held=held, estimated=est is not None,

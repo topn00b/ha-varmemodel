@@ -465,6 +465,10 @@ class RoomSensor(RoomEntity, SensorEntity):
             "præcision_6_timer_afprøvet": e.get("validated_6h_k"),
             "skævhed_6_timer_afprøvet": e.get("validated_bias_6h_k"),
             "afprøvede_vinduer": e.get("validated_windows"),
+            # Afprøvet i 4 timer uden varme (fx røde perioder, 0.43.0): negativ skævhed = rummet falder hurtigere, end modellen tror
+            "uden_varme_præcision_4_timer": e.get("validated_off_6h_k"),
+            "uden_varme_skævhed_4_timer": e.get("validated_off_bias_6h_k"),
+            "uden_varme_vinduer": e.get("validated_off_windows"),
             "forklaringsgrad": r.get("r2"),
             "blokke": r.get("n"),
             "udeladt_udluftning": e.get("aired_blocks_skipped"),

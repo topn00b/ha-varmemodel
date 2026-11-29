@@ -651,3 +651,28 @@ def test_room_model_learns_sun_only_from_hours_with_weather() -> None:
     few = [replace(h, sun=None) if h.ts < n * 0.6 * 3600 else h for h in hours]
     assert fit_room(few).extra["sun_k_per_clear_hour"] is None
 
+
+def test_room_model_separates_air_unit_running_from_free_heat() -> None:
+    """Luft-luft (0.43.0): et rum får +0,15 °C pr. time, bare enheden kører (blæseren), plus 0,2 °C pr. kWh el, og har ingen
+    gratis varme. Uden kører-leddet ender blæserens varme i den gratis varme, og rummene forudsiges for varme i de lange
+    pauser (røde perioder) – afprøvningen uden varme viser det. Med leddet er den gratis varme ca. 0, og pauserne rammer."""
+    from custom_components.varmemodel.calibration import RoomHour, fit_room, validate_room
+
+    rnd = random.Random(31)
+    t, hours = 20.5, []
+    for i in range(24 * 40):
+        t_out = 3 + 3 * math.sin(i / 60)
+        hod = i % 24
+        off = 16 <= hod < 21 or (8 <= hod < 11 and (i // 24) % 2 == 0)  # røde perioder: enheden står
+        el = 0.0 if off else (1.3 if hod in (21, 22, 23) else 0.35 + 0.15 * math.sin(i / 5))
+        t = t + 0.2 * el + (0.15 if el > 0 else 0.0) + 0.01 * (t_out - t) + rnd.gauss(0, 0.01)
+        hours.append(RoomHour(ts=i * 3600, t_room=t, t_out=t_out, inputs={"Enhed": el}))
+    old = fit_room(hours)
+    new = fit_room(hours, run_keys={"Enhed"})
+    s_new = new.extra["sources"]["Enhed"]
+    assert "run" not in old.extra["sources"]["Enhed"] and abs(s_new["run"] - 0.15) < 0.04 and s_new["se_run"] < 0.03
+    assert old.extra["free_heat_k_per_day"] > 0.5 and abs(new.extra["free_heat_k_per_day"]) < 0.3
+    vo, vn = validate_room(hours, old), validate_room(hours, new)
+    assert vo["off"]["n"] >= 8 and vn["off"]["n"] == vo["off"]["n"]
+    assert vo["off"]["bias"] < -0.2 and abs(vn["off"]["bias"]) < 0.1  # uden leddet: rummet falder mere end ventet i pauserne
+
