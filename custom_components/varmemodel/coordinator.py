@@ -526,6 +526,10 @@ class VarmemodelCoordinator:
         if dhw_ids:
             # »Bad nu« og en opvarmning, der begynder eller slutter: læg planen for varmt vand igen med det samme
             self._unsubs.append(async_track_state_change_event(self.hass, dhw_ids, self._on_dhw_state))
+        tank_ids = sorted({s.eid(CONF_DHW_TEMP) for s in self.sources.values() if s.eid(CONF_DHW_TEMP)})
+        if tank_ids:
+            # Tanken falder under »mindst« (fx flere bade i træk): ny plan med det samme, ikke først ved næste kvarter (0.44.1)
+            self._unsubs.append(async_track_state_change_event(self.hass, tank_ids, self._on_dhw_tank))
         self._unsubs.append(async_call_later(self.hass, 45, self._on_replan))
         self._unsubs.append(async_call_later(self.hass, 90, self._on_today))
         self._unsubs.append(async_track_time_change(self.hass, self._on_today, minute=[5, 20, 35, 50], second=0))
@@ -1023,6 +1027,23 @@ class VarmemodelCoordinator:
         for s in self.sources.values():
             key = f"r:{s.sid}"  # højst én ventende ny plan pr. kilde (afmeldes ved stop sammen med tjekkene)
             if eid in (s.eid(CONF_DHW_BOOST), s.eid(CONF_DHW)) and s.eid(CONF_DHW_TEMP) and not self._dhw_pending.get(key) and not self._stopped:
+                self._dhw_pending[key] = async_call_later(self.hass, 3, partial(self._dhw_refresh, s.sid))
+
+    @callback
+    def _on_dhw_tank(self, event: Any) -> None:
+        """Tanken krydser »mindst« nedad: læg planen for varmt vand igen og skriv den med det samme (0.44.1: 29/11-2026 tømte
+        flere bade tanken fra 50 til 14 °C på et kvarter, og opvarmningen begyndte først ved næste faste gennemregning)."""
+        new, old = event.data.get("new_state"), event.data.get("old_state")
+        if new is None or old is None or self._stopped:
+            return
+        a, b = _num(old.state), _num(new.state)
+        if a is None or b is None or b >= a:
+            return
+        eid = event.data.get("entity_id")
+        for s in self.sources.values():
+            t_min = ((self.dhw.get(s.sid) or {}).get("limits") or {}).get("min")
+            key = f"r:{s.sid}"
+            if s.eid(CONF_DHW_TEMP) == eid and t_min is not None and a >= t_min > b and not self._dhw_pending.get(key):
                 self._dhw_pending[key] = async_call_later(self.hass, 3, partial(self._dhw_refresh, s.sid))
 
     async def _dhw_refresh(self, sid: str, _now: Any = None) -> None:

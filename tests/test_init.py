@@ -2462,6 +2462,14 @@ async def test_hot_water_plan_is_a_recommendation(ha: HomeAssistant) -> None:
     assert a["næste_opvarmning"] and a["næste_opvarmning"]["mål"] in (45.0, 50.0) and a["timer_under_mindst"] == 0
     nums = {x.entity_id.split(".")[1].split("_", 1)[1]: x.state for x in ha.states.async_all("number") if "hot_water" in x.entity_id}
     assert len(nums) == 3
+    # Tanken krydser »mindst« nedad (flere bade i træk): en ny plan bestilles med det samme – ikke ved et fald over grænsen
+    ha.states.async_set("sensor.tank", "41.0", {"state_class": "measurement", "unit_of_measurement": "°C"})
+    await ha.async_block_till_done()
+    assert not c._dhw_pending.get(f"r:{s.sid}")  # noqa: SLF001
+    ha.states.async_set("sensor.tank", "38.0", {"state_class": "measurement", "unit_of_measurement": "°C"})
+    await ha.async_block_till_done()
+    assert c._dhw_pending.get(f"r:{s.sid}")  # noqa: SLF001
+    c._dhw_pending.pop(f"r:{s.sid}")()  # noqa: SLF001
     # kold tank: varm nu – varmepumpen står stadig på fra, så de er uenige
     ha.states.async_set("sensor.tank", "36.0", {"state_class": "measurement", "unit_of_measurement": "°C"})
     await c.async_replan()
