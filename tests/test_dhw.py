@@ -164,24 +164,44 @@ def test_pause_after_a_run_is_learned_from_the_compressor() -> None:
 def test_heating_keeps_going_while_the_tank_still_rises() -> None:
     """Varmepumpen stopper ved sin egen grænse under målet, og en elpatron tager resten: opvarmningen er i gang, så længe
     tanken stiger mod målet – til målet er nået, tanken står stille længe nok, eller der er gået for lang tid."""
-    # mens varmepumpen varmer, huskes tanken
+    # mens varmepumpen varmer, huskes tanken og opvarmningens start
     f = finishing(None, True, True, 40.0, 45.0, 1000.0)
-    assert f == {"t0": None, "t": 1000.0, "tank": 40.0}
+    assert f == {"t0": None, "t": 1000.0, "tank": 40.0, "s": 1000.0}
+    f = finishing(f, True, True, 41.0, 45.0, 1060.0)
+    assert f == {"t0": None, "t": 1060.0, "tank": 41.0, "s": 1000.0}  # samme opvarmning: starten beholdes
     # varmepumpen stopper ved 42: tanken er steget siden sidst → kører færdig, og stoppet tidsstemples
     f = finishing(f, False, True, 42.0, 45.0, 1100.0)
-    assert f == {"t0": 1100.0, "t": 1100.0, "tank": 42.0}
+    assert f == {"t0": 1100.0, "t": 1100.0, "tank": 42.0, "s": 1000.0}
     # to minutter senere er den steget igen
     f = finishing(f, False, True, 42.6, 45.0, 1220.0)
-    assert f == {"t0": 1100.0, "t": 1220.0, "tank": 42.6}
+    assert f == {"t0": 1100.0, "t": 1220.0, "tank": 42.6, "s": 1000.0}
     # en lille stigning tæller ikke, men der ventes endnu
     f2 = finishing(f, False, True, 42.7, 45.0, 1340.0)
     assert f2 == f
-    # ingen stigning længe nok: intet varmer længere
-    assert finishing(f, False, True, 42.7, 45.0, 1220.0 + 361) is None
+    # ingen stigning i 6 minutter – men opvarmningen begyndte for under 20 min. siden: elpatronen kan stadig komme (0.45.0)
+    assert finishing(f, False, True, 42.7, 45.0, 1220.0 + 361) == f
+    # … først når begge dele er gået, varmer intet længere
+    assert finishing(f, False, True, 42.7, 45.0, 1000.0 + 1201) is None
+    assert finishing(f, False, True, 42.7, 45.0, 1220.0 + 361, start_wait=0.0) is None
     # målet nået (inden for 0,25 °C): færdig
     assert finishing(f, False, True, 44.8, 45.0, 1340.0) is None
     # aldrig længere end en time efter varmepumpens stop – også selv om tanken stiger
-    assert finishing({"t0": 1100.0, "t": 4600.0, "tank": 43.0}, False, True, 44.0, 45.0, 4701.0) is None
+    assert finishing({"t0": 1100.0, "t": 4600.0, "tank": 43.0, "s": 1000.0}, False, True, 44.0, 45.0, 4701.0) is None
+    # en ny opvarmning efter en afsluttet: ny start
+    assert finishing(f, True, True, 41.0, 45.0, 9000.0)["s"] == 9000.0
     # uden en opvarmning forud, uden mål eller med varmt vand slået fra: ingenting
     assert finishing(None, False, True, 42.0, 45.0, 1100.0) is None
     assert finishing(f, False, True, 42.0, None, 1100.0) is None and finishing(f, False, False, 42.0, 45.0, 1100.0) is None
+
+
+def test_start_threshold_only_learns_from_runs_after_a_correction() -> None:
+    """Har vagten set, at varmepumpen først gik i gang længere nede (``gap_t``), tæller kun opvarmninger efter det for
+    startgrænsen – ellers ville en gammel opvarmning fra før en ændring på varmepumpens panel trække den op igen."""
+    temps = [(i * 60.0, 39.0 if i < 100 else 34.0 if i < 400 else 44.0) for i in range(600)]
+    runs = [(60 * 10.0, 60 * 40.0), (60 * 300.0, 60 * 330.0)]  # gammel start ved 39, ny start ved 34
+    targets = [(0.0, 45.0)]
+    old = learn_tank(temps, runs, lambda ts: 0, targets=targets, prev=TankModel(gap=11.0))
+    assert old.gap == 6.0  # uden rettelse: det mindste, der er set
+    new = learn_tank(temps, runs, lambda ts: 0, targets=targets, prev=TankModel(gap=11.0, gap_t=60 * 200.0))
+    assert new.gap == 11.0 and new.gap_t == 60 * 200.0  # kun den nye opvarmning tæller (45 − 34 = 11)
+    assert TankModel.from_dict(new.as_dict()).gap_t == 60 * 200.0

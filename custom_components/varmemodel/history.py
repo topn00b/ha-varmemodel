@@ -118,6 +118,36 @@ def nights(room_t: dict[int, dict[str, float | None]], q_h: dict[int, float | No
     return out
 
 
+def open_shares(rows: list[dict[str, Any]], valves: list[tuple[str, str]], day_of: Any, days: int = 14,
+                week: int = 7) -> dict[str, Any]:
+    """Kredsenes åbne-andel (0.45.0): så stor en del af den tid, varmepumpen leverede rumvarme, kaldte rummets telestat på
+    varme – pr. døgn og samlet for de seneste ``week`` døgn. Kredse, der skal følges ad, bør ligge nogenlunde ens; en kreds,
+    der næsten altid er lukket, får mere, end rummet bruger, og en, der altid er åben, bestemmer fremløbet.
+
+    ``rows`` som til ``steady_flows`` (``comp``/``dhw`` i minutter, ``v`` = minutter hver telestat var åben, mens
+    kompressoren kørte). ``day_of``: funktion fra timens start til lokal dato (ISO). Timer med under 5 minutters rumvarme
+    tæller ikke. Giver {"døgn": [{"dag", "timer", "rum": {navn: %}}], "uge": {"timer", "rum": {navn: %}}}."""
+    by: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        mins = (r.get("comp") or 0.0) - (r.get("dhw") or 0.0)
+        if mins < 5:
+            continue
+        a = by.setdefault(day_of(r["ts"]), {"min": 0.0, "v": {}})
+        a["min"] += mins
+        v = r.get("v") or {}
+        for key, name in valves:
+            if v.get(key) is not None:
+                a["v"][name] = a["v"].get(name, 0.0) + min(float(v[key]), mins)
+    keys = sorted(by)[-days:]
+    out = [{"dag": d, "timer": round(by[d]["min"] / 60, 1), "rum": {n: round(100 * m / by[d]["min"]) for n, m in by[d]["v"].items()}}
+           for d in keys]
+    wk = keys[-week:]
+    tot = sum(by[d]["min"] for d in wk)
+    names = [name for _key, name in valves]
+    uge = {n: round(100 * sum(by[d]["v"].get(n, 0.0) for d in wk) / tot) for n in names if any(n in by[d]["v"] for d in wk)} if tot > 0 else {}
+    return {"døgn": out, "uge": {"timer": round(tot / 60, 1), "rum": uge}}
+
+
 def _med(vals: list[float]) -> float | None:
     return round(median(vals), 2) if vals else None
 

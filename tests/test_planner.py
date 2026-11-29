@@ -2,7 +2,17 @@
 
 from __future__ import annotations
 
-from custom_components.varmemodel.planner import PlanHour, PlanRoom, SourceModel, compare_even, make_plan, merge_choices
+from custom_components.varmemodel.planner import (
+    NB_MAX_PULL,
+    allowance,
+    PlanHour,
+    PlanRoom,
+    SourceModel,
+    compare_even,
+    make_plan,
+    merge_choices,
+    simulate_rooms,
+)
 
 M = SourceModel(heat_loss_w_k=90, gains_w=200, p_max=6, p_min=2, cop=(3.0, 0.15, -0.04, 0.0), emission_kw_k=0.25,
                 flow_c0=34.5, flow_slope=-0.6)
@@ -401,6 +411,21 @@ def test_economy_knob_buys_less_heat_at_lower_flow() -> None:
     eco = make_plan(hs, M, [room], 19.5, economy=0.5)
     assert eco.heat_kwh < base.heat_kwh
     assert max(x["flow"] or 0 for x in eco.hours) <= max(x["flow"] or 0 for x in base.hours)
+
+
+def test_allowances_below_the_floor_do_not_add_up() -> None:
+    """»Økonomi: må gå under gulvet« og »må gå under gulvet i røde timer«: det største af de to gælder, ikke summen
+    (0.45.0 – før gav 1,5 + 1,0 en grænse 2,5 °C under gulvet i røde timer)."""
+    assert allowance(1.5, 1.0, True) == 1.5 and allowance(1.5, 1.0, False) == 1.5
+    assert allowance(0.0, 1.0, True) == 1.0 and allowance(0.0, 1.0, False) == 0.0 and allowance(0.5, 1.0, True) == 1.0
+    # I planen: et rum, der når 1,3 °C under gulvet i en blokering, er et problem med tallene 1,0 og 1,0 (før: 2,0 tilladt)
+    hs = hours(12, t_out=lambda i: -5.0, blocked=lambda i: i >= 1)
+    room = PlanRoom(name="Værelse", t_now=20.0, t_min=20.0, heat_now=0.05, heat_delayed=0.0, cool_per_hk=0.005, margin=0.1)
+    p = make_plan(hs, M, [room], 20.0, economy=1.0, red_allowance=1.0)
+    low = min(p.rooms["Værelse"])
+    assert 20.0 - 2.0 < low < 20.0 - 1.0 and any(x["rum"] == "Værelse" for x in p.problems)
+    # … og med økonomi 2,0 er det samme forløb inden for grænsen
+    assert not make_plan(hs, M, [room], 20.0, economy=2.0, red_allowance=1.0).problems
 
 
 def test_air_plan_spreads_when_high_steps_are_less_efficient() -> None:
@@ -846,3 +871,39 @@ def test_room_wind_in_simulation() -> None:
         y = y + 0.02 * 1.2 * (3.0 - y)
     assert abs(out["b"][-1] - round(y, 2)) < 0.011  # rummet uden: husets faktor
 
+
+def test_neighbour_room_follows_its_own_forecast() -> None:
+    """Et rum ved siden af en luft-luft-pumpe: når pumpen står (blokering), falder gangen – og rummet ved siden af følger
+    med. Før stod naboen stille på temperaturen nu i hele perioden, så rummet blev regnet alt for varmt (0.45.0)."""
+    hs = hours(8, t_out=lambda i: 0.0)
+    gang = PlanRoom(name="Gang", t_now=23.0, t_min=-99.0, heat_now=0.8, heat_delayed=0.0, cool_per_hk=0.03)
+    q = [0.0] * 8  # pumpen står i alle otte timer
+
+    def room(nb):
+        return PlanRoom(name="Værelse", t_now=20.5, t_min=19.5, heat_now=0.2, heat_delayed=0.0, cool_per_hk=0.02, neighbours=[nb])
+
+    frozen = simulate_rooms([gang, room((0.15, 23.0))], hs, q)["Værelse"]
+    coupled = simulate_rooms([gang, room((0.15, 23.0, "Gang"))], hs, q)
+    # gangen falder ca. 0,6 °C i timen; det koblede værelse ender mere end 1 °C under det med den frosne nabo
+    assert coupled["Gang"][-1] < 19.5 and frozen[-1] - coupled["Værelse"][-1] > 1.0
+    # rækkefølgen af rummene er ligegyldig: naboen læses fra timens begyndelse
+    swapped = simulate_rooms([room((0.15, 23.0, "Gang")), gang], hs, q)
+    assert swapped["Værelse"] == coupled["Værelse"] and swapped["Gang"] == coupled["Gang"]
+    # en nabo uden for simuleringen: dens egen forudsigelse bruges (slutningen af timen før), ellers temperaturen nu
+    series = coupled["Gang"]
+    alone = simulate_rooms([room((0.15, 23.0, "Gang", series))], hs, q)["Værelse"]
+    assert alone == coupled["Værelse"]
+    assert simulate_rooms([room((0.15, 23.0, "Gang"))], hs, q)["Værelse"] == frozen  # navn uden rum og uden forudsigelse: fast
+    short = simulate_rooms([room((0.15, 23.0, None, series[:3]))], hs, q)["Værelse"]
+    assert short[:4] == coupled["Værelse"][:4] and short[-1] > coupled["Værelse"][-1]  # efter forudsigelsens slutning: dens sidste værdi
+
+
+def test_neighbour_pull_is_bounded() -> None:
+    """Meget store naboled skaleres, så ét timeskridt ikke svinger over (Σk højst NB_MAX_PULL)."""
+    hs = hours(6, t_out=lambda i: 10.0)
+    a = PlanRoom(name="A", t_now=10.0, t_min=-99.0, heat_now=0.0, heat_delayed=0.0, cool_per_hk=0.0, neighbours=[(0.9, 30.0, "B")])
+    b = PlanRoom(name="B", t_now=30.0, t_min=-99.0, heat_now=0.0, heat_delayed=0.0, cool_per_hk=0.0, neighbours=[(0.9, 10.0, "A")])
+    out = simulate_rooms([a, b], hs, [0.0] * 6)
+    assert NB_MAX_PULL == 0.5
+    # første time: præcis halvvejs hver (0,5 × 20), derefter står de stille ved 20 – ingen pendling
+    assert out["A"][0] == 20.0 and out["B"][0] == 20.0 and out["A"][-1] == 20.0 and out["B"][-1] == 20.0

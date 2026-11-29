@@ -871,6 +871,59 @@ async def _lv_entry(ha: HomeAssistant, extra_house: dict | None = None, extra_so
     return c, next(iter(c.sources.values()))
 
 
+async def test_im_cold_heats_through_blocked_hours(ha: HomeAssistant) -> None:
+    """»Jeg fryser« er en manuel tilsidesættelse (0.45.0): den gælder i sine timer, også hen over en blokeret periode, og i
+    de timer er intet blokeret for den vandbårne kilde – heller ikke når »blokering lige nu« siger rød."""
+    h0 = int(time.time() // 3600 * 3600)
+    ha.states.async_set("sensor.zoner", f"{h0 // 3600}|" + "g" + "rrrrrr" + "g" * 20)  # blokeret fra næste time og 6 timer frem
+    ha.states.async_set("sensor.prisstatus", "gul")
+    ha.states.async_set("input_boolean.fryser", "off")
+    c, s = await _lv_entry(ha, {"block_entity": "sensor.zoner", "block_codes": "r", "block_now_entity": "sensor.prisstatus",
+                                "block_now_states": "rød", "boost_entity": "input_boolean.fryser"})
+    await c.async_replan()
+    await ha.async_block_till_done()
+    hrs = c.plans[s.sid]["hours"]
+    assert [x["blocked"] for x in hrs[:8]] == [False, True, True, True, True, True, True, False] and not c.plans[s.sid]["boost"]
+    cur = hrs[1]
+    assert c._hydro_blocked(s, cur) is True  # noqa: SLF001 – uden »jeg fryser« er en blokeret time blokeret
+    ha.states.async_set("input_boolean.fryser", "on")
+    await ha.async_block_till_done()
+    await c.async_replan()
+    await ha.async_block_till_done()
+    pl = c.plans[s.sid]
+    n = int(c.setting("boost_hours"))
+    # »jeg fryser« gælder alle sine timer (før: kun til blokeringen begyndte), og i dem er intet blokeret: 5 timer fra nu
+    # rækker ind i den sjette klokketime – timen efter (stadig i blokeringen) er blokeret som før
+    assert n == 5 and pl["boost"] and all(not x["blocked"] for x in pl["hours"][:6]) and pl["hours"][6]["blocked"]
+    ha.states.async_set("sensor.prisstatus", "rød")
+    assert c.live_blocked() is True and c._hydro_blocked(s, pl["hours"][1]) is False  # noqa: SLF001
+    ha.states.async_set("input_boolean.fryser", "off")
+    await ha.async_block_till_done()
+    await c.async_replan()
+    await ha.async_block_till_done()
+    assert not c.plans[s.sid]["boost"] and c._hydro_blocked(s, c.plans[s.sid]["hours"][0]) is True  # noqa: SLF001
+
+
+async def test_calibration_guard_is_per_day(ha: HomeAssistant) -> None:
+    """Værnet på ±10 % gælder pr. døgn, ikke pr. kalibrering (0.45.0): flere kalibreringer samme døgn – fx én efter hver
+    opdatering – måles mod tallet ved døgnets første, så et tal højst flytter sig 10 % på et døgn."""
+    from custom_components.varmemodel.calibration import Fit
+
+    c, s = await _lv_entry(ha)
+    now = time.time()
+    s.accepted.pop("heat_loss", None)
+    c._accept(s, "heat_loss", Fit(100.0, n=50, source="fit"), now)  # noqa: SLF001
+    assert s.accepted["heat_loss"]["value"] == 100.0 and s.accepted["heat_loss"]["guard"] == "ny"
+    c._accept(s, "heat_loss", Fit(125.0, n=50, source="fit"), now + 3600)  # noqa: SLF001
+    assert s.accepted["heat_loss"]["value"] == 110.0 and s.accepted["heat_loss"]["guard"].startswith("begrænset")
+    c._accept(s, "heat_loss", Fit(125.0, n=50, source="fit"), now + 7200)  # noqa: SLF001
+    assert s.accepted["heat_loss"]["value"] == 110.0  # stadig mod døgnets udgangspunkt 100 (før: 121)
+    c._accept(s, "heat_loss", Fit(104.0, n=50, source="fit"), now + 9000)  # noqa: SLF001
+    assert s.accepted["heat_loss"]["value"] == 104.0  # inden for ±10 % af udgangspunktet: taget, som det er
+    c._accept(s, "heat_loss", Fit(125.0, n=50, source="fit"), now + 21 * 3600)  # noqa: SLF001
+    assert s.accepted["heat_loss"]["value"] == 114.4  # næste døgn: udgangspunktet er flyttet med (104 + 10 %)
+
+
 async def test_live_block_entity(ha: HomeAssistant) -> None:
     """»Blokering lige nu«: fx prisstatus rød, når kvarterets pris er over loftet."""
     ha.states.async_set("sensor.prisstatus", "gul")
@@ -1389,6 +1442,10 @@ async def test_varsel_urgent_only(ha: HomeAssistant) -> None:
         await ha.async_block_till_done()
     await run()
     assert events == []  # begynder om 4–5 timer: ingen nødbesked
+    # et problem, der allerede er begyndt (fx midt i en blokering), giver heller ingen besked – intet kan gøres (0.45.0)
+    plan["problems"] = [dict(prob, fra_ts=h - 1800)]
+    await run()
+    assert events == [] and not c.air.get(f"varsel:{s.sid}", {}).get("rum")
     plan["problems"] = [dict(prob, fra_ts=h + 2 * 3600)]
     await run()
     assert len(events) == 1 and events[0]["nye"] == ["Gang"] and events[0]["titel"] == "Varme: problem inden for 3 timer"
@@ -2030,6 +2087,7 @@ async def test_over_cap_quarters_from_the_price_itself(ha: HomeAssistant) -> Non
     # Kun timepriser: timen over loftet blokerer sine fire kvarterer
     items = [{"t": _dt.fromtimestamp(h0 + k * 3600, loc).strftime("%Y-%m-%dT%H"), "el": 3.2 if k == 4 else 1.0} for k in range(24)]
     ha.states.async_set("sensor.pris", "1.0", {"timer": items})
+    c.air.pop("price_ref", None)  # en helt anden prisliste i samme test: de kendte priser fra før skal ikke holdes (0.45.0)
     await c.async_replan()
     assert c.over_cap_q == {h0 + 4 * 3600 + j * 900 for j in range(4)}
     assert [x["blocked"] for x in c.plans[s.sid]["hours"][:6]] == [False, False, False, False, True, False]
@@ -2494,6 +2552,128 @@ async def test_hot_water_plan_is_a_recommendation(ha: HomeAssistant) -> None:
     assert not calls and c.dhw[s.sid]["plan"]["state"] == "high"  # kun anbefaling: intet er skrevet til varmepumpen
 
 
+async def test_known_prices_are_held_when_the_source_deviates(ha: HomeAssistant) -> None:
+    """Prisen skal være på plads, før planen bygger på den (0.45.0): giver priskilden – fx lige efter en genstart – en
+    liste, der afviger fra de kendte timers pris (uden tariffer), holder planen de kendte priser i op til 30 min."""
+    from custom_components.varmemodel.inputs import price_deviation
+
+    ref = {k * 3600: 2.0 + 0.1 * (k % 5) for k in range(12)}
+    assert price_deviation(dict(ref), ref) is None and price_deviation({k: v + 0.01 for k, v in ref.items()}, ref) is None
+    assert abs(price_deviation({k: v - 0.6 for k, v in ref.items()}, ref) - 0.6 / 2.2) < 0.02
+    assert price_deviation({0: 1.0, 3600: 1.0}, ref) is None  # for få fælles timer til at dømme
+    now = time.time()
+    h0 = int(now // 3600 * 3600)
+    loc = dt_util.get_default_time_zone()
+    from datetime import datetime as _dt
+
+    def items(shift: float, n: int = 24) -> list:
+        return [{"t": _dt.fromtimestamp(h0 + k * 3600, loc).strftime("%Y-%m-%dT%H"), "el": round(2.0 + 0.1 * (k % 5) + shift, 3)} for k in range(n)]
+    ha.states.async_set("sensor.pris", "2.0", {"timer": items(0.0)})
+    ha.states.async_set("sensor.ude", "2.0", {"state_class": "measurement"})
+    e = MockConfigEntry(domain=DOMAIN, title="Hus", version=2, data={**HOUSE, "price_entity": "sensor.pris"}, subentries_data=[_sub(HYD, "source")])
+    e.add_to_hass(ha)
+    assert await ha.config_entries.async_setup(e.entry_id)
+    await ha.async_block_till_done()
+    c = e.runtime_data
+    s = next(iter(c.sources.values()))
+    await c.async_replan()
+    await ha.async_block_till_done()
+    assert "price_ref" not in c.air  # lige efter start gemmes den første liste ikke som »kendt« – kilden kan selv være ufuldstændig
+    c._started -= 1300  # noqa: SLF001
+    await c.async_replan()
+    await ha.async_block_till_done()
+    plan = lambda: next(x for x in ha.states.async_all("sensor") if x.entity_id.endswith("plan_now"))  # noqa: E731
+    price0 = [x["price"] for x in c.plans[s.sid]["hours"][:6]]
+    assert c.air["price_ref"]["e"] == "sensor.pris" and len(c.air["price_ref"]["h"]) >= 24 and plan().attributes["pris_holdt"] is None
+    # priskilden mister tarifferne (alle timer 0,6 kr lavere) og får samtidig flere timer: de kendte priser holdes,
+    # og de nye timer bruges ikke endnu
+    ha.states.async_set("sensor.pris", "1.4", {"timer": items(-0.6, 30)})
+    await c.async_replan()
+    await ha.async_block_till_done()
+    assert [x["price"] for x in c.plans[s.sid]["hours"][:6]] == price0 and len(c.plans[s.sid]["hours"]) <= 24
+    held = plan().attributes["pris_holdt"]
+    assert held and 20 <= held["afvigelse_pct"] <= 35 and plan().attributes["inputs_ok"] is True
+    # kilden er på plads igen: holdet slipper, og de nye timer kommer med
+    ha.states.async_set("sensor.pris", "2.0", {"timer": items(0.0, 30)})
+    await c.async_replan()
+    await ha.async_block_till_done()
+    assert plan().attributes["pris_holdt"] is None and len(c.plans[s.sid]["hours"]) == 30 and c._price_hold_since is None  # noqa: SLF001
+    # en varig ændring (fx nye tariffer): efter 30 min. er den nye liste den rigtige
+    ha.states.async_set("sensor.pris", "2.5", {"timer": items(0.5, 30)})
+    await c.async_replan()
+    await ha.async_block_till_done()
+    assert plan().attributes["pris_holdt"] and [x["price"] for x in c.plans[s.sid]["hours"][:6]] == price0
+    c._price_hold_since -= 1900  # noqa: SLF001
+    await c.async_replan()
+    await ha.async_block_till_done()
+    assert plan().attributes["pris_holdt"] is None and c.plans[s.sid]["hours"][0]["price"] == round(price0[0] + 0.5, 3)
+
+
+async def test_hot_water_watchdog_reports_when_nothing_heats(ha: HomeAssistant) -> None:
+    """Vagt på virkningen (0.45.0): varmt vand er slået til med målet over tanken, men varmepumpen varmer ikke, og tanken
+    stiger ikke – efter 20 min. kommer én driftsbesked, føleren viser det, og når varmepumpen så går i gang, rettes
+    tankens startgrænse til det, der blev set."""
+    now = time.time()
+    h0 = int(now // 3600 * 3600)
+    loc = dt_util.get_default_time_zone()
+    from datetime import datetime as _dt
+
+    items = [{"t": _dt.fromtimestamp(h0 + k * 3600, loc).strftime("%Y-%m-%dT%H"), "el": 1.0} for k in range(24)]
+    ha.states.async_set("sensor.pris", "1.0", {"timer": items})
+    ha.states.async_set("sensor.ude", "2.0", {"state_class": "measurement"})
+    ha.states.async_set("sensor.tank", "36.0", {"state_class": "measurement", "unit_of_measurement": "°C"})
+    ha.states.async_set("switch.vv", "on", {})
+    ha.states.async_set("binary_sensor.vv", "off", {})
+    ha.states.async_set("climate.vv", "auto", {"temperature": 45.0, "min_temp": 40, "max_temp": 55})
+    hyd = {**HYD, "dhw_temp": "sensor.tank", "dhw": "binary_sensor.vv", "dhw_switch": "switch.vv", "dhw_target": "climate.vv"}
+    e = MockConfigEntry(domain=DOMAIN, title="Hus", version=2, data={**HOUSE, "price_entity": "sensor.pris"}, subentries_data=[_sub(hyd, "source")])
+    e.add_to_hass(ha)
+    assert await ha.config_entries.async_setup(e.entry_id)
+    await ha.async_block_till_done()
+    c = e.runtime_data
+    s = next(iter(c.sources.values()))
+    for dom, srv in (("switch", "turn_on"), ("switch", "turn_off"), ("climate", "set_temperature")):
+        ha.services.async_register(dom, srv, lambda call: None)
+    events: list = []
+    ha.bus.async_listen("varmemodel_varsel", lambda ev: events.append(ev.data))
+    await c.async_set_dhw_control(s, True)
+    await ha.async_block_till_done()
+    st = c.air[f"dhw:{s.sid}"]
+    hw = lambda: next(x for x in ha.states.async_all("sensor") if x.entity_id.endswith("hot_water"))  # noqa: E731
+    # til og mål over tanken, men ingen opvarmning: vagten begynder at vente – endnu ingen besked
+    assert c.dhw[s.sid]["plan"]["state"] == "normal" and st["wait"]["tank"] == 36.0 and not events and hw().attributes["varmer_ikke"] is None
+    # tanken stiger: noget varmer – ventetiden begynder forfra
+    st["wait"]["t"] -= 1500
+    ha.states.async_set("sensor.tank", "36.5", {"state_class": "measurement", "unit_of_measurement": "°C"})
+    await c.async_replan()
+    await ha.async_block_till_done()
+    assert st["wait"]["tank"] == 36.5 and not events
+    # 20 min. uden stigning: én besked, og føleren viser det
+    st["wait"]["t"] -= 1500
+    await c.async_replan()
+    await ha.async_block_till_done()
+    assert len(events) == 1 and events[0]["type"] == "drift" and "varmer ikke" in events[0]["titel"] and "36,5" in events[0]["kort"]
+    assert hw().attributes["varmer_ikke"]["tank"] == 36.5 and hw().attributes["varmer_ikke"]["mål"] == 45.0
+    await c.async_replan()
+    await ha.async_block_till_done()
+    assert len(events) == 1  # kun én besked pr. hændelse
+    # varmepumpen går i gang ved 35 °C: startgrænsen rettes til det sete (45 − 35 + 0,2), og vagten er rolig igen
+    ha.states.async_set("sensor.tank", "35.0", {"state_class": "measurement", "unit_of_measurement": "°C"})
+    ha.states.async_set("binary_sensor.vv", "on", {})
+    await ha.async_block_till_done()
+    await c.async_replan()
+    await ha.async_block_till_done()
+    assert st["model"]["gap"] == 10.2 and st["model"]["gap_t"] > now - 700 and "stalled" not in st and "wait" not in st
+    assert hw().attributes["varmer_ikke"] is None and len(events) == 1
+    # en pause lige efter en opvarmning (varmepumpens egen ventetid) er ikke en fejl
+    ha.states.async_set("binary_sensor.vv", "off", {})
+    ha.states.async_set("sensor.tank", "38.0", {"state_class": "measurement", "unit_of_measurement": "°C"})
+    await ha.async_block_till_done()
+    await c.async_replan()
+    await ha.async_block_till_done()
+    assert "wait" not in st and len(events) == 1
+
+
 async def test_hot_water_control_writes_the_plan(ha: HomeAssistant) -> None:
     """»Varmemodel styrer varmt vand«: planens fra / normalt / højt skrives til varmepumpen – målet først, så til; kun ved
     en forskel. En opvarmning i gang kører færdig; i en blokering er det fra (undtagen »bad nu«); målet holdes inden for
@@ -2679,6 +2859,20 @@ async def test_air_priority_min_fan_and_shared_steps(ha: HomeAssistant) -> None:
     await ha.services.async_call("select", "select_option", {"entity_id": pr.entity_id, "option": "economy"}, blocking=True)
     await ha.async_block_till_done()
     assert c.air_setting(s, "air_priority") == "economy" and sel("priority").state == "economy"
+    # »Økonomi: må gå under gulvet med«: husets tal gælder kun på økonomi, og luft-luft-kilden kan have sit eget (0.45.0)
+    assert c.economy_for(s) == 0.0 and c.air_setting(s, "air_economy") == "house"
+    c.settings["economy"] = 1.5
+    assert c.economy_for(s) == 1.5 and c.economy_for(None) == 0.0  # huset står på balance: dér gælder tallet ikke
+    eco = sel("floor_by")
+    assert eco.state == "house" and eco.attributes["options"][:3] == ["house", "0.0", "0.5"]
+    await ha.services.async_call("select", "select_option", {"entity_id": eco.entity_id, "option": "2.0"}, blocking=True)
+    await ha.async_block_till_done()
+    assert c.economy_for(s) == 2.0 and sel("floor_by").state == "2.0"
+    c.settings[f"{air}.air_priority"] = "balance"
+    assert c.economy_for(s) == 0.0
+    c.settings[f"{air}.air_priority"] = "economy"
+    c.settings.pop("economy")
+    c.settings.pop(f"{air}.air_economy")
     step = lambda: next(x for x in ha.states.async_all("sensor") if x.entity_id.endswith("ladder_step") or x.entity_id.endswith("air_step"))  # noqa: E731
     assert step().attributes["prioritet"] == "economy" and step().attributes["min_blæser"] is None
     assert len(step().attributes["trin_liste"]) == (1 + 3) * 7  # quiet + 3 blæsere på hver af 7 temperaturer

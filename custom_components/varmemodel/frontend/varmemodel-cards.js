@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.44.3';
+  const VERSION = '0.45.0';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -53,6 +53,12 @@
     return `<select data-svc="number.set_value" data-eid="${esc(e)}">${vals.map((v) => `<option value="${v}"${cur !== null && Math.abs(v - cur) < 1e-6 ? ' selected' : ''}>${fmt(v, d)} ${esc(u)}</option>`).join('')}</select>`;
   };
   const hh = (n) => String(n).padStart(2, '0');
+  // Hvor langt rummene må gå under gulvet i planen: økonomiens tal (kun på økonomi) og tallet for røde timer – det største gælder
+  const allowTxt = (pa) => {
+    const eco = num(pa.economy) || 0; const red = num(pa.red_allowance) || 0;
+    if (eco > 0) return `på økonomi må de gå ${fmt(eco, 1)} °C under gulvet${red > eco ? ` (${fmt(red, 1)} °C i røde timer)` : ''}`;
+    return `må gå ${fmt(red, 1)} °C under gulvet i røde timer`;
+  };
   // Et klokkeslæt som dropdown med hele timer (en gemt værdi uden for de hele timer vises som sig selv): synligt valg, ikke et tidsfelt
   const hourSel = (e, state) => {
     const cur = String(state).slice(0, 5);
@@ -316,7 +322,7 @@
 
   // Indstillinger for en Varmemodel-enhed som rigtige kontroller (dropdown, tal, tid, kontakt), grupperet
   const SET_GROUPS = [
-    ['Styring', ['air_control', 'air_boost', 'air_priority', 'hydro_control', 'flow_control']],
+    ['Styring', ['air_control', 'air_boost', 'air_priority', 'air_economy', 'hydro_control', 'flow_control']],
     ['Blæser: laveste og højeste (støj)', ['air_fan_min', 'air_fan_day', 'air_fan_night', 'air_night_start', 'air_night_end']],
     ['Stigens temperaturer', ['air_ref', 'air_sp_low', 'air_sp_top']],
     ['Lameller', ['air_swing_v', 'air_swing_h']],
@@ -325,7 +331,7 @@
   const SET_NAMES = {
     air_control: 'Varmemodel styrer', air_boost: 'Jeg fryser', flow_control: 'Varmemodel styrer fremløb', hydro_control: 'Varmemodel styrer varmepumpen', air_fan_day: 'Maks. blæser dag', air_fan_night: 'Maks. blæser nat',
     air_night_start: 'Nat begynder', air_night_end: 'Nat slutter', air_swing_v: 'Lameller op/ned', air_swing_h: 'Lameller side',
-    air_priority: 'Prioritet', air_fan_min: 'Min. blæser',
+    air_priority: 'Prioritet', air_fan_min: 'Min. blæser', air_economy: 'Økonomi: må gå under gulvet med',
     air_ref: 'Føler ved enheden', air_sp_low: 'Laveste setpunkt', air_sp_top: 'Højeste setpunkt',
     air_vent_control: 'Varmemodel styrer ventilationen', air_vent_rooms: 'Henter varme til', air_vent_day: 'Maks. hastighed dag', air_vent_night: 'Maks. hastighed nat',
   };
@@ -457,6 +463,8 @@
       if (a['kører_færdig']) line += ` Varmepumpen er stoppet, men tanken stiger stadig mod ${fmt(a.varmepumpens_mål, 0)} °C – opvarmningen kører færdig.`;
     }
     const under = a.timer_under_mindst ? `<span class="amber">Under »mindst« (${fmt(a.mindst, 0)} °C) fra ${when(a.under_fra)} i ${a.timer_under_mindst} t af brugstiden – der kan ikke varmes i blokerede timer.</span> ` : '';
+    // Vagten: varmt vand er slået til, men varmepumpen varmer ikke (0.45.0)
+    const stall = a.varmer_ikke ? `<div class="amber" style="margin:0 0 6px">Varmt vand har været slået til siden ${esc(when(a.varmer_ikke.siden))}, men varmepumpen varmer ikke: tanken er ${fmt(a.varmer_ikke.tank, 1)} °C, og målet er ${fmt(a.varmer_ikke['mål'], 0)} °C. Dens egen startgrænse ligger formentlig lavere.</div>` : '';
     const lo = low ? `Laveste i brugstiden: ${fmt(low.tank, 1)} °C ${when(low.kl)}. ` : '';
     const AN = { off: 'off', normal: 'on', high: 'on (højt)' };
     // Varmepumpens tilstand nævnes kun, når den afviger fra planen (det almindelige er, at den følger den)
@@ -498,7 +506,7 @@
       + (runs ? `<div class="wrap"><table><tr><th>opvarmning</th><th class="n">mål</th><th class="n">varer</th><th class="n">el</th><th class="n">pris</th><th class="n">tank efter timen</th></tr>${runs}</table></div>` : '')
       + `<div class="sm mut" style="margin:4px 0">${esc(wr)}${esc(learned)}</div>${ctl ? `<div class="sg">${ctl}</div>` : ''}`
       + '<div class="sm mut" style="margin-top:4px">Planen lægger opvarmningerne i de billigste frie timer, så tanken er mindst »mindst«, når en time i brugstiden begynder – og fylder op tæt på en lang blokering. Uden for brugstiden varmes der ikke (kun med »bad nu«) – undtagen i timen lige før brugstiden, så tanken er klar, når den begynder. Økonomi varmer kun til »normalt«; balance må også bruge »højt«; komfort holder desuden tanken tæt på »normalt« i brugstiden og aldrig under »mindst«. Varmeplanen regner med opvarmningerne: i de timer rummer den mindre rumvarme.</div></details>';
-    return `<div class="b"><div class="pvh">Varmt vand ${chip} ${sel} ${tog}</div><div style="margin:4px 0 6px;font-size:14px">${esc(line)}</div>${tRow}${useRow}`
+    return `<div class="b"><div class="pvh">Varmt vand ${chip} ${sel} ${tog}</div><div style="margin:4px 0 6px;font-size:14px">${esc(line)}</div>${stall}${tRow}${useRow}`
       + `<div class="sm">${under}<span class="mut">${esc(`${a.brugstid_sat ? '' : `${useTxt}. `}${lo}${act}`)}${a.styrer ? '' : 'Varmemodel skriver ikke til varmepumpen, før styringen slås til.'}</span></div>${det}</div>`;
   }
   function settingsPanel(h, src, title = 'Indstillinger') {
@@ -509,7 +517,8 @@
         const a = s0.attributes || {}; const dom = eid.split('.')[0]; const name = SET_NAMES[k] || String(a.friendly_name || k).replace(src.name, '').trim();
         let ctl = '';
         // (et setpunkt vises som temperatur; værdien, der gemmes, er uændret)
-        const on = (x) => ((k === 'air_sp_top' || k === 'air_sp_low') && num(x) !== null ? `${fmt(num(x), 1)} °C` : (OPT_NAMES[x] || x));
+        const on = (x) => ((k === 'air_sp_top' || k === 'air_sp_low' || k === 'air_economy') && num(x) !== null ? `${fmt(num(x), 1)} °C`
+          : k === 'air_economy' && x === 'house' ? 'som huset' : (OPT_NAMES[x] || x));
         if (dom === 'select') ctl = `<select data-svc="select.select_option" data-eid="${esc(eid)}">${(a.options || []).map((x) => `<option value="${esc(x)}"${x === s0.state ? ' selected' : ''}>${esc(on(x))}</option>`).join('')}</select>`;
         else if (dom === 'number') ctl = `<input type="number" data-svc="number.set_value" data-eid="${esc(eid)}" value="${esc(s0.state)}" min="${a.min}" max="${a.max}" step="${a.step}"><span class="mut sm"> ${esc(a.unit_of_measurement || '')}</span>`;
         else if (dom === 'time') ctl = hourSel(eid, s0.state);
@@ -754,6 +763,33 @@
     o += `<div class="sm">Gulvkredsen nu: <span class="v" data-e="${esc(e)}">${now === null ? '–' : fmt(now, 1) + ' L/min'}</span>`
       + (a['mønster'] ? ` (${esc(a['mønster'])})` : (a.seneste ? ` <span class="mut">· seneste rolige time ${esc(when(a.seneste.tid))}: ${fmt(a.seneste.flow, 1)} L/min (${esc(a.seneste['mønster'])})</span>` : ''))
       + (typ.length ? ` · <span class="mut">7 døgn: ${typ.map(([k, v]) => `${esc(k)} ${fmt(v.flow, 1)}`).join(' · ')} L/min</span>` : '') + '</div>';
+    // Kredsenes åbne-andel (0.45.0): så stor en del af rumvarme-tiden kaldte hver telestat på varme – til at holde øje med balancen
+    const op = a['åben'] || {}; const od = op['døgn'] || []; const ou = (op.uge || {}).rum || {};
+    if (od.length && Object.keys(ou).length) {
+      const today = new Date(); const iso = (d) => `${d.getFullYear()}-${hh(d.getMonth() + 1)}-${hh(d.getDate())}`;
+      const tIso = iso(today); const yIso = iso(new Date(today.getTime() - 864e5));
+      const dayOf = (k) => od.find((x) => x.dag === k) || null;
+      const chgDays = new Set(chg.map((c) => String(c.tid).slice(0, 10)));
+      const pct = (d, nm) => (d && d.rum && d.rum[nm] != null ? `${fmt(d.rum[nm], 0)} %` : '–');
+      const cellS = 'display:inline-block;width:9px;height:14px;margin-right:2px;border-radius:2px;vertical-align:middle;';
+      const names = Object.keys(ou).sort((p, q) => ou[q] - ou[p]);
+      o += '<div class="h2" style="margin-top:10px">Kredsenes åbne-andel</div>'
+        + `<div class="sm mut" style="margin-bottom:4px">Så stor en del af tiden med rumvarme kaldte rummets telestat på varme (seneste 7 døgn: ${fmt((op.uge || {}).timer, 0)} timers drift). Kredse, der skal følges ad, bør ligge nogenlunde ens.</div>`
+        + `<div class="wrap"><table><tr><th>Rum</th><th>7 døgn</th><th class="n">I går</th><th class="n">I dag</th><th>${od.length} døgn, ældst først</th></tr>`;
+      for (const nm of names) {
+        const cells = od.map((d) => {
+          const v = d.rum ? d.rum[nm] : null; const mark = chgDays.has(d.dag) ? `box-shadow:0 -3px 0 ${ORT};` : '';
+          const tip = `${String(d.dag).slice(8, 10)}/${String(d.dag).slice(5, 7)}: ${v == null ? 'ingen data' : fmt(v, 0) + ' %'} af ${fmt(d.timer, 1)} t`;
+          return v == null ? `<span style="${cellS}${mark}background:var(--divider-color)" title="${esc(tip)}"></span>`
+            : `<span style="${cellS}${mark}background:${BL};opacity:${(0.12 + (0.88 * v) / 100).toFixed(2)}" title="${esc(tip)}"></span>`;
+        }).join('');
+        o += `<tr><td>${esc(nm)}</td><td style="white-space:nowrap"><span style="display:inline-block;width:90px;height:8px;border-radius:4px;background:var(--divider-color);vertical-align:middle;overflow:hidden">`
+          + `<span style="display:block;height:8px;width:${Math.max(0, Math.min(100, ou[nm]))}%;background:${BL};border-radius:4px"></span></span> ${fmt(ou[nm], 0)} %</td>`
+          + `<td class="n">${pct(dayOf(yIso), nm)}</td><td class="n">${pct(dayOf(tIso), nm)}</td><td style="white-space:nowrap">${cells}</td></tr>`;
+      }
+      for (const nm of op.altid || []) o += `<tr><td>${esc(nm)}</td><td colspan="4" class="mut">altid åben (ingen telestat)</td></tr>`;
+      o += `</table></div><div class="sm mut">Mørkere felt = åben en større del af døgnets drift${chgDays.size ? ` · <span style="color:${ORT}">▔</span> = ændring i kalenderen den dag` : ''} · hold musen over et felt for tallet.</div>`;
+    }
     if (nts.length >= 2) {
       const names = [...new Set(nts.flatMap((n) => Object.keys(n.rel || {})))];
       const W = 640, H1 = 170, H2 = 70, L = 34, R = 10, n = nts.length;
@@ -898,7 +934,7 @@
         o += row('Jeg fryser', pa.boost ? `on: +${fmt(pa.boost_delta)} °C til ${when(pa.boost_until)}` : 'off');
         const ce = s.e('command'); const ca = at(h, ce);
         if (ce) o += row('Anbefalet styring', `<span class="v" data-e="${esc(ce)}">${(st(h, ce) || {}).state === 'heat' ? 'on' : 'off'}${ca.flow_setpoint != null ? ` · fremløb ${fmt(ca.flow_setpoint, 0)} °C` : ''}</span> <span class="mut sm">${esc(ca.reason || '')}</span>`);
-        if (ce) o += row('I dag', `${ca.writes_today ?? 0} skrivninger · ${ca.switches_today ?? 0} tænd/sluk ${ca.within_limits === false ? '<span class="amber">over grænsen</span>' : '<span class="green">inden for grænsen</span>'}`);
+        if (ce) o += row('I dag', `${ca.written_today ?? ca.writes_today ?? 0} skrivninger til varmepumpen · ${ca.switches_today ?? 0} tænd/sluk ${ca.within_limits === false ? '<span class="amber">over grænsen</span>' : '<span class="green">inden for grænsen</span>'}`);
         o += row('Frisk plan i dag', `${fmt(pa.fresh_pct_today, 0)} % af kvartererne`);
         o += '</div>' + whyMore(`husWhy-${s.id}`, pa.reason);
       }
@@ -908,6 +944,12 @@
         ['boost_hours', 'Jeg fryser gælder højst', 't'], ['red_allowance', 'Må gå under gulvet i røde timer med', '°C'], ['economy', 'Økonomi: må gå under gulvet med', '°C'], ['cold_caution', 'Forsigtighed ved kulde', '%']]) {
         const e = vm.e(k); o += row(n, e ? numSel(h, e, u) : '–');
       }
+      // Hvad de to tal for »under gulvet« giver tilsammen – de lægges ikke sammen (0.45.0)
+      const prio = (st(h, pe) || {}).state; const eco = num((st(h, vm.e('economy')) || {}).state) || 0; const red = num((st(h, vm.e('red_allowance')) || {}).state) || 0;
+      const ecoNow = prio === 'economy' ? eco : 0;
+      o += `</div><div class="sm mut" style="margin-top:6px">Lige nu må rummene gå ${fmt(ecoNow, 1)} °C under gulvet og ${fmt(Math.max(ecoNow, red), 1)} °C i røde timer. `
+        + 'I røde timer gælder det største af de to tal – de lægges ikke sammen. Økonomi-tallet gælder kun på prioriteten økonomi. '
+        + 'En luft-luft-kilde kan have sit eget tal på sin egen fane.';
       return o + '</div>';
     }
   }
@@ -1127,8 +1169,8 @@
       const pa = pa0;
       return rows + `<details id="vmzd"><summary>planens begrundelse ▾</summary><div class="sm" style="margin-top:4px">${esc(da(pa.reason || ''))}<br>`
         + (hyd[0] ? `Behov ${fmt(pa.demand_kwh, 0)} kWh varme · plan ${fmt(pa.heat_kwh, 0)} kWh varme · ${fmt(pa.el_kwh, 0)} kWh el` : `Plan ${fmt(pa.el_kwh, 0)} kWh el`) + ` · ca. ${fmt(pa.cost_kr, 0)} kr over ${pa.horizon_h ?? '–'} timer<br>`
-        + `Rum må svinge ${fmt(pa.comfort_offset)} °C over gulvet · må gå ${fmt(pa.red_allowance)} °C under gulvet i røde timer · maks. pause ${pa.max_pause ?? '–'} timer<br>`
-        + (() => { if (!hyd[0]) return ''; const ca = at(h, hyd[0].e('command')); return ca.reason !== undefined ? `Anbefalet styring: ${esc(ca.reason)} · i dag ${ca.writes_today ?? 0} justeringer af fremløbet og ${ca.switches_today ?? 0} tænd/sluk (højst 8)<br>` : ''; })()
+        + `Rum må svinge ${fmt(pa.comfort_offset)} °C over gulvet · ${allowTxt(pa)} · maks. pause ${pa.max_pause ?? '–'} timer<br>`
+        + (() => { if (!hyd[0]) return ''; const ca = at(h, hyd[0].e('command')); return ca.reason !== undefined ? `Anbefalet styring: ${esc(ca.reason)} · i dag ${ca.written_today ?? ca.writes_today ?? 0} skrivninger til varmepumpen og ${ca.switches_today ?? 0} tænd/sluk (højst 8)<br>` : ''; })()
         + `Frisk plan i dag: ${fmt(pa.fresh_pct_today, 0)} % af kvartererne</div></details>`;
     }
     alerts(h, vm, D) {
@@ -1141,6 +1183,8 @@
         const a = at(h, s.plan); const up = a.updated ? Date.parse(a.updated) : 0;
         if (!up || now - up > 30 * 60e3) w.push(['❗', `${s.name}: planen er over 30 min. gammel`]);
         if (a.inputs_ok === false) w.push(['❗', `${s.name}: planen mangler ${(a.missing || []).join(', ')}`]);
+        // Priskilden afviger fra de kendte priser (fx uden tariffer lige efter en genstart): planen holder de kendte (0.45.0)
+        if (a.pris_holdt) w.push(['ℹ️', `Priskilden afviger ${fmt(a.pris_holdt.afvigelse_pct, 0)} % fra de kendte priser – planen bruger de sidst kendte, til kilden er på plads (højst 30 min.)`]);
         if (a.safety) w.push(['❗', `${s.name}: nødplan uden priser`]);
         if (a.flow_raise) w.push(['ℹ️', `${s.name}: fremløbsgrænsen er hævet ${fmt(a.flow_raise, 0)} °C, fordi modellen forudser, at rummene ellers kommer under gulvet`]);
         const fb = a.flow_boost;

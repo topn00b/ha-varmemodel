@@ -31,6 +31,9 @@ class TankModel:
     heat: float = 0.3  # °C pr. minut under en opvarmning
     el: float = 0.12  # kWh el pr. °C
     gap: float = 5.0  # varmepumpen starter en opvarmning, når tanken ligger mindst så meget under målet (°C)
+    # Vagten har set, at varmepumpen først gik i gang længere nede end startgrænsen (fx efter en ændring på dens eget panel):
+    # startgrænsen er rettet til det, der blev set, og kun opvarmninger efter dette tidspunkt tæller for den (0.45.0)
+    gap_t: float = 0.0
     pause: float = 10.0  # minutter uden rumvarme omkring en opvarmning (kompressoren står ved skiftet til og fra varmt vand)
     hours: int = 0  # timer i ro, tab og forbrug er lært af
     runs: int = 0  # opvarmninger, opvarmning, el og startgrænse er lært af
@@ -47,7 +50,7 @@ class TankModel:
     @classmethod
     def from_dict(cls, d: dict[str, Any] | None) -> TankModel:
         d = d or {}
-        m = cls(**{k: d[k] for k in ("loss", "amb", "heat", "el", "gap", "pause", "hours", "runs") if d.get(k) is not None})
+        m = cls(**{k: d[k] for k in ("loss", "amb", "heat", "el", "gap", "gap_t", "pause", "hours", "runs") if d.get(k) is not None})
         if isinstance(d.get("draw"), list) and len(d["draw"]) == 24:
             m.draw = [float(x) for x in d["draw"]]
         return m
@@ -123,7 +126,7 @@ def learn_tank(temps: list[tuple[float, float]], runs: list[tuple[float, float]]
         x = _at(temps, a)
         after = [v for ts, v in temps if b <= ts <= b + 600]
         y = max(after) if after else _at(temps, b)
-        if x is not None and targets and (g := _at(targets, a + 60)) is not None and g - x >= 1:
+        if x is not None and targets and (g := _at(targets, a + 60)) is not None and g - x >= 1 and a >= m.gap_t:
             gaps.append(g - x)  # også når tanken ikke steg (nogen brugte vand imens): opvarmningen gik i gang ved den afstand
         if x is None or y is None or y - x < 2:
             continue
@@ -171,26 +174,32 @@ class DhwHour:
 
 
 def finishing(fin: dict[str, Any] | None, run_on: bool, on: bool | None, tank: float, target: float | None, now: float,
-              gap: float = 0.25, rise: float = 0.3, wait: float = 360.0, max_s: float = 3600.0) -> dict[str, Any] | None:
+              gap: float = 0.25, rise: float = 0.3, wait: float = 360.0, max_s: float = 3600.0,
+              start_wait: float = 1200.0) -> dict[str, Any] | None:
     """Kører en opvarmning stadig færdig, efter varmepumpen selv er stoppet (0.44.3)?
 
     Varmepumpens kompressor kan have sin egen grænse under målet, og en elpatron tager resten. Varmepumpen melder da
     opvarmningen slut, mens tanken stadig stiger. ``fin`` følger tanken: {"t0": varmepumpen stoppede, "t": seneste stigning,
-    "tank": tanken dér}. Mens varmepumpen varmer (``run_on``), huskes tanken. Bagefter er opvarmningen i gang, så længe
-    tanken stiger mindst ``rise`` mellem to tjek – til målet er nået (inden for ``gap``), tanken ikke er steget i ``wait``
-    sekunder, eller der er gået ``max_s``. Giver den nye tilstand; None = helt færdig (eller varmt vand er slået fra)."""
+    "tank": tanken dér, "s": opvarmningen begyndte}. Mens varmepumpen varmer (``run_on``), huskes tanken. Bagefter er
+    opvarmningen i gang, så længe tanken stiger mindst ``rise`` mellem to tjek – til målet er nået (inden for ``gap``),
+    tanken ikke er steget i ``wait`` sekunder, eller der er gået ``max_s``. En elpatron kan komme med forsinkelse efter
+    opvarmningens start: derfor er opvarmningen aldrig færdig før ``start_wait`` sekunder efter starten (0.45.0 – stopper
+    kompressoren efter få minutter, står tanken ellers stille længere end ``wait``, før elpatronen kommer).
+    Giver den nye tilstand; None = helt færdig (eller varmt vand er slået fra)."""
     if not on or target is None:
         return None
     if run_on:
-        return {"t0": None, "t": now, "tank": tank}
+        # samme opvarmning fortsætter: behold dens starttid; en ny begynder, når den forrige var slut eller ingen fandtes
+        s0 = fin.get("s") if fin and fin.get("t0") is None else None
+        return {"t0": None, "t": now, "tank": tank, "s": s0 if s0 is not None else now}
     if not fin or tank >= target - gap:
         return None
     t0 = fin.get("t0") or now
     if now - t0 > max_s:
         return None
     if tank >= float(fin.get("tank") or 0.0) + rise:
-        return {"t0": t0, "t": now, "tank": tank}
-    if now - float(fin.get("t") or 0.0) > wait:
+        return {**fin, "t0": t0, "t": now, "tank": tank}
+    if now - float(fin.get("t") or 0.0) > wait and now - float(fin.get("s") or t0) > start_wait:
         return None
     return {**fin, "t0": t0}
 

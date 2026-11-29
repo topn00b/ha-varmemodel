@@ -67,6 +67,20 @@ def hourly_prices(attrs: dict[str, Any], attr: str | None, parse_local: Callable
     return {h: sum(v) / len(v) for h, v in acc.items()}
 
 
+def price_deviation(fresh: dict[int, float], ref: dict[int, float], min_common: int = 4, tol: float = 0.03) -> float | None:
+    """Afviger den friske prisliste fra den kendte på de timer, begge har?
+
+    Kendte timers pris ændrer sig ikke: priserne er fastlagt dagen før. Gør de det alligevel – fx fordi priskilden lige
+    efter en genstart giver priser uden tariffer – er listen ikke til at stole på endnu. Giver medianen af den relative
+    afvigelse (0,25 = 25 %), når den er over ``tol``; ellers None (også når der er færre end ``min_common`` fælles timer)."""
+    common = [k for k in fresh if k in ref]
+    if len(common) < min_common:
+        return None
+    devs = sorted(abs(fresh[k] - ref[k]) / max(0.05, abs(ref[k])) for k in common)
+    med = devs[len(devs) // 2]
+    return med if med > tol else None
+
+
 def quarter_prices(attrs: dict[str, Any], attr: str | None, parse_local: Callable[[str], datetime | None]) -> dict[int, float]:
     """Pris pr. kvarter, når prislisten har kvartersværdier (flere rækker i samme time) – ellers tom."""
     acc: dict[int, list[float]] = {}

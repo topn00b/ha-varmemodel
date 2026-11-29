@@ -289,6 +289,12 @@
       },
       "air_vent_night": {
         "name": "Ventilation maks. nat"
+      },
+      "air_economy": {
+        "name": "Økonomi: må gå under gulvet med",
+        "state": {
+          "house": "som huset"
+        }
       }
     },
     "number": {

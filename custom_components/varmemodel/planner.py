@@ -55,7 +55,12 @@ class PlanRoom:
     free_per_h: float = 0.0  # gratis varme °C pr. time
     margin: float = 0.3  # usikkerhed (°C) – rummet skal holdes over min + margin
     accuracy: float = 0.0  # rummodellens ærlige præcision (°C) uden loft – tjekkets afvigelsesgrænse
-    neighbours: list[tuple[float, float]] = field(default_factory=list)  # (°C pr. time pr. grad, naboens temperatur)
+    # Nabozoner: (°C pr. time pr. grad, naboens temperatur nu[, naboens navn[, naboens forudsigelse time for time]]).
+    # Er naboen et rum i samme simulering (navnet), følger dens temperatur med time for time; ellers bruges dens egen
+    # forudsigelse (fx fra en anden varmekildes plan), og først derefter temperaturen nu som fast værdi (0.45.0 – før
+    # stod naboen stille på temperaturen nu i hele perioden, så rum ved siden af en luft-luft-pumpe blev regnet 1–2,5 °C
+    # for varme, når pumpen stod i en blokering)
+    neighbours: list[tuple[Any, ...]] = field(default_factory=list)
     held: bool = False  # temperaturen er ikke målt nu: den sidst kendte eller forudsagt (føleren er væk)
     estimated: bool = False  # føleren har været væk i over 30 min.: temperaturen er forudsagt fra sidste måling
     t_max: float | None = None  # loft: planen varmer aldrig så meget, at rummet kommer over (luft-luft)
@@ -230,6 +235,37 @@ def _el(m: SourceModel, t_out: float, p: float, target: float) -> float:
     return p / _cop(m, t_out, p, target) if p > 0 else 0.0
 
 
+def allowance(economy: float, red_allowance: float, blocked: bool) -> float:
+    """Så langt rummet må gå under gulvet i timen: økonomiens tal (kun sat på økonomi) og, i en blokeret time, tallet for røde
+    timer – det største af de to, ikke summen (0.45.0: 1,5 + 1,0 gav 2,5 °C under gulvet i rød, uden at det stod nogen steder)."""
+    return max(economy, red_allowance if blocked else 0.0)
+
+
+NB_MAX_PULL = 0.5  # naboernes samlede træk pr. time (Σk) må højst være så stort – ellers skaleres det, så ét timeskridt er stabilt
+
+
+def neighbour_pull(r: PlanRoom, t: float, i: int, start: dict[str, float]) -> float:
+    """Naboernes træk på rummet i time ``i`` (°C): Σ k × (naboens temperatur ved timens begyndelse − rummets).
+
+    Naboens temperatur: et rum i samme simulering følger med (``start``); ellers naboens egen forudsigelse (slutningen af
+    timen før, time 0 = temperaturen nu); ellers temperaturen nu som fast værdi."""
+    if not r.neighbours:
+        return 0.0
+    ks = sum(abs(nb[0]) for nb in r.neighbours)
+    f = NB_MAX_PULL / ks if ks > NB_MAX_PULL else 1.0
+    pull = 0.0
+    for nb in r.neighbours:
+        k, tn = nb[0], nb[1]
+        name = nb[2] if len(nb) > 2 else None
+        series = nb[3] if len(nb) > 3 else None
+        if name is not None and name in start:
+            tn = start[name]
+        elif series and i > 0:
+            tn = series[min(i, len(series)) - 1]
+        pull += k * f * (tn - t)
+    return pull
+
+
 def simulate_rooms(rooms: list[PlanRoom], hours: list[PlanHour], q: list[float], past_q: list[float] | None = None) -> dict[str, list[float]]:
     """Forudsagt temperatur ved udgangen af hver time for hvert rum.
 
@@ -246,6 +282,7 @@ def simulate_rooms(rooms: list[PlanRoom], hours: list[PlanHour], q: list[float],
     for i, h in enumerate(hours):
         open_share = sum(r.share for r in shared if temps[r.name] < r.t_close)
         scale = min(3.0, total / open_share) if shared and open_share > 0 else 1.0
+        start = dict(temps)  # alle rums temperatur ved timens begyndelse: naboerne læses herfra, så rækkefølgen er ligegyldig
         for r in rooms:
             t = temps[r.name]
             if r.share and r.t_close is not None:
@@ -257,7 +294,7 @@ def simulate_rooms(rooms: list[PlanRoom], hours: list[PlanHour], q: list[float],
             t = (t + r.heat_now * qe + r.heat_delayed * q_delay + ck * (h.t_out - t) + r.free_per_h
                  + r.sun_per_h * (h.sun if h.sun is not None else r.sun_mean)
                  + (r.run_per_h * min(1.0, max(qe, 0.0) / AIR_RUN_KWH) if r.run_per_h else 0.0)
-                 + sum(k * (tn - t) for k, tn in r.neighbours))
+                 + neighbour_pull(r, t, i, start))
             given[r.name].append(qe)
             temps[r.name] = t
             out[r.name].append(round(t, 2))
@@ -283,7 +320,7 @@ def estimate_room(r: PlanRoom, t0: float, ts0: float, end: float, q5: dict[int, 
         run = min(1.0, q / (AIR_RUN_KWH * f * step / 3600)) if r.run_per_h and f > 0 else 0.0
         t = (t + r.heat_now * q + r.heat_delayed * qd
              + (r.cool_per_hk * (out5.get(b, t_out) - t) + r.free_per_h + r.sun_per_h * r.sun_mean + r.run_per_h * run
-                + sum(k * (tn - t) for k, tn in r.neighbours)) * h)
+                + sum(nb[0] * (nb[1] - t) for nb in r.neighbours)) * h)
         ts = nxt
     return t
 
@@ -491,7 +528,7 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
 
     def limit(r: PlanRoom, i: int) -> float:
         """Laveste tilladte temperatur for rummet ved udgangen af time i."""
-        return r.t_min + (boost if i < boost_hours else 0.0) - economy - (red_allowance if hours[i].blocked else 0.0)
+        return r.t_min + (boost if i < boost_hours else 0.0) - allowance(economy, red_allowance, hours[i].blocked)
 
     # Forvarmning: kravet stiger med antal timer inde i en blokering (time 1 i en blokering: preload/6 osv.)
     pre: list[float] = []
@@ -754,10 +791,10 @@ def make_air_plan(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 0
 
     def need(r: PlanRoom, i: int) -> float:
         # Brugerens valg: i blokerede (røde) timer må rummet gå op til ``red_allowance`` under gulvet for at spare
-        return r.t_min + _mg(r, i) + pre[i] - economy - (red_allowance if hours[i].blocked else 0.0)
+        return r.t_min + _mg(r, i) + pre[i] - allowance(economy, red_allowance, hours[i].blocked)
 
     def floor_at(r: PlanRoom, i: int) -> float:
-        return r.t_min - economy - (red_allowance if hours[i].blocked else 0.0)
+        return r.t_min - allowance(economy, red_allowance, hours[i].blocked)
 
     def new_over_cap(sim: dict[str, list[float]], base: dict[str, list[float]]) -> bool:
         """Kommer et rum over loftet (eller længere over) end uden den nye portion?"""

@@ -34,6 +34,16 @@ DHW_FINISH_RISE = 0.3  # tanken skal stige mindst så meget mellem to tjek for a
 DHW_FINISH_WAIT_S = 360  # uden stigning så længe varmer intet længere
 DHW_FINISH_MAX_S = 3600  # og aldrig længere end det efter varmepumpens stop
 DHW_FINISH_CHECK_S = 120  # tjek tanken igen så ofte, mens den kører færdig
+DHW_FINISH_START_S = 1200  # … og aldrig færdig før så længe efter opvarmningens start: en elpatron kan komme med forsinkelse (0.45.0)
+# Vagt på virkningen (0.45.0): varmt vand er slået til, men varmepumpen varmer ikke, og tanken stiger ikke – fx fordi
+# varmepumpens egen startgrænse ligger lavere end tanken. Efter DHW_WATCH_S: én besked, og startgrænsen i tankens model
+# flyttes ned til det, der er set. En pause efter en opvarmning (varmepumpens egen ventetid) tæller ikke.
+DHW_WATCH_S = 1200
+DHW_WATCH_AFTER_RUN_S = 3600
+GUARD_DAY_S = 20 * 3600  # kalibreringens værn (±10 %) gælder pr. døgn: flere kalibreringer inden for så længe måles mod den første (0.45.0)
+PRICE_REF_START_S = 1200  # de første priser efter en start gemmes først som »kendte« efter så længe (kilden kan mangle tariffer lige efter start)
+PRICE_HOLD_S = 1800  # afviger den friske prisliste fra den kendte, holdes de kendte priser højst så længe – så er den nye rigtig (0.45.0)
+DHW_GAP_MAX = 20.0  # startgrænsen kan højst læres så langt under målet (°C)
 CONF_WINDOW_DAYS = "window_days"
 CONF_WEATHER = "weather"
 
@@ -218,7 +228,12 @@ CONF_CLIMATE = "climate"
 CONF_EL_POWER = "el_power"  # luft-luft: eleffekt (W) – til forbrug pr. trin (energimålere er for grove pr. kvarter)
 CONF_ASSIST = "assist_fan"  # luft-luft: ventilation der fordeler varmen (til/fra-tilstand)
 CONF_ASSIST_SPEED = "assist_fan_speed"  # valgfri: dens hastighed (0 = står)
-AIR_SELECTS = ("air_priority", "air_fan_min", "air_fan_day", "air_fan_night", "air_swing_v", "air_swing_h", "air_ref", "air_sp_low", "air_sp_top")
+AIR_SELECTS = ("air_priority", "air_fan_min", "air_fan_day", "air_fan_night", "air_swing_v", "air_swing_h", "air_ref", "air_sp_low", "air_sp_top",
+               "air_economy")
+# Luft-luft-kildens eget tal for »økonomi: må gå under gulvet med« (0.45.0): »house« = som huset, ellers °C
+AIR_ECONOMY = "air_economy"
+AIR_ECONOMY_HOUSE = "house"
+AIR_ECONOMY_STEPS = ("0.0", "0.5", "1.0", "1.5", "2.0", "2.5", "3.0")
 AIR_VENT_SWITCH = "air_vent_control"  # Varmemodel styrer ventilationen, der fordeler varmen (kræver en valgt ventilation)
 AIR_VENT_ROOMS = "air_vent_rooms"  # de rum, ventilationen henter varme til (fx to værelser)
 AIR_VENT_DAY = "air_vent_day"  # ventilationens højeste hastighed om dagen (efter kildens nat/dag)

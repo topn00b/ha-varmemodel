@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-from custom_components.varmemodel.history import compare, loop_flow, nights, pattern_label, steady_flows, typical_flows
+from custom_components.varmemodel.history import compare, loop_flow, nights, open_shares, pattern_label, steady_flows, typical_flows
 
 V = [("sensor.gang", "Gang"), ("sensor.kontor", "Kontor"), ("sensor.sov", "Soveværelse")]
 
@@ -85,3 +85,24 @@ def test_compare_before_and_after_a_change() -> None:
     # En ændring uden nætter efter: kun før
     c2 = compare(nts[-1]["til"] + 3600, nts, flows)
     assert c2["nætter_efter"] == 0 and c2["rum"]["Gang"]["rel_efter"] is None
+
+
+def test_open_share_per_loop_and_day() -> None:
+    """Kredsenes åbne-andel (0.45.0): telestatens åbne minutter i procent af kompressorens rumvarme-minutter, pr. døgn og
+    samlet for de seneste syv – varmt vand tæller ikke som rumvarme, og timer næsten uden drift tæller ikke."""
+    day = lambda ts: f"2026-11-{20 + int(ts // 86400):02d}"  # noqa: E731
+    rows = []
+    for d in range(3):
+        for h in range(4):
+            ts = d * 86400 + h * 3600
+            rows.append(_row(ts, comp=60.0, dhw=30.0 if h == 0 else 0.0,
+                             v={"sensor.gang": 60.0, "sensor.kontor": 30.0 if d < 2 else 0.0, "sensor.sov": None if d == 0 else 15.0}))
+    rows.append(_row(3 * 86400, comp=3.0, v={"sensor.gang": 3.0}))  # næsten ingen drift: tæller ikke
+    out = open_shares(rows, V, day)
+    assert [x["dag"] for x in out["døgn"]] == ["2026-11-20", "2026-11-21", "2026-11-22"]
+    d0, d1, d2 = out["døgn"]
+    # 3,5 timers rumvarme pr. døgn (én time har 30 min. varmt vand); Gang er åben hele tiden (højst rumvarme-minutterne)
+    assert d0["timer"] == 3.5 and d0["rum"] == {"Gang": 100, "Kontor": 57} and "Soveværelse" not in d0["rum"]
+    assert d1["rum"] == {"Gang": 100, "Kontor": 57, "Soveværelse": 29} and d2["rum"]["Kontor"] == 0
+    assert out["uge"]["timer"] == 10.5 and out["uge"]["rum"] == {"Gang": 100, "Kontor": 38, "Soveværelse": 19}
+    assert open_shares([], V, day) == {"døgn": [], "uge": {"timer": 0.0, "rum": {}}}

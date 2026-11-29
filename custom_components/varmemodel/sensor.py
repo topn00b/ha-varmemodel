@@ -270,7 +270,7 @@ class FloorLoopSensor(SourceEntity, SensorEntity):
     _attr_native_unit_of_measurement = "L/min"
     _attr_suggested_display_precision = 1
     _attr_icon = "mdi:pipe"
-    _unrecorded_attributes = frozenset({"typisk", "nætter", "ændringer"})
+    _unrecorded_attributes = frozenset({"typisk", "nætter", "ændringer", "åben"})
 
     def __init__(self, coordinator: VarmemodelCoordinator, s: SourceState) -> None:
         super().__init__(coordinator, s, "floor_loop")
@@ -288,6 +288,7 @@ class FloorLoopSensor(SourceEntity, SensorEntity):
         return {
             "mønster": (v.get("nu") or {}).get("mønster"), "tid": (v.get("nu") or {}).get("tid"), "seneste": v.get("seneste"),
             "typisk": v.get("typisk"), "nætter": v.get("nætter"), "ændringer": v.get("ændringer"), "timer_med_rolig_drift": v.get("timer"),
+            "åben": v.get("åben"),
             "metode": "flow = varmen i timen ÷ (4,18 × fordelerens fremløb − retur) i timer med rolig drift: kompressoren kørte hele "
                       "timen, ingen varmt vand, gulvkredsens pumpe kørte, hver telestat helt åben eller lukket, ΔT mindst 1,5 °C",
         }
@@ -328,6 +329,7 @@ class HotWaterSensor(SourceEntity, SensorEntity):
             "plan": [{"t": _ts_local(x["ts"]), "mål": x["target"], "varmer": x["run"], "min": x["min"], "kwh_el": x["el"], "kr": x["kr"],
                       "start": x["start"], "slut": x["tank"], "blokeret": x["blocked"], "brugstid": x.get("use")} for x in p.get("hours") or []],
             "brugstid": d.get("use"), "brugstid_sat": d.get("use_set"), "opvarmning_i_gang": d.get("running"), "kører_færdig": d.get("tail"),
+            "varmer_ikke": ({"siden": _ts_local(st_["t"]), "tank": st_["tank"], "mål": st_["target"]} if (st_ := d.get("stalled")) else None),
             "mindst": lim.get("min"), "normalt": lim.get("normal"), "højt": lim.get("high"),
             "prioritet": d.get("priority"), "bad_nu": d.get("boost"),
             "varmepumpen_nu": act.get("state"), "varmepumpens_mål": act.get("target"), "enig": d.get("agree"),
@@ -574,6 +576,7 @@ class PlanNowSensor(SourceEntity, SensorEntity):
             "next_on": _ts_local(nxt_on), "next_off": _ts_local(nxt_off),
             "updated": _ts_local(upd), "valid_until": _ts_local(upd + 2700) if upd else None,
             "inputs_ok": m.get("inputs_ok"), "missing": m.get("missing") or None, "horizon_h": m.get("horizon_h"),
+            "pris_holdt": m.get("price_hold"),
             "plan": [{"t": _ts_local(x["ts"]), **{k: x.get(k) for k in ("heat_kw", "flow", "price", "t_out", "blocked", "cost")},
                       **({"free": x["free"]} if x.get("free") is not None else {}),
                       **({"setpoint": x["setpoint"]} if x.get("setpoint") is not None else {}),
@@ -596,7 +599,7 @@ class PlanNowSensor(SourceEntity, SensorEntity):
                            "trin": [{**{k: v for k, v in c.items() if k != "ts"}, "kl": _ts_local(c.get("ts"))} for c in p.get("choices") or []]}
                           if p.get("priority") else None),
             "røde_perioder": [{"fra": _ts_local(a), "til": _ts_local(b)} for a, b in spans] or None,
-            "max_pause": p.get("max_pause"), "comfort_offset": p.get("comfort_offset"), "vind": p.get("vind"), "sol": p.get("sol"),
+            "max_pause": p.get("max_pause"), "comfort_offset": p.get("comfort_offset"), "economy": p.get("economy"), "vind": p.get("vind"), "sol": p.get("sol"),
             "history": [{"t": _ts_local(int(k)), "plan": v["p"], "price": v["pr"], "blocked": v["b"]}
                         for k, v in sorted((self.coordinator.plan_log.get(self.src.sid) or {}).items(), key=lambda kv: int(kv[0]))[-48:]],
         }
@@ -738,6 +741,7 @@ class CommandSensor(SourceEntity, SensorEntity):
             "reason": c.get("reason"),
             "since": _ts_local(since) if since and since > 0 else None,
             "writes_today": c.get("writes", 0), "switches_today": c.get("flips", 0), "heat_in_blocked_today": c.get("blocked_on", 0),
+            "written_today": self.coordinator.written_today(self.src),
             "within_limits": c.get("flips", 0) <= 8 and c.get("blocked_on", 0) == 0,
         }
 

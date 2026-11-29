@@ -83,8 +83,18 @@ from .air_control import (
     w_lookup,
 )
 from .command import FLOW_HOLD, MIN_GAP, SLACK, Command, step
-from .history import compare as hist_compare, nights as hist_nights, steady_flows, typical_flows
-from .inputs import blocked_hours, build_hours, hourly_forecast, hourly_prices, hourly_sun, hourly_wind, quarter_prices, wind_loss_factor
+from .history import compare as hist_compare, nights as hist_nights, open_shares, steady_flows, typical_flows
+from .inputs import (
+    blocked_hours,
+    build_hours,
+    hourly_forecast,
+    hourly_prices,
+    hourly_sun,
+    hourly_wind,
+    price_deviation,
+    quarter_prices,
+    wind_loss_factor,
+)
 from .planner import FLOW_LOW_OPEN_S, FLOW_MAX as FLOW_MAX_C, PRIORITIES, PRIORITY_NAMES, PlanHour, PlanRoom, SourceModel, compare_even, estimate_room, flow_boost_step, make_air_plan, make_plan, merge_choices, simulate_rooms
 from .const import (
     AIR_ANCHOR_BELOW,
@@ -99,6 +109,9 @@ from .const import (
     AIR_SOFT_UP_EVERY,
     AIR_SOFT_MIN_RISE,
     AIR_SOFT_SHARE,
+    AIR_ECONOMY,
+    AIR_ECONOMY_HOUSE,
+    AIR_ECONOMY_STEPS,
     AIR_PRIORITY,
     AIR_START_MAP,
     AIR_SWITCH,
@@ -157,6 +170,13 @@ from .const import (
     DHW_CONTROL,
     DHW_FINISH_CHECK_S,
     DHW_FINISH_GAP,
+    DHW_FINISH_START_S,
+    DHW_GAP_MAX,
+    DHW_WATCH_AFTER_RUN_S,
+    DHW_WATCH_S,
+    GUARD_DAY_S,
+    PRICE_HOLD_S,
+    PRICE_REF_START_S,
     DHW_FINISH_MAX_S,
     DHW_FINISH_RISE,
     DHW_FINISH_WAIT_S,
@@ -365,6 +385,9 @@ class VarmemodelCoordinator:
         self.settings: dict[str, float] = {}
         self.plan_log: dict[str, dict[str, dict[str, Any]]] = {}  # kilde -> timens start -> det planlagte ved timens start
         self.fc_log: dict[str, dict[str, list[float]]] = {}  # timens start -> rum -> forudsigelse lavet da
+        # Rummenes seneste forudsigelse (rum -> (timens start, temperatur ved slutningen af hver time)): naborum i en anden
+        # varmekildes plan læses herfra, så et rum ved siden af følger naboens forudsigelse og ikke dens temperatur nu (0.45.0)
+        self._room_fc: dict[str, tuple[int, list[float]]] = {}
         self.rooms_check: dict[str, dict[str, Any]] = {}
         # Røde perioder med kvarterer [(fra, til)] (timeplanens blokerede timer + blokerede kvarterer) til visning og starttider
         self.red_spans: list[tuple[int, int]] = []
@@ -400,6 +423,7 @@ class VarmemodelCoordinator:
         self._dhw_pending: dict[str, Any] = {}  # ventende tjek af varmt vand pr. kilde (afmeldes ved stop)
         self._dhw_hours: dict[str, list[PlanHour]] = {}  # timerne fra den seneste plan (til en ny plan for varmt vand efter et skift)
         self._input_wait: Any = None
+        self._price_hold_since: float | None = None  # den friske prisliste afviger fra den kendte siden da (se _price_guard)
         self._refresh_pending: set[str] = set()  # vandbårne kilder, hvor fremløbet skrives om lidt (efter et skift)
         self._short_checked: set[str] = set()  # vandbårne kilder, hvor den senest lærte korte kørsel er tjekket efter opstart
         self._air_rise: dict[str, dict[str, float]] = {}  # luft-luft: rummenes målte stigning (°C/t) seneste 30 min.  # én planlægning ad gangen (planlagt og »blokering lige nu«)
@@ -688,6 +712,8 @@ class VarmemodelCoordinator:
                 if last else None,
                 "seneste": ({"flow": flows[-1]["flow"], "mønster": flows[-1]["mønster"], "tid": _ts_local_iso(flows[-1]["ts"])} if flows else None),
                 "typisk": typical_flows(flows, now_ts - 7 * 86400), "nætter": nts[-14:], "ændringer": changes[-8:],
+                "åben": {**open_shares(hrows, valves, lambda ts: dt_util.as_local(dt_util.utc_from_timestamp(ts)).date().isoformat()),
+                         "altid": [r["name"] or r["key"] for r in rooms if r.get("always_open")]},
                 "timer": len(flows), "fra": _ts_local_iso(start.timestamp())}
 
     async def _on_night(self, _now: datetime) -> None:
@@ -862,7 +888,10 @@ class VarmemodelCoordinator:
         # tanken stadig stiger mod målet (fx en elpatron, der tager toppen over kompressorens egen grænse, 0.44.3: uden det
         # slukkede Varmemodel varmt vand ved 42 °C, tre sekunder efter kompressoren stoppede, og målet 45 °C blev aldrig nået)
         run_on = run_st is not None and run_st.state == "on"
-        fin = finishing(st.get("fin"), run_on, on, tank, tg_v, now, DHW_FINISH_GAP, DHW_FINISH_RISE, DHW_FINISH_WAIT_S, DHW_FINISH_MAX_S)
+        fin = finishing(st.get("fin"), run_on, on, tank, tg_v, now, DHW_FINISH_GAP, DHW_FINISH_RISE, DHW_FINISH_WAIT_S, DHW_FINISH_MAX_S,
+                        DHW_FINISH_START_S)
+        if run_on or fin:
+            st["last_run"] = round(now)  # til vagten: en pause lige efter en opvarmning er ikke en fejl
         if fin:
             st["fin"] = fin
         else:
@@ -878,7 +907,7 @@ class VarmemodelCoordinator:
         ctl = self.dhw_control(s)
         self.dhw[s.sid] = {"plan": plan, "tank": tank, "model": st.get("model"), "learned": bool(model.hours or model.runs),
                            "limits": {"min": t_min, "normal": t_normal, "high": t_high}, "boost": boost, "priority": prio,
-                           "running": going is not None, "tail": tail and going is not None,
+                           "running": going is not None, "tail": tail and going is not None, "stalled": st.get("stalled"),
                            "use": plan.get("use"), "use_set": use is not None, "control": ctl,
                            "actual": {"state": actual, "target": tg_v}, "agree": None if actual is None else actual == plan["state"],
                            "writes": st.get("writes") if st.get("day") == dt_util.now().date().isoformat() else 0, "last": st.get("last"),
@@ -983,6 +1012,7 @@ class VarmemodelCoordinator:
             return off_now, on_needed, g if g is not None and (cur_t is None or abs(cur_t - g) >= 0.5) else None
 
         on_now, cur_t = self._dhw_seen(sw_e, tg_e)
+        self._dhw_watch(s, st, d, want, cur_t if cur_t is not None else target, on_now, running or bool(d.get("tail")), blocked, now)
         ok = on_now is not None
         # målet kan kun skrives til en entitet, der kan sættes (en føler viser det kun)
         off_now, on_needed, t_needed = diff(on_now, cur_t, tg_e or sw_e)
@@ -1033,6 +1063,52 @@ class VarmemodelCoordinator:
             self._notify()  # »seneste skrivning« på føleren med det samme
         if not recheck:
             self._dhw_later(s, ONOFF_VERIFY_S)
+
+    def _dhw_watch(self, s: SourceState, st: dict[str, Any], d: dict[str, Any], want: str, target: float | None,
+                   on_now: bool | None, running: bool, blocked: bool, now: float) -> None:
+        """Vagt på virkningen (0.45.0): varmt vand er slået til med et mål over tanken, men varmepumpen varmer ikke, og
+        tanken stiger ikke. Efter DHW_WATCH_S sendes én driftsbesked, og kortet viser det. Når varmepumpen så går i gang,
+        rettes tankens startgrænse til det, der blev set – så planen ved, hvor langt ned tanken skal, før der kan varmes.
+
+        29/11-2026 stod varmt vand »on« i fire timer uden opvarmning, fordi varmepumpens egen startgrænse lå under tanken,
+        og kortet viste, at alt var i orden."""
+        key = f"dhw:{s.sid}"
+        tank = self._state_num(s.eid(CONF_DHW_TEMP))
+        stalled = st.get("stalled")
+        if running:
+            if stalled and tank is not None and target is not None and isinstance(st.get("model"), dict):
+                # nu gik den i gang: så langt under målet skulle tanken altså ned
+                seen = min(DHW_GAP_MAX, round(target - tank + 0.2, 1))
+                if seen > float(st["model"].get("gap") or 0.0):
+                    st["model"] = {**st["model"], "gap": seen, "gap_t": round(now - 600)}
+                    _LOGGER.info("%s: varmt vand gik først i gang %.1f °C under målet – startgrænsen er rettet", s.name, seen)
+            st.pop("wait", None)
+            st.pop("stalled", None)
+            d.pop("stalled", None)
+            self._drift_clear(key)
+            return
+        waiting = (want != "off" and on_now is True and not blocked and tank is not None and target is not None
+                   and tank < target - DHW_FINISH_GAP and now - float(st.get("last_run") or 0.0) > DHW_WATCH_AFTER_RUN_S)
+        if not waiting:
+            st.pop("wait", None)
+            if want == "off" or on_now is False:
+                st.pop("stalled", None)
+                d.pop("stalled", None)
+            return
+        w = st.get("wait")
+        if not w or tank >= float(w["tank"]) + DHW_FINISH_RISE:
+            st["wait"] = {"t": round(now), "tank": tank}  # begynder at vente – eller tanken stiger: noget varmer
+            return
+        if now - float(w["t"]) < DHW_WATCH_S or stalled:
+            return
+        st["stalled"] = d["stalled"] = {"t": w["t"], "tank": round(tank, 1), "target": target}
+        mins = round((now - float(w["t"])) / 60)
+        self._drift_msg(key, "Varmt vand: varmepumpen varmer ikke",
+                        _dk_txt(f"Varmt vand har været slået til i {mins} min., men tanken står på {tank:.1f} °C."),
+                        _dk_txt(f"{s.name}: varmt vand har været slået til i {mins} min. med målet {target:.0f} °C, men varmepumpen "
+                                f"varmer ikke, og tanken står på {tank:.1f} °C. Varmepumpens egen startgrænse ligger formentlig "
+                                f"lavere. Tjek dens indstillinger for varmt vand, hvis tanken skal varmes nu."))
+        self._notify()
 
     @callback
     def _on_dhw_state(self, event: Any) -> None:
@@ -1271,6 +1347,18 @@ class VarmemodelCoordinator:
         self.settings[key] = value
         await self._save()
         await self.async_replan()
+
+    def economy_for(self, s: SourceState | None) -> float:
+        """Så langt kildens rum må gå under gulvet (°C) – kun på økonomi (0.45.0). En luft-luft-kilde kan have sit eget tal
+        (etagen har sine egne vilkår); ellers gælder husets. På balance og komfort er det 0: dér gælder kun tallet for røde
+        timer."""
+        air = s is not None and s.kind != SOURCE_HYDRONIC
+        prio = self.air_setting(s, AIR_PRIORITY) if air else self.priority()
+        if prio != "economy":
+            return 0.0
+        if air and (own := _num(self.settings.get(f"{s.sid}.{AIR_ECONOMY}"))) is not None:
+            return own
+        return self.setting(CONF_ECONOMY)
 
     def priority(self) -> str:
         """Husets prioritet (økonomi – balance – komfort): hvor meget af det opnåelige planen køber, når et højere fremløb
@@ -1511,7 +1599,8 @@ class VarmemodelCoordinator:
             if new_shape:
                 value, note = f.value, "ny model (ny regnemetode, varmekilder eller naboer ændret)"
             else:
-                value, note = guard(f.value, prev.get("value") if prev else None, (f.t_out_min, f.t_out_max),
+                value, note = guard(f.value, _day_base(prev, now)[0] if f.value is not None else (prev.get("value") if prev else None),
+                                    (f.t_out_min, f.t_out_max),
                                     (prev.get("t_out_min"), prev.get("t_out_max")) if prev else (None, None))
             keep_prev = note.startswith("begrænset") or f.value is None
             extra = dict(pe) if keep_prev else f.extra
@@ -1531,7 +1620,8 @@ class VarmemodelCoordinator:
             self.rooms[eid] = {"v": CALIB_VERSION if not keep_prev else (prev or {}).get("v"),
                                "value": value, "guard": note, "n": f.n, "r2": None if f.r2 is None else round(f.r2, 2),
                                "t_out_min": f.t_out_min, "t_out_max": f.t_out_max, "note": f.note,
-                               "fitted_at": now if f.value is not None else (prev or {}).get("fitted_at"), "extra": extra}
+                               "fitted_at": now if f.value is not None else (prev or {}).get("fitted_at"), "extra": extra,
+                               "anchor": (_day_base(prev, now)[1] if not new_shape else None) or {"v": value, "t": round(now)}}
         self.room_heat = self._room_heat(hours_by_source)
         self.yesterday = self._yesterday(day_of, yday[0])
         try:
@@ -1558,7 +1648,8 @@ class VarmemodelCoordinator:
             prev = None
         prev_v = prev.get("value") if prev else None
         prev_rng = (prev.get("t_out_min"), prev.get("t_out_max")) if prev else (None, None)
-        value, note = guard(fit.value, prev_v, (fit.t_out_min, fit.t_out_max), prev_rng)
+        base_v, anchor = _day_base(prev, now) if fit.value is not None else (prev_v, (prev or {}).get("anchor"))
+        value, note = guard(fit.value, base_v, (fit.t_out_min, fit.t_out_max), prev_rng)
         if value is None:
             return
         lo = min((x for x in (fit.t_out_min, prev_rng[0]) if x is not None), default=None)
@@ -1576,6 +1667,7 @@ class VarmemodelCoordinator:
             "fitted_at": now if fit.value is not None else (prev or {}).get("fitted_at"),
             "extra": (prev or {}).get("extra", {}) if note.startswith("begrænset") else (fit.extra or (prev or {}).get("extra", {})),
             "note": fit.note,
+            "anchor": anchor or {"v": round(value, 4), "t": round(now)},
         }
 
     def _hours_sync(self) -> dict[str, list[Hour]]:
@@ -1830,7 +1922,10 @@ class VarmemodelCoordinator:
         for nb_name, nb in (ex.get("neighbours") or {}).items():
             nb_eid = next((n for n in r.get("neighbours") or [] if self._label(n) == nb_name), None)
             if (tn := self._nb_value(nb_eid)) is not None:
-                nbs.append((float(nb.get("per_h_k") or 0.0), tn))
+                # Er naboen selv et rum, følger dens temperatur med i forudsigelsen: i samme simulering via navnet, ellers
+                # via dens seneste forudsigelse (en anden varmekildes plan). En anden føler (fx et uopvarmet rum uden model) står fast
+                is_room = any(rc["key"] == nb_eid for rc in self.rooms_cfg)
+                nbs.append((float(nb.get("per_h_k") or 0.0), tn, nb_name if is_room else None, self._nb_series(nb_name) if is_room else None))
         acc = max(float(ex.get("accuracy_6h_k") or 0.3), float(ex.get("validated_6h_k") or 0.0))
         # Usikkerhed = rummodellens afprøvede præcision over 6 timer (data som de er; mindst 0,1 °C for følerens opløsning)
         margin = max(0.1, acc)
@@ -1874,6 +1969,21 @@ class VarmemodelCoordinator:
             self.valve_since.pop(r["key"], None)
             return None
         return self.valve_since.setdefault(r["key"], now)
+
+    def _nb_series(self, name: str) -> list[float] | None:
+        """Et naborums seneste forudsigelse fra og med denne time (temperaturen ved slutningen af hver time); None uden."""
+        fc = self._room_fc.get(name)
+        if not fc:
+            return None
+        h0, series = fc
+        skip = int(round((int(time.time() // 3600 * 3600) - h0) / 3600))
+        return list(series[skip:]) if 0 <= skip < len(series) else None
+
+    def _keep_fc(self, h0: int, rooms: dict[str, list[float]] | None) -> None:
+        """Gem rummenes forudsigelse til naborummenes brug (``_nb_series``)."""
+        for name, series in (rooms or {}).items():
+            if series:
+                self._room_fc[name] = (h0, list(series))
 
     def _nb_value(self, eid: str | None) -> float | None:
         """Naboens temperatur: målt eller holdt, ellers forudsagt (et rum uden føler), ellers sidst kendte."""
@@ -2230,6 +2340,23 @@ class VarmemodelCoordinator:
             return any(a <= t < b for a, b in self.red_spans)
         return False
 
+    def written_today(self, s: SourceState) -> int:
+        """Skrivninger til varmepumpen i dag – det, der faktisk er sendt (fremløbsmål og tænd/sluk, eller luft-luft-pumpens
+        setpunkt og blæser), ikke antallet af ændringer i anbefalingen (0.45.0: kortet viste 8, hvor der var sendt 30)."""
+        day = dt_util.now().date().isoformat()
+        if s.kind == SOURCE_HYDRONIC:
+            fl, hs = self.air.get(f"flow:{s.sid}") or {}, self.air.get(f"hydro:{s.sid}") or {}
+            return int((fl.get("writes") or 0) if fl.get("day") == day else 0) + int((hs.get("flips") or 0) if hs.get("day") == day else 0)
+        a = self.air.get(s.sid) or {}
+        return int(a.get("writes") or 0) if a.get("wday") == day else 0
+
+    def _hydro_blocked(self, s: SourceState, cur: dict[str, Any] | None, now: float | None = None) -> bool:
+        """Blokeret lige nu for den vandbårne kilde – men ikke, mens »jeg fryser« gælder: den manuelle tilsidesættelse varmer
+        også i rød og over prisloftet (0.45.0)."""
+        if (self.plans.get(s.sid) or {}).get("boost"):
+            return False
+        return self._blocked_now(cur, now)
+
     def _blocked_now(self, cur: dict[str, Any] | None, now: float | None = None) -> bool:
         """Blokeret lige nu for en vandbåren kilde: timen er blokeret i planen, »Blokering lige nu« siger det, eller klokken
         ligger i de røde kvarterer i en delvist fri time (gælder også uden en »Blokering lige nu«-entitet)."""
@@ -2294,7 +2421,7 @@ class VarmemodelCoordinator:
                 hours = (self.plans.get(sid) or {}).get("hours") or []
                 h0 = int(time.time() // 3600 * 3600)
                 cur = next((x for x in hours if x.get("ts") == h0), None)
-                await self._flow_apply(s, hours, self._blocked_now(cur))
+                await self._flow_apply(s, hours, self._hydro_blocked(s, cur))
             self._notify()
         except Exception:  # noqa: BLE001
             _LOGGER.debug("%s: fremløbet kunne ikke opdateres efter et skift", s.name, exc_info=True)
@@ -2332,7 +2459,9 @@ class VarmemodelCoordinator:
         # én gang pr. døgn), og højst én pr. VARSEL_COOLDOWN
         urgent = []
         for c in cands:
-            un = [n for n in c["new"] if c["cur"][n]["fra_ts"] - now < VARSEL_URGENT]
+            # Kun et problem, der ligger fremme: et, der allerede er begyndt (fx midt i en blokering), giver ingen besked –
+            # den kom ellers aften efter aften, mens intet kunne gøres (0.45.0)
+            un = [n for n in c["new"] if 0 < c["cur"][n]["fra_ts"] - now < VARSEL_URGENT]
             if un:
                 urgent.append({**c, "new": un, "worse": [], "cur": {n: c["cur"][n] for n in un}})
         cands = urgent
@@ -2538,6 +2667,33 @@ class VarmemodelCoordinator:
     def _drift_clear(self, key: str) -> None:
         ((self.air.get("varsel") or {}).get("drift") or {}).pop(key, None)
 
+    def _price_guard(self, eid: str, prices: dict[int, float], qprices: dict[int, float], h0: int,
+                     now: float) -> tuple[dict[int, float], dict[int, float], dict[str, Any] | None]:
+        """Prisen skal være på plads, før planen bygger på den (0.45.0).
+
+        Kendte timers pris ændrer sig ikke. Afviger den friske liste tydeligt fra den, planen sidst blev lagt på (29/11-2026:
+        priskilden gav i et kvarter efter en genstart priser uden tariffer, 1,55 mod 2,18 kr, og prisloftet så ingen
+        kvarterer over loftet), holdes de kendte priser – kun for de timer, der er kendt – i højst PRICE_HOLD_S. Derefter
+        er den nye liste den rigtige (fx ændrede tariffer). Giver (timepriser, kvarterspriser, hvad der holdes)."""
+        ref = self.air.get("price_ref") or {}
+        same = ref.get("e") == eid
+        ref_h = {int(k): float(v) for k, v in (ref.get("h") or {}).items()} if same else {}
+        ref_q = {int(k): float(v) for k, v in (ref.get("q") or {}).items()} if same else {}
+        dev = price_deviation({k: v for k, v in prices.items() if k >= h0}, ref_h)
+        if dev is not None:
+            since = self._price_hold_since = self._price_hold_since or now
+            if now - since <= PRICE_HOLD_S:
+                return ({k: ref_h[k] for k in prices if k in ref_h}, {k: ref_q[k] for k in qprices if k in ref_q},
+                        {"siden": _ts_local_iso(since), "afvigelse_pct": round(dev * 100)})
+            _LOGGER.warning("Prislisten har afveget %.0f %% fra den kendte i over %s min. – den nye bruges nu", dev * 100, PRICE_HOLD_S // 60)
+        self._price_hold_since = None
+        # De kendte priser føres videre, når den friske liste stemmer med dem. Uden kendte priser (første gang) gemmes listen
+        # først et stykke tid efter start: lige efter en genstart kan kilden selv være ufuldstændig
+        if prices and (ref_h or now - self._started >= PRICE_REF_START_S):
+            self.air["price_ref"] = {"e": eid, "t": round(now), "h": {str(k): round(v, 4) for k, v in prices.items() if k >= h0 - 3600},
+                                     "q": {str(k): round(v, 4) for k, v in qprices.items() if k >= h0 - 3600}}
+        return prices, qprices, None
+
     def _inputs_pending(self) -> list[str]:
         """Pris- og blokeringsentiteter uden tilstand – lige efter en genstart er de måske ikke gendannet endnu."""
         out = []
@@ -2658,6 +2814,8 @@ class VarmemodelCoordinator:
             return [*(["quiet"] if "quiet" in (a.get("preset_modes") or []) else []), *fan_options(a.get("fan_modes"))] or ["–"]
         if key == AIR_PRIORITY:
             return list(PRIORITIES)
+        if key == AIR_ECONOMY:
+            return [AIR_ECONOMY_HOUSE, *AIR_ECONOMY_STEPS]
         if key == "air_swing_v":
             return [UNCHANGED, *(a.get("swing_modes") or [])]
         if key == "air_swing_h":
@@ -2713,6 +2871,8 @@ class VarmemodelCoordinator:
             return self.air_options(s, "air_fan_min")[0]  # laveste: ingen grænse
         if key == AIR_REF:
             return AIR_REF_UNIT
+        if key == AIR_ECONOMY:
+            return AIR_ECONOMY_HOUSE
         if key == AIR_SP_TOP:
             return self._air_top_default(s)
         cst = self.hass.states.get(self.air_climate(s) or "")
@@ -3282,7 +3442,7 @@ class VarmemodelCoordinator:
         except Exception:  # noqa: BLE001 – en vagt må aldrig stoppe styringen
             _LOGGER.debug("%s: vagten for gulvkreds og følere fejlede", s.name, exc_info=True)
         cur = next((x for x in hours if x.get("ts") == h0), None)
-        blocked = self._blocked_now(cur, now)
+        blocked = self._hydro_blocked(s, cur, now)
         cmd = step(Command.load(self.commands.get(sid)), now, dt_util.now().date().isoformat(),
                    bool(cur and cur["heat_kw"] > 0), (round(cur["flow"]) if cur and cur.get("flow") is not None else None), blocked)
         self.commands[sid] = cmd.dump()
@@ -3323,7 +3483,7 @@ class VarmemodelCoordinator:
                     now = time.time()
                     hours = (self.plans.get(sid) or {}).get("hours") or []
                     cur = next((x for x in hours if x.get("ts") == int(now // 3600 * 3600)), None)
-                    blocked = self._blocked_now(cur, now)
+                    blocked = self._hydro_blocked(s, cur, now)
                     await self._hydro_apply(s, bool((self.commands.get(sid) or {}).get("on")), blocked, hours, recheck=True)
             except Exception:  # noqa: BLE001
                 _LOGGER.debug("%s: tjek af tænd/sluk fejlede", s.name, exc_info=True)
@@ -4511,7 +4671,7 @@ class VarmemodelCoordinator:
         past = [rq.get(h0 - k * 3600, 0.0) for k in range(6, 0, -1)]
         mk = lambda em: partial(make_air_plan, hours, show, e_min, em, past_q=past, label=_clock,  # noqa: E731
                                 comfort=self.setting(CONF_COMFORT_OFFSET), red_allowance=self.setting(CONF_RED_ALLOWANCE),
-                                economy=self.setting(CONF_ECONOMY), eff_curve=curve if len(curve) >= 3 else None, red_spans=self.red_spans)
+                                economy=self.economy_for(s), eff_curve=curve if len(curve) >= 3 else None, red_spans=self.red_spans)
         p = await self.hass.async_add_executor_job(mk(e_max))
         ast["plan_uncapped"] = False
         if capped and p.problems and e_full > e_max + 1e-6:
@@ -4523,8 +4683,8 @@ class VarmemodelCoordinator:
                 p, e_max = p2, e_full
                 ast["plan_uncapped"] = True
         p.reason += wind_note(p.hours)
-        if (eco := self.setting(CONF_ECONOMY)) > 0:
-            p.reason += f" – økonomi: rummene må gå {eco:.2f} °C under gulvet"
+        if (eco := self.economy_for(s)) > 0:
+            p.reason += f" – økonomi: rummene må gå {eco:.1f} °C under gulvet"
         plan = {"kind": "air_air", "hours": p.hours, "rooms": p.rooms, "rooms_planned": [r.name for r in show if r.t_min > -50],
                 "reason": p.reason, "warnings": p.warnings, "problems": p.problems, "el_kwh": p.el_kwh, "heat_kwh": p.heat_kwh, "cost_kr": p.cost_kr,
                 "demand_kwh": None, "target": None, "rooms_skipped": skipped,
@@ -4536,6 +4696,7 @@ class VarmemodelCoordinator:
                 "rooms_band": {r.name: round(r.margin, 2) for r in show}, "caps": {r.name: r.t_max for r in show if r.t_max is not None},
                 "e_min": round(e_min, 2), "e_max": round(e_max, 2), "preload_window": p.preload,
                 "comfort_offset": self.setting(CONF_COMFORT_OFFSET), "red_allowance": self.setting(CONF_RED_ALLOWANCE),
+                "economy": self.economy_for(s),
                 "vind": self.wind_info, "sol": self.sun_info}
         # Anbefalet styring: luft-luft reagerer hurtigt – mindst 30 min. tændt, 15 min. slukket, højst én ændring pr. 15 min.
         cur = p.hours[0] if p.hours and p.hours[0]["ts"] == h0 else None
@@ -4612,10 +4773,12 @@ class VarmemodelCoordinator:
         price_eid = self._id(CONF_PRICE_ENTITY)
         prices: dict[int, float] = {}
         qprices: dict[int, float] = {}
+        price_hold: dict[str, Any] | None = None
         cap_q: dict[int, float] = {}  # pris pr. kvarter til prisloftet: kvarterspriserne – eller timeprisen i timens fire kvarterer
         if price_eid and (st := self.hass.states.get(price_eid)):
             prices = hourly_prices(dict(st.attributes), self.conf.get(CONF_PRICE_ATTR) or None, self._parse_local)
             qprices = quarter_prices(dict(st.attributes), self.conf.get(CONF_PRICE_ATTR) or None, self._parse_local)
+            prices, qprices, price_hold = self._price_guard(price_eid, prices, qprices, h0, now)
             cap_q = dict(qprices) or {h + j * 900: p for h, p in prices.items() for j in range(4)}
             if h0 not in prices:
                 # Listen starter ofte med næste time: brug den nærmeste kendte pris for den aktuelle time
@@ -4689,20 +4852,12 @@ class VarmemodelCoordinator:
         self.wind_info = self._apply_wind(hours, fw)
         self.sun_info = self._apply_sun(hours, fs)
         await self._estimate_missing(now, t_now)
-        # »Jeg fryser«: gælder fra den blev slået til, i højst boost_hours timer og kun til næste blokerede periode starter
+        # »Jeg fryser«: gælder fra den blev slået til, i højst boost_hours timer. Det er en manuel tilsidesættelse: den varmer
+        # huset, også i blokerede timer (brugeren 29/11-2026 – før stoppede den, når næste blokerede periode begyndte)
         boost_on, boost_h, boost_note = False, 0, None
         if (be := self._id(CONF_BOOST_ENTITY)) and (bs := self.hass.states.get(be)) and bs.state == "on":
             since = bs.last_changed.timestamp()
             until = since + self.setting(CONF_BOOST_HOURS) * 3600
-            started_in_block = bool(blocks.get(int(since // 3600 * 3600)))
-            for k, h in enumerate(hours):
-                if h.ts + 3600 <= since:
-                    continue
-                if h.blocked and not started_in_block and h.ts >= since - 3600:
-                    until = min(until, h.ts)
-                    break
-                if not h.blocked:
-                    started_in_block = False
             boost_h = max(0, min(len(hours), int(-(-(until - h0) // 3600))))
             boost_on = boost_h > 0
             boost_note = _ts_local_iso(until) if boost_on else "udløbet"
@@ -4714,6 +4869,7 @@ class VarmemodelCoordinator:
             if s2.kind != SOURCE_HYDRONIC:
                 air_plans[s2.sid] = await self._air_plan(s2, hours, now, h0)
                 plans[s2.sid] = air_plans[s2.sid]["plan"]
+                self._keep_fc(h0, plans[s2.sid].get("rooms"))  # den vandbårne plans rum ved siden af læser dem lige efter
                 # Log som for vandbårne kilder: timens plan, pris og blokering (kortets tidslinje og kWh-søjler)
                 ah = plans[s2.sid]["hours"]
                 alog = self.plan_log.setdefault(s2.sid, {})
@@ -4724,6 +4880,9 @@ class VarmemodelCoordinator:
         # Vandbårne kilder: delvist frie timer er ikke blokerede, men rummer kun den frie del (luft-luft holder dem blokerede)
         hh = [replace(h, blocked=False, free=pf[0], free_end=pf[1], price=pf[2] if pf[2] is not None else h.price)
               if h.blocked and (pf := part.get(h.ts)) else h for h in hours]
+        if boost_on:
+            # … og i timerne med »jeg fryser« er intet blokeret for den vandbårne kilde
+            hh = [replace(h, blocked=False, free=1.0, free_end=False) if i < boost_h else h for i, h in enumerate(hh)]
         for sid, s in self.sources.items():
             if s.kind != SOURCE_HYDRONIC:
                 continue
@@ -4783,7 +4942,7 @@ class VarmemodelCoordinator:
             cold = caution > 0 and cold_lim is not None and coldest is not None and coldest < cold_lim - 1
             if cold:
                 model.heat_loss_w_k *= 1 + caution / 100
-            target = (sum(mins) / len(mins) + offset - self.setting(CONF_ECONOMY)) if mins else 20.5
+            target = (sum(mins) / len(mins) + offset - self.economy_for(s)) if mins else 20.5
             # Gulvet afgiver varmen fra de seneste 6 timer med forsinkelse: den målte varme går med i forudsigelsen
             try:
                 recent_q, recent_out = await get_instance(self.hass).async_add_executor_job(self._recent_sync, s, h0 - 12 * 3600, h0)
@@ -4842,7 +5001,7 @@ class VarmemodelCoordinator:
             except Exception:  # noqa: BLE001 – varmt vand må aldrig vælte varmeplanen
                 _LOGGER.exception("%s: planen for varmt vand fejlede", s.name)
             plan_kw = {"past_q": past_q, "boost": boost, "boost_hours": boost_h, "red_allowance": self.setting(CONF_RED_ALLOWANCE),
-                       "economy": self.setting(CONF_ECONOMY), "comfort": offset, "flow_margin": fm, "red_spans": self.red_spans,
+                       "economy": self.economy_for(s), "comfort": offset, "flow_margin": fm, "red_spans": self.red_spans,
                        "running": running, "priority": self.priority(), "flow_raise_free": raise_free,
                        **({"flow_raise_max": raise_max} if raise_max is not None else {}), **({"busy": busy} if busy else {})}
             # Husets behov lige nu (til opvarmningens loft: dækker trinnets effekt ikke behovet, bestemmer rummene selv)
@@ -4897,8 +5056,8 @@ class VarmemodelCoordinator:
             p.reason += wind_note(p.hours)
             p.reason += sun_note(p.hours)
             p.reason += flow_cap_note(p.hours, p.warnings, model.p_max)
-            if (eco := self.setting(CONF_ECONOMY)) > 0:
-                p.reason += f" – økonomi: rummene må gå {eco:.2f} °C under gulvet"
+            if (eco := self.economy_for(s)) > 0:
+                p.reason += f" – økonomi: rummene må gå {eco:.1f} °C under gulvet"
             # Log: det planlagte for timen (første plan i timen) og rummenes forudsigelse – til »i går« og »!«
             log = self.plan_log.setdefault(sid, {})
             if p.hours and p.hours[0]["ts"] == h0 and str(h0) not in log:
@@ -4941,8 +5100,18 @@ class VarmemodelCoordinator:
                     exp, basis = f[5], "planens varme"
                     rq, label = measured.get(r.name) or ({}, "")
                     if r.name in t0s and rq and all(h.ts in rq and h.ts - 6 * 3600 in rq for h in h6):
-                        # Samme rummodel, men med det kilden faktisk gav: tjekker modellen, også når planen ikke blev fulgt
-                        exp = simulate_rooms([replace(r, t_now=float(t0s[r.name]))], h6, [rq[h.ts] for h in h6],
+                        # Samme rummodel, men med det kilden faktisk gav: tjekker modellen, også når planen ikke blev fulgt.
+                        # Naborum regnes med deres forløb de seneste 6 timer (fra temperaturen dengang til nu), ikke med
+                        # temperaturen nu i alle seks timer (0.45.0)
+                        nbs6: list[tuple[Any, ...]] = []
+                        for nb in r.neighbours:
+                            t_then = t0s.get(nb[2]) if len(nb) > 2 and nb[2] else None
+                            if t_then is not None:
+                                t_then = float(t_then)
+                                nbs6.append((nb[0], t_then, None, [t_then + (nb[1] - t_then) * (j + 1) / 6 for j in range(6)]))
+                            else:
+                                nbs6.append((nb[0], nb[1]))
+                        exp = simulate_rooms([replace(r, t_now=float(t0s[r.name]), neighbours=nbs6)], h6, [rq[h.ts] for h in h6],
                                              [rq[h.ts - 6 * 3600] for h in h6])[r.name][5]
                         basis = label
                     dev = round(r.t_now - exp, 2)
@@ -4951,6 +5120,7 @@ class VarmemodelCoordinator:
                     checks[r.name] = {"ventet": exp, "ventet_med_plan": f[5], "grundlag": basis, "målt": round(r.t_now, 2), "afvigelse": dev,
                                       "grænse": lim, "status": "ramt" if abs(dev) <= hit else ("over" if dev > 0 else "under"), "flag": abs(dev) > lim}
             self.rooms_check = checks
+            self._keep_fc(h0, fc_all)
             if cold:
                 note = (f"koldere end det kalibrerede område ({coldest:.0f} °C mod {cold_lim:.0f} °C) – "
                         f"planen er forsigtig (+{caution:.0f} % varmetab)")
@@ -4970,7 +5140,7 @@ class VarmemodelCoordinator:
                                               for r in show if r.estimated
                                               for e in [next((x for x in self.estimates.values() if x["name"] == r.name), None)] if e},
                           "boost": boost_on, "boost_until": boost_note,
-                          "boost_delta": boost, "red_allowance": self.setting(CONF_RED_ALLOWANCE),
+                          "boost_delta": boost, "red_allowance": self.setting(CONF_RED_ALLOWANCE), "economy": self.economy_for(s),
                           "preload_window": p.preload, "flow_boost": fb if fb["k"] or fb["rooms"] else None, "flow_raise": p.flow_raise or None, "max_pause": int(self.setting(CONF_MAX_PAUSE)), "comfort_offset": offset,
                           "priority": self.priority(), "choices": p.choices}
             hst = self.air.setdefault(f"hydro:{sid}", {})
@@ -5024,7 +5194,7 @@ class VarmemodelCoordinator:
         ps["pct"] = round(min(100.0, 100.0 * ps["fresh"] / (int((now - start) // 900) + 1)), 1)
         self.plan_stats = ps
         self.plan_meta = {"updated": now, "inputs_ok": not missing, "missing": missing, "horizon_h": len(hours),
-                          "blocked_known": bool(blocks), "fresh_pct_today": ps["pct"], "safety": safety}
+                          "blocked_known": bool(blocks), "fresh_pct_today": ps["pct"], "safety": safety, "price_hold": price_hold}
         self.store.async_delay_save(self._data, 600)
         self._notify()
 
@@ -5300,6 +5470,21 @@ def _next_replan(ts: float, minutes: tuple[int, ...] = (2, 17, 32, 47)) -> float
 def _k_txt(k: float) -> str:
     """Startløftet som tekst: hele grader uden decimal, ellers én decimal (dansk komma sættes af _dk_txt)."""
     return f"{k:.0f}" if abs(k - round(k)) < 0.05 else f"{k:.1f}"
+
+
+def _day_base(prev: dict[str, Any] | None, now: float) -> tuple[float | None, dict[str, Any] | None]:
+    """Værnets udgangspunkt (0.45.0): tallet ved døgnets første kalibrering – ikke ved den forrige.
+
+    Værnet på ±10 % gjaldt pr. kalibrering. Med flere kalibreringer samme døgn (én efter hver opdatering: 13 den 29/11-2026)
+    kunne et tal flytte sig langt mere end 10 % på en dag. Nu måles alle kalibreringer inden for GUARD_DAY_S mod det samme
+    udgangspunkt (``anchor``); først derefter flytter udgangspunktet med. Giver (udgangspunkt, anker at gemme)."""
+    if not prev:
+        return None, None
+    a = prev.get("anchor")
+    if a and a.get("v") is not None and now - float(a.get("t") or 0.0) < GUARD_DAY_S:
+        return float(a["v"]), a
+    v = prev.get("value")
+    return v, ({"v": v, "t": round(now)} if v is not None else None)
 
 
 def _dk_txt(t: str) -> str:

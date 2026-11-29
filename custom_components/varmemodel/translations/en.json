@@ -289,6 +289,12 @@
       },
       "air_vent_night": {
         "name": "Ventilation max night"
+      },
+      "air_economy": {
+        "name": "Economy: rooms may drop below the floor by",
+        "state": {
+          "house": "same as the house"
+        }
       }
     },
     "number": {

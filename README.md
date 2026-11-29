@@ -174,6 +174,17 @@ Attributten `flow_search` viser `værn` (opstart/stopværn og målet), `startlø
 
 **Varmemodel mod jævn drift (0.30.0):** hvad havde den samme varme kostet, hvis varmepumpen bare havde kørt jævnt? For hvert afsluttet døgn med priser i planloggen gemmes én række: Varmemodels faktiske drift (målt el × timens pris), varmen lagt jævnt over døgnet, og jævnt med varmepumpen slukket kl. 17–21. De to jævne regnes med husets egen COP-model ved timens udetemperatur og det fremløb, effekten kræver – dog mindst varmepumpens laveste effekt (under den kører den i ryk) – og med rimens faktor. Kun rumvarme i timer uden varmt vand, ens for alle tre, og kun døgn med mindst 18 sådanne timer. Som kontrol står også, hvad samme model giver for Varmemodels egne timer. Attributten `sammenligning` på *Planens pris* har i går, de seneste 7 og 30 døgn og døgnene enkeltvis (62 døgn gemmes); anlæg-kortet viser det i boksen *Varmemodel mod jævn drift*. Jævn drift holder rummene varmere om dagen – oversigten sammenligner kun prisen for den samme varme.
 
+**Rettelser efter en uafhængig gennemgang (0.45.0):**
+- **Forudsigelsen følger naborummene.** Et naborum, der selv er et rum i Varmemodel, regnes med sin egen forudsigelse time for time – ikke med temperaturen nu i hele perioden. Rum ved siden af en luft-luft-pumpe blev før regnet 1–2,5 °C for varme, når pumpen stod i en blokering. Afprøvet mod fire røde aftener: fejlen ved blokeringens slutning faldt fra 1,05 til 0,57 °C.
+- **Under gulvet: det største tal gælder.** »Økonomi: må gå under gulvet med« og »Må gå under gulvet i røde timer med« lægges ikke længere sammen. Økonomi-tallet gælder kun på prioriteten økonomi, og en luft-luft-kilde kan have sit eget tal. Kortet viser, hvad tallene giver.
+- **»Jeg fryser« er en manuel tilsidesættelse.** Den gælder i alle sine timer og varmer også i blokerede timer og over prisloftet.
+- **Varmt vand har en vagt på virkningen.** Er varmt vand slået til, uden at varmepumpen varmer, og uden at tanken stiger i 20 minutter, kommer der én driftsbesked, og kortet viser det. Når varmepumpen går i gang, rettes tankens startgrænse til det, der blev set. En opvarmning er aldrig færdig før 20 minutter efter starten, så en forsinket elpatron når at komme med.
+- **Kendte priser holdes.** Afviger priskildens liste fra de kendte timers pris (fx uden tariffer lige efter en genstart), bruger planen de sidst kendte priser i op til 30 minutter.
+- **Beskeder kun om det, der ligger fremme.** Et problem, der allerede er begyndt, giver ingen besked.
+- **Kalibreringens værn gælder pr. døgn.** Flere kalibreringer samme døgn måles mod tallet ved døgnets første.
+- **Kredsenes åbne-andel** på *Energitiltag*: så stor en del af tiden med rumvarme kaldte hver telestat på varme, pr. døgn og for de seneste syv døgn.
+- Kortene viser de skrivninger, der faktisk er sendt til varmepumpen i dag.
+
 **Gennemgang af visningen (0.44.0):**
 - Advarslen »følger ikke planen« måles mod den anbefalede styring, så Varmemodels egne mindste tænd- og sluktider ikke giver en advarsel.
 - Hver ændring på *Energitiltag* er et fold-ud med forskellen i overskriften.
@@ -276,7 +287,7 @@ Planen bruger stigens lærte virkning pr. trin (°C pr. kWh el): giver de høje 
 
 **Data som de er (0.10.0):** usikkerheden i et rum er rummodellens afprøvede præcision over 6 timer (mindst 0,1 °C) – ingen faste tillæg ved dårlig model eller kulde. Komfort er et bånd (0.11.0): *Rum må svinge over gulvet med* er, hvor meget rummene må ligge over gulvet – ikke et mål, planen køber varme for at nå (det gjorde planen 50 % dyrere uden mere komfort). Kravet er gulv + rummodellens usikkerhed, der vokser fra 0 i timen nu til den fulde 6-timers præcision. Rummodellerne regner ændringen over de samme 6 timer som tilførslen (før blev alle rum forudsagt ca. 17 % for langsomt), og vagten holder en rummodel samlet (værdi og koefficienter). En rummodel regnet med en ældre metode erstattes uden ±10 %-grænsen.
 
-**»Jeg fryser«** gælder fra den slås til, i højst det valgte antal timer og kun til næste blokerede periode begynder. Der varmes aldrig i blokerede timer.
+**»Jeg fryser«** gælder fra den slås til, i højst det valgte antal timer. Det er en manuel tilsidesættelse: den varmer huset, også i blokerede timer og over prisloftet (0.45.0).
 
 **Log og kontrol:**
 - Ved hver times start gemmes, hvad planen sagde for timen.

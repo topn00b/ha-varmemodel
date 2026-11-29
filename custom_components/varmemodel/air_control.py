@@ -228,10 +228,10 @@ EFF_MIN_N = 8  # så mange kvarterer, før et trins virkning bruges
 
 
 def room_gain(t_prev: float, t_now: float, hours: float, t_out: float, cool_per_hk: float, free_per_h: float,
-              neighbours: list[tuple[float, float]]) -> float:
+              neighbours: list[tuple[Any, ...]]) -> float:
     """Den del af rummets temperaturændring, varmepumpen står for: målt ændring minus det, rummet ville have
     gjort uden den (afkøling mod ude, gratis varme som opdrift fra etagen under, varme fra naborum)."""
-    passive = hours * (free_per_h - cool_per_hk * (t_prev - t_out) + sum(k * (tn - t_prev) for k, tn in neighbours))
+    passive = hours * (free_per_h - cool_per_hk * (t_prev - t_out) + sum(nb[0] * (nb[1] - t_prev) for nb in neighbours))
     return (t_now - t_prev) - passive
 
 
