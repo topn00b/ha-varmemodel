@@ -1335,6 +1335,26 @@ def test_over_cap_quarters_and_eds_prices() -> None:
     assert abs(hp[h] - 1.515) < 1e-9 and abs(hp[h + 3600] - 1.555) < 1e-9
 
 
+def test_wind_forecast_and_loss_factor() -> None:
+    """Vejrudsigtens vind i m/s fra vejr-entitetens enhed, og varmetabets faktor: 1 ved kalibreringens middelvind,
+    over 1 i blæst, under 1 i stille vejr, begrænset til 0,85–1,25; uden vind 1."""
+    from datetime import datetime, timezone
+
+    from custom_components.varmemodel.inputs import hourly_wind, to_ms, wind_loss_factor
+
+    assert to_ms(36.0, "km/h") == 10.0 and to_ms(10.0, "m/s") == 10.0 and abs(to_ms(10.0, "mph") - 4.4704) < 1e-9
+    assert abs(to_ms(19.44, "kn") - 10.0) < 1e-9 and abs(to_ms(4.0, "Beaufort") - 6.688) < 1e-3
+    assert to_ms(10.0, "furlongs") is None and to_ms(None, "km/h") is None
+    h = int(datetime(2026, 12, 9, 12, tzinfo=timezone.utc).timestamp())
+    items = [{"datetime": datetime.fromtimestamp(h + k * 3600, timezone.utc).isoformat(), "temperature": 1.0, "wind_speed": 18.0 * k}
+             for k in range(3)] + [{"datetime": "x", "wind_speed": 5.0}, {"datetime": datetime.fromtimestamp(h, timezone.utc).isoformat()}]
+    fw = hourly_wind(items, lambda s: datetime.fromisoformat(s) if s[0] == "2" else None, "km/h")
+    assert fw == {h: 0.0, h + 3600: 5.0, h + 7200: 10.0}
+    assert wind_loss_factor(4.0, 3.0, 4.0) == 1.0 and wind_loss_factor(None, 3.0, 4.0) == 1.0
+    assert abs(wind_loss_factor(10.0, 3.0, 4.0) - 1.3 / 1.12) < 1e-9 and abs(wind_loss_factor(0.0, 3.0, 4.0) - 1 / 1.12) < 1e-9
+    assert wind_loss_factor(30.0, 3.0, 4.0) == 1.25 and wind_loss_factor(0.0, 8.0, 10.0) == 0.85
+
+
 def test_red_spans_with_quarters() -> None:
     """Røde perioder samles fra kvarterer, og en start i et rødt kvarter flyttes til periodens slut (rød 10:00–10:15 → 10:15)."""
     from datetime import datetime
@@ -2018,6 +2038,48 @@ async def test_over_cap_quarters_from_the_price_itself(ha: HomeAssistant) -> Non
     assert c.over_cap_from is None and c.over_cap_q == set() and not any(x["blocked"] for x in c.plans[s.sid]["hours"])
     st = ha.states.get(er.async_get(ha).async_get_entity_id("sensor", DOMAIN, f"{c.entry.entry_id}_status"))
     assert st.attributes["prisloft"] is None
+
+
+async def test_wind_in_the_plan(ha: HomeAssistant) -> None:
+    """Vinden i planen (0.40.0): uden lært vindtal er alt som før. Med et sikkert vindtal får de blæsende timer et større
+    varmetab (1 ved kalibreringens middelvind), behovet stiger, og begrundelsen og »Plan nu« viser det. Et usikkert eller
+    urimeligt tal bruges ikke."""
+    from datetime import datetime as _dt
+
+    from homeassistant.core import SupportsResponse
+
+    loc = dt_util.get_default_time_zone()
+    h0 = int(time.time() // 3600 * 3600)
+    fc = [{"datetime": _dt.fromtimestamp(h0 + k * 3600, loc).isoformat(), "temperature": 0.0, "wind_speed": 36.0 if k < 6 else 14.4}
+          for k in range(30)]  # 10 m/s de første 6 timer, ellers 4 m/s (= middelvinden)
+    ha.services.async_register("weather", "get_forecasts", lambda call: {"weather.hjem": {"forecast": fc}},
+                               supports_response=SupportsResponse.ONLY)
+    ha.states.async_set("weather.hjem", "cloudy", {"temperature": 0.0, "wind_speed": 14.4, "wind_speed_unit": "km/h"})
+    c, s = await _lv_entry(ha, {"weather": "weather.hjem"})
+    await c.async_replan()
+    d0 = c.plans[s.sid]["demand_kwh"]
+    assert c.wind_info["brugt"] is False and all("loss" not in x for x in c.plans[s.sid]["hours"])
+    s.accepted["wind_effect"] = {"value": 3.0, "source": "fit", "extra": {"wind_pct_se": 0.5, "wind_mean_ms": 4.0}}
+    await c.async_replan()
+    p = c.plans[s.sid]
+    n = len(p["hours"])
+    assert c.wind_info == {"brugt": True, "pct_pr_ms": 3.0, "usikkerhed": 0.5, "middel_ms": 4.0, "timer": n}
+    assert p["hours"][0]["wind"] == 10.0 and p["hours"][0]["loss"] == round(1.3 / 1.12, 3)
+    assert "loss" not in p["hours"][6] and p["hours"][6]["wind"] == 4.0
+    assert p["demand_kwh"] > d0 + 0.5
+    assert "vind: op til +16 % varmetab" in p["reason"] and "(10 m/s)" in p["reason"]
+    st = next(x for x in ha.states.async_all("sensor") if x.entity_id.endswith("plan_now"))
+    assert st.attributes["vind"]["brugt"] is True and st.attributes["plan"][0]["loss"] == p["hours"][0]["loss"]
+    assert st.attributes["plan"][0]["wind"] == 10.0
+    # Usikkert: under 2 × usikkerheden – bruges ikke
+    s.accepted["wind_effect"]["extra"]["wind_pct_se"] = 2.0
+    await c.async_replan()
+    assert c.wind_info["brugt"] is False and c.wind_info["grund"] == "for usikkert endnu"
+    assert all("loss" not in x for x in c.plans[s.sid]["hours"]) and c.plans[s.sid]["demand_kwh"] == d0
+    # Urimeligt (negativt) – bruges ikke
+    s.accepted["wind_effect"] = {"value": -2.0, "source": "fit", "extra": {"wind_pct_se": 0.1, "wind_mean_ms": 4.0}}
+    await c.async_replan()
+    assert c.wind_info == {"brugt": False, "pct_pr_ms": -2.0, "grund": "uden for det rimelige område"}
 
 
 async def test_own_flow_periods_are_tracked(ha: HomeAssistant) -> None:

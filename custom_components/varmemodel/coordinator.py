@@ -81,7 +81,7 @@ from .air_control import (
     w_lookup,
 )
 from .command import FLOW_HOLD, MIN_GAP, SLACK, Command, step
-from .inputs import blocked_hours, build_hours, hourly_forecast, hourly_prices, quarter_prices
+from .inputs import blocked_hours, build_hours, hourly_forecast, hourly_prices, hourly_wind, quarter_prices, wind_loss_factor
 from .planner import FLOW_LOW_OPEN_S, FLOW_MAX as FLOW_MAX_C, PRIORITIES, PRIORITY_NAMES, PlanHour, PlanRoom, SourceModel, compare_even, estimate_room, flow_boost_step, make_air_plan, make_plan, merge_choices, simulate_rooms
 from .const import (
     AIR_ANCHOR_BELOW,
@@ -194,6 +194,10 @@ from .const import (
     CONF_BLOCK_QUARTERS_ENTITY,
     CONF_PRICE_CAP_ENTITY,
     BLOCK_QUARTERS_MIN,
+    WIND_LOSS_RANGE,
+    WIND_MAX_PCT,
+    WIND_MIN_T,
+    WIND_NOTE_MIN,
     PARTIAL_FREE_MIN,
     LEARN_IGNORE_WORDS,
     AIR_EFF_BACKFILL_DAYS,
@@ -357,6 +361,7 @@ class VarmemodelCoordinator:
         # (Varmemodel regner dem selv ud fra prisentitetens kvarterspriser og prisloftet) – til fanen
         self.over_cap_q: set[int] = set()
         self.over_cap_from: str | None = None
+        self.wind_info: dict[str, Any] = {"brugt": False, "grund": "ikke planlagt endnu"}  # vinden i planen (0.40.0)
         self.yesterday: dict[str, dict[str, Any]] = {}
         self.measures: list[dict[str, Any]] = []
         self.commands: dict[str, dict[str, Any]] = {}
@@ -1946,6 +1951,45 @@ class VarmemodelCoordinator:
         return out
 
     # ------------------------------------------------------------ planlægning
+    def wind_model(self) -> dict[str, Any]:
+        """Husets lærte vindeffekt til planen, fra den vandbårne kildes kalibrering (målt varme): {"brugt": True,
+        "pct_pr_ms", "usikkerhed", "middel_ms"} – eller {"brugt": False, "grund"}. Bruges først, når tallet er regnet ud af
+        data, er positivt, højst WIND_MAX_PCT % pr. m/s og mindst WIND_MIN_T gange sin usikkerhed."""
+        for s in self.sources.values():
+            if s.kind != SOURCE_HYDRONIC:
+                continue
+            a = s.accepted.get("wind_effect") or {}
+            v = _num(a.get("value"))
+            ex = a.get("extra") or {}
+            se, mean = _num(ex.get("wind_pct_se")), _num(ex.get("wind_mean_ms"))
+            if v is None or a.get("source") not in ("fit", "beholdt"):
+                return {"brugt": False, "grund": a.get("note") or "endnu ikke lært"}
+            if not 0 < v <= WIND_MAX_PCT:
+                return {"brugt": False, "pct_pr_ms": v, "grund": "uden for det rimelige område"}
+            if se is None or v < WIND_MIN_T * se:
+                return {"brugt": False, "pct_pr_ms": v, "usikkerhed": se, "grund": "for usikkert endnu"}
+            if mean is None:
+                return {"brugt": False, "pct_pr_ms": v, "grund": "mangler kalibreringens middelvind"}
+            return {"brugt": True, "pct_pr_ms": v, "usikkerhed": se, "middel_ms": mean}
+        return {"brugt": False, "grund": "ingen vandbåren kilde"}
+
+    def _apply_wind(self, hours: list[PlanHour], fw: dict[int, float]) -> dict[str, Any]:
+        """Vinden ind i planens timer: varmetabets faktor pr. time ud fra vejrudsigtens vind og husets lærte vindeffekt
+        (1 ved kalibreringens middelvind). Uden et brugbart vindtal eller uden vind i udsigten er alt som før."""
+        wm = self.wind_model()
+        if not wm.get("brugt"):
+            return wm
+        lo, hi = WIND_LOSS_RANGE
+        n = 0
+        for h in hours:
+            v = fw.get(h.ts)
+            if v is None:
+                continue
+            h.wind = v
+            h.loss = round(wind_loss_factor(v, wm["pct_pr_ms"], wm["middel_ms"], lo, hi), 4)
+            n += 1
+        return {**wm, "timer": n}
+
     def price_cap(self) -> float | None:
         """Prisloftet i kr pr. kWh el fra brugerens tal-hjælper (None uden hjælper eller uden et tal)."""
         if (eid := self._id(CONF_PRICE_CAP_ENTITY)) and (st := self.hass.states.get(eid)):
@@ -4261,6 +4305,7 @@ class VarmemodelCoordinator:
             if len(p2.problems) <= len(p.problems):
                 p, e_max = p2, e_full
                 ast["plan_uncapped"] = True
+        p.reason += wind_note(p.hours)
         if (eco := self.setting(CONF_ECONOMY)) > 0:
             p.reason += f" – økonomi: rummene må gå {eco:.2f} °C under gulvet"
         plan = {"kind": "air_air", "hours": p.hours, "rooms": p.rooms, "rooms_planned": [r.name for r in show if r.t_min > -50],
@@ -4273,7 +4318,8 @@ class VarmemodelCoordinator:
                                     for e in [next((x for x in self.estimates.values() if x["name"] == r.name), None)] if e},
                 "rooms_band": {r.name: round(r.margin, 2) for r in show}, "caps": {r.name: r.t_max for r in show if r.t_max is not None},
                 "e_min": round(e_min, 2), "e_max": round(e_max, 2), "preload_window": p.preload,
-                "comfort_offset": self.setting(CONF_COMFORT_OFFSET), "red_allowance": self.setting(CONF_RED_ALLOWANCE)}
+                "comfort_offset": self.setting(CONF_COMFORT_OFFSET), "red_allowance": self.setting(CONF_RED_ALLOWANCE),
+                "vind": self.wind_info}
         # Anbefalet styring: luft-luft reagerer hurtigt – mindst 30 min. tændt, 15 min. slukket, højst én ændring pr. 15 min.
         cur = p.hours[0] if p.hours and p.hours[0]["ts"] == h0 else None
         cmd = step(Command.load(self.commands.get(s.sid)), now, dt_util.now().date().isoformat(),
@@ -4400,11 +4446,15 @@ class VarmemodelCoordinator:
         self._red_q = {q for q in self._red_q if now - 13 * 3600 <= q < q_now} | {q for q in red_q if q >= now - 13 * 3600}
         self.red_spans = spans_from_quarters(self._red_q)
         fc: dict[int, float] = {}
+        fw: dict[int, float] = {}  # vejrudsigtens vind pr. time (m/s)
         if w := self._id(CONF_WEATHER):
             try:
                 resp = await self.hass.services.async_call("weather", "get_forecasts", {"type": "hourly"}, target={"entity_id": w},
                                                           blocking=True, return_response=True)
-                fc = hourly_forecast(((resp or {}).get(w) or {}).get("forecast") or [], self._parse_local)
+                items = ((resp or {}).get(w) or {}).get("forecast") or []
+                fc = hourly_forecast(items, self._parse_local)
+                wst = self.hass.states.get(w)
+                fw = hourly_wind(items, self._parse_local, wst.attributes.get("wind_speed_unit") if wst else None)
             except Exception:  # noqa: BLE001
                 missing.append("vejrudsigt")
         out_eid = self._id(CONF_OUTDOOR)
@@ -4417,6 +4467,7 @@ class VarmemodelCoordinator:
                         "minutter": round((now - float(lk[1])) / 60) if lk else None, "forudsagt": t_now,
                         "bruger": "vejrudsigten" if t_now is not None else "5 °C (ingen vejrudsigt)"}
         hours, safety = build_hours(h0, prices, fc, blocks, t_now, PLAN_HORIZON_H)
+        self.wind_info = self._apply_wind(hours, fw)
         await self._estimate_missing(now, t_now)
         # »Jeg fryser«: gælder fra den blev slået til, i højst boost_hours timer og kun til næste blokerede periode starter
         boost_on, boost_h, boost_note = False, 0, None
@@ -4623,6 +4674,7 @@ class VarmemodelCoordinator:
             if fz and min(fz) < 0.995:
                 p.reason += (f" – rim: i de koldeste varmetimer får huset {round((1 - min(fz)) * 100)} % mindre af den målte varme end i "
                              f"gennemsnit (afrimningerne tager varme fra gulvvandet) – planen regner med det")
+            p.reason += wind_note(p.hours)
             p.reason += flow_cap_note(p.hours, p.warnings, model.p_max)
             if (eco := self.setting(CONF_ECONOMY)) > 0:
                 p.reason += f" – økonomi: rummene må gå {eco:.2f} °C under gulvet"
@@ -4687,6 +4739,7 @@ class VarmemodelCoordinator:
                 p.warnings.append("nødplan uden priser: flad pris, rummene holdes over komfortgulvet")
                 p.reason = "Nødplan uden priser: " + p.reason
             plans[sid] = {"hours": p.hours, "rooms": fc_all, "rooms_planned": [r.name for r in rooms], "cautious": cold, "safety": safety,
+                          "vind": self.wind_info,
                           "rooms_band": {r.name: round(r.margin, 2) for r in show}, "demand_kwh": p.demand_kwh, "heat_kwh": p.heat_kwh,
                           "el_kwh": p.el_kwh, "cost_kr": p.cost_kr, "reason": p.reason, "warnings": p.warnings,
                           "problems": p.problems, "target": round(target, 1), "rooms_skipped": skipped,
@@ -4765,6 +4818,21 @@ def _clock(ts: int) -> str:
     d = dt_util.as_local(dt_util.utc_from_timestamp(ts))
     days = (d.date() - dt_util.now().date()).days
     return {0: "", 1: "i morgen ", 2: "i overmorgen "}.get(days, d.strftime("%d/%m ")) + d.strftime("kl. %H") + (d.strftime(":%M") if d.minute else "")
+
+
+def wind_note(hours: list[dict[str, Any]]) -> str:
+    """Planens begrundelse om vinden: den time, hvor vinden flytter varmetabet mest (mindst WIND_NOTE_MIN) – ellers intet."""
+    lw = [x for x in hours if "loss" in x]
+    if not lw:
+        return ""
+    mx = max(lw, key=lambda x: x["loss"])
+    mn = min(lw, key=lambda x: x["loss"])
+    if mx["loss"] - 1 >= WIND_NOTE_MIN:
+        return (f" – vind: op til +{round((mx['loss'] - 1) * 100)} % varmetab {_clock(mx['ts'])} ({mx.get('wind', 0):.0f} m/s) "
+                "– planen regner med det")
+    if 1 - mn["loss"] >= WIND_NOTE_MIN:
+        return f" – stille vejr: ned til −{round((1 - mn['loss']) * 100)} % varmetab – planen regner med det"
+    return ""
 
 
 def quarter_starts(items: list[Any], parse: Callable[[str], datetime | None]) -> set[int]:

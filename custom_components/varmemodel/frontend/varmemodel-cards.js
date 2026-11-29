@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.39.0';
+  const VERSION = '0.40.0';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -695,7 +695,10 @@
       o += row('Varmetab', `${V(h, hl, 1, 'W/K')} <span class="mut sm">målt ved ${fmt(ha.ude_fra)} til ${fmt(ha.ude_til)} °C ude</span>`);
       o += row('Tilskud uden for varmepumpen', A(h, hl, ha.gains_w, 0, 'W'));
       o += row('Afkølingstid', V(h, s.e('cooling'), 0, 'timer'));
-      o += row('Ekstra varmetab pr. m/s vind', V(h, s.e('wind_effect'), 1, '%'));
+      // Vinden i planen (0.40.0): »i planen«, når planen regner vejrudsigtens vind med – ellers hvorfor ikke (kun når tallet findes)
+      const wi = at(h, s.plan).vind || {};
+      const wTxt = wi.brugt ? ' <span class="mut sm">i planen</span>' : (wi.pct_pr_ms != null && wi.grund ? ` <span class="mut sm">ikke i planen: ${esc(wi.grund)}</span>` : '');
+      o += row('Ekstra varmetab pr. m/s vind', V(h, s.e('wind_effect'), 1, '%') + wTxt);
       o += '</div><div class="h2">Anlæg</div><div class="grid">';
       o += row('Største effekt', V(h, s.e('max_power'), 2, 'kW'));
       o += row('Laveste stabile effekt', V(h, s.e('min_power'), 2, 'kW'));

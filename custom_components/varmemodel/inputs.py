@@ -122,6 +122,42 @@ def hourly_forecast(items: list[dict[str, Any]], parse_local: Callable[[str], da
     return out
 
 
+_SPEED = {"m/s": 1.0, "km/h": 1 / 3.6, "mph": 0.44704, "kn": 1 / 1.944, "kt": 1 / 1.944, "ft/s": 0.3048}
+
+
+def to_ms(v: float | None, unit: str | None) -> float | None:
+    """Vindhastighed i m/s fra vejr-entitetens enhed (km/h, m/s, mph, kn, ft/s, Beaufort). Ukendt enhed: None."""
+    if v is None:
+        return None
+    u = str(unit or "km/h").strip()
+    if u.lower() == "beaufort":
+        return 0.836 * max(v, 0.0) ** 1.5
+    f = _SPEED.get(u.lower())
+    return v * f if f is not None else None
+
+
+def hourly_wind(items: list[dict[str, Any]], parse_local: Callable[[str], datetime | None], unit: str | None) -> dict[int, float]:
+    """Vind (m/s) pr. time fra weather.get_forecasts (type hourly) i vejr-entitetens enhed."""
+    out: dict[int, float] = {}
+    for f in items or []:
+        ts = parse_time(f.get("datetime"), parse_local)
+        v = to_ms(_num(f.get("wind_speed")), unit)
+        if ts is not None and v is not None and v >= 0:
+            out[ts // 3600 * 3600] = round(v, 2)
+    return out
+
+
+def wind_loss_factor(v: float | None, pct: float, mean: float, lo: float = 0.85, hi: float = 1.25) -> float:
+    """Varmetabets faktor i en time med vinden ``v`` (m/s): (1 + w·v) ÷ (1 + w·middel), w = ``pct``/100 pr. m/s.
+
+    Husets varmetab er lært ved kalibreringens gennemsnitlige vind (``mean``), så faktoren er 1 ved den vind, over 1 i
+    blæst og under 1 i stille vejr – begrænset til [lo, hi]. Uden vind i udsigten: 1."""
+    if v is None:
+        return 1.0
+    w = pct / 100
+    return max(lo, min(hi, (1 + w * v) / (1 + w * mean)))
+
+
 def build_hours(h0: int, prices: dict[int, float], forecast: dict[int, float], blocks: dict[int, bool], t_now: float | None,
                 horizon: int, safety_hours: int = 24) -> tuple[list[PlanHour], bool]:
     """Planens timer fra nu (UTC-timer).

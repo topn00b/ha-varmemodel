@@ -100,6 +100,12 @@ DEFAULT_BLOCK_NOW_STATES = "rød, red, r, on"
 CONF_BLOCK_QUARTERS_ENTITY = "block_quarters_entity"  # blokerede kvarterer (attribut »kvarterer«: liste af starttider)
 CONF_PRICE_CAP_ENTITY = "price_cap_entity"  # prisloftet (tal-hjælper, kr pr. kWh el), som de blokerede kvarterer regnes efter – vises og ændres i fanen
 BLOCK_QUARTERS_MIN = 2
+# Vind i planen (0.40.0): husets lærte »ekstra varmetab pr. m/s« bruges først, når det er regnet ud af data (15 blokke à 48 t),
+# er positivt, højst WIND_MAX_PCT og mindst WIND_MIN_T gange sin usikkerhed. Faktoren pr. time begrænses til WIND_LOSS_RANGE.
+WIND_MAX_PCT = 8.0
+WIND_MIN_T = 2.0
+WIND_LOSS_RANGE = (0.85, 1.25)
+WIND_NOTE_MIN = 0.03  # planens begrundelse nævner vinden, når den flytter varmetabet mindst 3 % i en time
 # En sådan time er delvist fri for vandbårne kilder, når de blokerede kvarterer ligger samlet i den ene ende og mindst så
 # mange kvarterer er frie: den frie del bruges som fortsættelse af nabotimen (fx rødt fra 06:30 → varme til 06:30)
 PARTIAL_FREE_MIN = 2

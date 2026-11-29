@@ -536,7 +536,8 @@ class PlanNowSensor(SourceEntity, SensorEntity):
             "plan": [{"t": _ts_local(x["ts"]), **{k: x.get(k) for k in ("heat_kw", "flow", "price", "t_out", "blocked", "cost")},
                       **({"free": x["free"]} if x.get("free") is not None else {}),
                       **({"setpoint": x["setpoint"]} if x.get("setpoint") is not None else {}),
-                      **({"preload": x["preload"]} if x.get("preload") else {})} for x in hrs],
+                      **({"preload": x["preload"]} if x.get("preload") else {}),
+                      **{k: x[k] for k in ("wind", "loss") if x.get(k) is not None}} for x in hrs],
             "kind": p.get("kind") or "hydronic", "caps": p.get("caps") or None, "e_min": p.get("e_min"), "e_max": p.get("e_max"),
             "rooms_forecast": p.get("rooms"),
             "rooms_check": self.coordinator.rooms_check or None,
@@ -554,7 +555,7 @@ class PlanNowSensor(SourceEntity, SensorEntity):
                            "trin": [{**{k: v for k, v in c.items() if k != "ts"}, "kl": _ts_local(c.get("ts"))} for c in p.get("choices") or []]}
                           if p.get("priority") else None),
             "røde_perioder": [{"fra": _ts_local(a), "til": _ts_local(b)} for a, b in spans] or None,
-            "max_pause": p.get("max_pause"), "comfort_offset": p.get("comfort_offset"),
+            "max_pause": p.get("max_pause"), "comfort_offset": p.get("comfort_offset"), "vind": p.get("vind"),
             "history": [{"t": _ts_local(int(k)), "plan": v["p"], "price": v["pr"], "blocked": v["b"]}
                         for k, v in sorted((self.coordinator.plan_log.get(self.src.sid) or {}).items(), key=lambda kv: int(kv[0]))[-48:]],
         }

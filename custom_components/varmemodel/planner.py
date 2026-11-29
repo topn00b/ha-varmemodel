@@ -32,6 +32,10 @@ class PlanHour:
     # den nabotime, så varmepumpen aldrig starter for at blive stoppet kort efter.
     free: float = 1.0
     free_end: bool = False
+    # Vind (0.40.0): varmetabets faktor i timen – 1 ved husets gennemsnitlige vind i kalibreringen, over 1 i blæst, under 1
+    # i stille vejr. Ganges på husets varmetab og rummenes afkøling mod ude. ``wind`` er vejrudsigtens vind (m/s, til visning).
+    loss: float = 1.0
+    wind: float | None = None
 
 
 @dataclass
@@ -101,6 +105,12 @@ def _mg(r: PlanRoom, i: int) -> float:
 
     Komfort er et bånd – rummene må svinge op til »komfort« over gulvet – ikke et mål planen køber varme for at nå."""
     return r.margin * min(1.0, (i + 1) / 6)
+
+
+def _wind_out(h: PlanHour) -> dict[str, float]:
+    """Vinden i planens time til visning: vejrudsigtens vind (m/s) og varmetabets faktor, når den afviger fra 1."""
+    return {**({"wind": round(h.wind, 1)} if h.wind is not None else {}),
+            **({"loss": round(h.loss, 3)} if abs(h.loss - 1) >= 0.0005 else {})}
 
 
 def flow_for(m: SourceModel, p: float, target: float) -> float:
@@ -227,7 +237,7 @@ def simulate_rooms(rooms: list[PlanRoom], hours: list[PlanHour], q: list[float],
             else:
                 qe = q[i]
             q_delay = given[r.name][i - 6] if i >= 6 else past[i]
-            t = (t + r.heat_now * qe + r.heat_delayed * q_delay + r.cool_per_hk * (h.t_out - t) + r.free_per_h
+            t = (t + r.heat_now * qe + r.heat_delayed * q_delay + r.cool_per_hk * h.loss * (h.t_out - t) + r.free_per_h
                  + sum(k * (tn - t) for k, tn in r.neighbours))
             given[r.name].append(qe)
             temps[r.name] = t
@@ -469,7 +479,7 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
         run = run + 1 if h.blocked else 0
         pre.append(min(PRELOAD_MAX, max(preload, 0.0) * run / 6))
 
-    demand = [max(0.0, (model.heat_loss_w_k * (target + (boost if i < boost_hours else 0.0) - h.t_out) - model.gains_w) / 1000)
+    demand = [max(0.0, (model.heat_loss_w_k * h.loss * (target + (boost if i < boost_hours else 0.0) - h.t_out) - model.gains_w) / 1000)
               for i, h in enumerate(hours)]
     plan.demand_kwh = round(sum(demand), 2)
     q = [0.0] * n
@@ -650,7 +660,8 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
                            "cop": round(cop, 2) if cop else None, "cost": round(e_el * h.price, 2),
                            "preload": round(pq[i], 2), **({"free": round(fr[i], 2)} if 0 < fr[i] < 1 else {}),
                            **({"dhw": round(1 - av[i] / fr[i], 2)} if fr[i] > 0 and av[i] < fr[i] - 1e-9 else {}),
-                           **({"frost": round(fg[i], 3)} if abs(fg[i] - 1) >= 0.005 else {})})
+                           **({"frost": round(fg[i], 3)} if abs(fg[i] - 1) >= 0.005 else {}),
+                           **_wind_out(h)})
         plan.heat_kwh += p
         plan.el_kwh += e_el
         plan.cost_kr += e_el * h.price
@@ -793,7 +804,7 @@ def make_air_plan(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 0
             setpoint = sp if sp is not None else round(2 * (max((need(r, i) for r in planned), default=21.0) + 1.0)) / 2
         plan.hours.append({"ts": h.ts, "heat_kw": e, "el_kw": e, "flow": None, "setpoint": setpoint,
                            "price": round(h.price, 3), "t_out": round(h.t_out, 1), "blocked": h.blocked, "cop": None,
-                           "cost": round(e * h.price, 2), "preload": round(pq[i], 2)})
+                           "cost": round(e * h.price, 2), "preload": round(pq[i], 2), **_wind_out(h)})
         plan.el_kwh += e
         plan.cost_kr += e * h.price
     plan.el_kwh = round(plan.el_kwh, 1)
@@ -814,7 +825,8 @@ def plan_input_dump(hours: list[PlanHour], model: SourceModel, rooms: list[PlanR
     spans = kw.get("red_spans")
     return {
         "hours": [{"h": (h.ts - t0) // 3600, "price": h.price, "t_out": h.t_out, "blocked": h.blocked,
-                   **({"free": h.free, "free_end": h.free_end} if h.free < 1 else {})} for h in hours],
+                   **({"free": h.free, "free_end": h.free_end} if h.free < 1 else {}),
+                   **({"loss": h.loss} if h.loss != 1 else {}), **({"wind": h.wind} if h.wind is not None else {})} for h in hours],
         "model": asdict(model),
         "rooms": [{**asdict(r), "name": f"rum_{i + 1}"} for i, r in enumerate(rooms)],
         "target": target,
@@ -827,7 +839,8 @@ def plan_from_dump(d: dict[str, Any], **override: Any) -> Plan:
     """Genkør en plan fra ``plan_input_dump`` (tiderne starter ved 0). ``override`` erstatter enkelte argumenter,
     fx ``flow_margin`` eller ``flow_raise_max`` – til at afprøve en ændring mod en rigtig situation."""
     hours = [PlanHour(ts=int(x["h"]) * 3600, price=x["price"], t_out=x["t_out"], blocked=bool(x["blocked"]),
-                      free=float(x.get("free", 1.0)), free_end=bool(x.get("free_end", False))) for x in d["hours"]]
+                      free=float(x.get("free", 1.0)), free_end=bool(x.get("free_end", False)),
+                      loss=float(x.get("loss", 1.0)), wind=x.get("wind")) for x in d["hours"]]
     model = SourceModel(**{**d["model"], "cop": tuple(d["model"]["cop"])})
     rooms = [PlanRoom(**{**r, "neighbours": [tuple(n) for n in r.get("neighbours") or []]}) for r in d["rooms"]]
     kw = dict(d.get("kw") or {})

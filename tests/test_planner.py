@@ -756,3 +756,29 @@ def test_compare_even_prices_the_same_heat_three_ways() -> None:
     assert abs(f["jævn_el_kwh"] - c["jævn_el_kwh"] / 0.9) < 0.02
     assert compare_even([], m, 20.5) is None and compare_even([(18, 3.0, 0.0, 2.0)], m, 20.5) is None  # kun timer i pausen
     assert compare_even([(3, 0.0, 0.0, 2.0)], m, 20.5) is None  # ingen varme
+
+
+def test_wind_loss_raises_demand_and_cooling() -> None:
+    """Vind (0.40.0): timens varmetabsfaktor ganges på husets behov og rummenes afkøling mod ude; planens timer viser vind
+    og faktor, og en dump/genkørsel bevarer dem."""
+    from custom_components.varmemodel.planner import plan_from_dump, plan_input_dump, simulate_rooms
+
+    p0 = make_plan(hours(), M, [], 20.5)
+    hw = hours()
+    for h in hw[:12]:
+        h.loss, h.wind = 1.2, 11.0
+    p1 = make_plan(hw, M, [], 20.5)
+    assert abs((p1.demand_kwh - p0.demand_kwh) - 12 * 0.2 * 90 * (20.5 - 3.0) / 1000) < 0.02
+    assert p1.hours[0]["loss"] == 1.2 and p1.hours[0]["wind"] == 11.0 and "loss" not in p1.hours[12]
+    assert "loss" not in p0.hours[0] and "wind" not in p0.hours[0]
+    r = PlanRoom(name="a", t_now=20.0, t_min=18.0, heat_now=0.1, heat_delayed=0.1, cool_per_hk=0.01)
+    calm = simulate_rooms([r], hours(6), [0.0] * 6)["a"][-1]
+    hw6 = hours(6)
+    for h in hw6:
+        h.loss = 1.5
+    windy = simulate_rooms([r], hw6, [0.0] * 6)["a"][-1]
+    assert windy < calm
+    d = plan_input_dump(hw, M, [], 20.5)
+    assert d["hours"][0]["loss"] == 1.2 and "loss" not in d["hours"][12]
+    assert plan_from_dump(d).demand_kwh == p1.demand_kwh
+
