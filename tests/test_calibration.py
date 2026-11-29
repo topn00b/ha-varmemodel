@@ -676,3 +676,33 @@ def test_room_model_separates_air_unit_running_from_free_heat() -> None:
     assert vo["off"]["n"] >= 8 and vn["off"]["n"] == vo["off"]["n"]
     assert vo["off"]["bias"] < -0.2 and abs(vn["off"]["bias"]) < 0.1  # uden leddet: rummet falder mere end ventet i pauserne
 
+
+def test_room_model_learns_its_own_wind() -> None:
+    """Rummets vind (0.43.0): rummet køler 8 % mere pr. m/s over snittet. Med vind i mindst halvdelen af de brugbare blokke
+    lærer modellen den ekstra afkøling pr. m/s; værdien er afkølingen ved snitvinden; afprøvningen bliver bedre; uden vinddata
+    er der intet vindled. ``wind_terms`` bruger kun et sikkert led."""
+    from dataclasses import replace
+
+    from custom_components.varmemodel.calibration import RoomHour, fit_room, validate_room, wind_terms
+
+    rnd = random.Random(41)
+    t, hours = 20.5, []
+    for i in range(24 * 40):
+        t_out = 3 + 3 * math.sin(i / 60)
+        wind = 4 + 3.5 * math.sin(i / 17) + 1.5 * math.sin(i / 5)
+        q = 4.0 if (i % 24) < 8 else 0.0
+        t = t + 0.03 * q + 0.01 * (1 + 0.08 * (wind - 4)) * (t_out - t) + rnd.gauss(0, 0.005)
+        hours.append(RoomHour(ts=i * 3600, t_room=t, t_out=t_out, q=q, wind=wind))
+    f = fit_room(hours)
+    ex = f.extra
+    assert abs(ex["wind_k_per_ms"] - 0.01 * 0.08 * 20) < 0.004 and abs(ex["wind_mean_ms"] - 4.0) < 0.3
+    assert abs(f.value - 0.2) < 0.02  # afkølingen ved snitvinden (0,01 × 20)
+    wk, wm = wind_terms(ex)
+    assert abs(wk - 0.01 * 0.08) < 0.0002 and wm == ex["wind_mean_ms"]
+    v_with = validate_room(hours, f)
+    v_without = validate_room(hours, replace(f, extra={**ex, "wind_k_per_ms": None}))
+    assert v_with["rmse"] < v_without["rmse"]
+    nowind = fit_room([replace(h, wind=None) for h in hours])
+    assert nowind.extra["wind_k_per_ms"] is None and nowind.extra["wind_mean_ms"] is None
+    assert wind_terms({**ex, "wind_se": 0.05}) == (0.0, 0.0) and wind_terms({**ex, "wind_k_per_ms": -0.01}) == (0.0, 0.0)
+

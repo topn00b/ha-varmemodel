@@ -117,7 +117,11 @@ SUN_NOTE_KWH = 0.5
 # kWh el – ellers ender den varme i rummets »gratis varme«, og rummene forudsiges at holde meget bedre, når enheden er slukket
 # (fx i røde perioder). En time tæller som »kørte« med AIR_RUN_KWH kWh el eller mere (delvist under det).
 AIR_RUN_KWH = 0.15
-OFF_MIN_WINDOWS = 8  # så mange 6-timers vinduer uden varme skal der være, før afprøvningen uden varme vises
+OFF_MIN_WINDOWS = 8  # så mange 4-timers vinduer uden varme skal der være, før afprøvningen uden varme vises
+# Rummets egen vindfølsomhed (0.43.0): ekstra afkøling (°C/t ved 20 K) pr. m/s – bruges i planen, når den er positiv, højst
+# WIND_ROOM_MAX og mindst WIND_ROOM_MIN_T gange usikkerheden
+WIND_ROOM_MAX = 0.15
+WIND_ROOM_MIN_T = 2.0
 # Historik (0.42.0): gulvkredsens flow, nætterne og før/efter for ændringerne i kalenderen regnes over så mange døgn
 HISTORY_DAYS = 21
 # En sådan time er delvist fri for vandbårne kilder, når de blokerede kvarterer ligger samlet i den ene ende og mindst så

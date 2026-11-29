@@ -469,6 +469,8 @@ class RoomSensor(RoomEntity, SensorEntity):
             "uden_varme_præcision_4_timer": e.get("validated_off_6h_k"),
             "uden_varme_skævhed_4_timer": e.get("validated_off_bias_6h_k"),
             "uden_varme_vinduer": e.get("validated_off_windows"),
+            # Rummets egen vind (0.43.0): ekstra afkøling (°C/t ved 20 K) pr. m/s vind over/under snitvinden
+            "vind_afkøling_pr_ms": e.get("wind_k_per_ms"), "vind_usikkerhed": e.get("wind_se"), "vind_snit_ms": e.get("wind_mean_ms"),
             "forklaringsgrad": r.get("r2"),
             "blokke": r.get("n"),
             "udeladt_udluftning": e.get("aired_blocks_skipped"),

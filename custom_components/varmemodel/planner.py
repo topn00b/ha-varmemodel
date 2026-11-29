@@ -64,6 +64,10 @@ class PlanRoom:
     sun_per_h: float = 0.0  # °C pr. time med klar sol (rummets lærte sol-led, 0.41.0); 0 = solen ligger i den gratis varme
     sun_mean: float = 0.0  # kalibreringens gennemsnitlige sol pr. time – bruges, når timen ikke har sol i vejrudsigten
     run_per_h: float = 0.0  # °C pr. time, rummets luft-luft-kilde kører (0.43.0) – ud over virkningen pr. kWh el
+    # Rummets egen vind (0.43.0): ekstra afkøling pr. time pr. grad pr. m/s over/under rummets snitvind. Med den bruges ikke
+    # husets fælles vindfaktor (``loss``) for rummet – rummet har sin egen
+    wind_k: float = 0.0
+    wind_mean: float = 0.0
 
 
 @dataclass
@@ -249,7 +253,8 @@ def simulate_rooms(rooms: list[PlanRoom], hours: list[PlanHour], q: list[float],
             else:
                 qe = q[i]
             q_delay = given[r.name][i - 6] if i >= 6 else past[i]
-            t = (t + r.heat_now * qe + r.heat_delayed * q_delay + r.cool_per_hk * h.loss * (h.t_out - t) + r.free_per_h
+            ck = (r.cool_per_hk + r.wind_k * ((h.wind if h.wind is not None else r.wind_mean) - r.wind_mean)) if r.wind_k else r.cool_per_hk * h.loss
+            t = (t + r.heat_now * qe + r.heat_delayed * q_delay + ck * (h.t_out - t) + r.free_per_h
                  + r.sun_per_h * (h.sun if h.sun is not None else r.sun_mean)
                  + (r.run_per_h * min(1.0, max(qe, 0.0) / AIR_RUN_KWH) if r.run_per_h else 0.0)
                  + sum(k * (tn - t) for k, tn in r.neighbours))

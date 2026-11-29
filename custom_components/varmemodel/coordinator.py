@@ -52,6 +52,7 @@ from .calibration import (
     steady_slots,
     sun_factor,
     sun_terms,
+    wind_terms,
     validate_room,
 )
 from .dhw import DhwHour, TankModel, learn_tank, plan_dhw, run_pause
@@ -1456,7 +1457,9 @@ class VarmemodelCoordinator:
                 or set((pe.get("neighbours") or {})) != set((f.extra.get("neighbours") or {}))
                 # luft-luft-kildens kører-led (0.43.0) kommer til eller forsvinder: også en ny opbygning
                 or any(("run" in ((pe.get("sources") or {}).get(k) or {})) != ("run" in (v or {}))
-                       for k, v in (f.extra.get("sources") or {}).items()))
+                       for k, v in (f.extra.get("sources") or {}).items())
+                # rummets eget vindled (0.43.0) kommer til eller forsvinder
+                or (pe.get("wind_k_per_ms") is None) != (f.extra.get("wind_k_per_ms") is None))
             if new_shape:
                 value, note = f.value, "ny model (ny regnemetode, varmekilder eller naboer ændret)"
             else:
@@ -1687,7 +1690,7 @@ class VarmemodelCoordinator:
                 rt = self._room_t.get(h.ts) or {}
                 nb = {self._label(n): rt.get(n) for n in room.get("neighbours") or []}
                 rh.append(RoomHour(ts=h.ts, t_room=rt.get(eid), t_out=h.t_out, sun=sun_factor(h),
-                                   aired=eid in (c.get("air") or []), inputs=inputs, neighbours=nb or None))
+                                   aired=eid in (c.get("air") or []), inputs=inputs, neighbours=nb or None, wind=c.get("ws")))
             out[eid] = fit_room(rh, run_keys={x.name for x in self.sources.values() if x.kind != SOURCE_HYDRONIC})
             if keep is not None:
                 keep[eid] = rh
@@ -1788,10 +1791,11 @@ class VarmemodelCoordinator:
             blind_h = (time.time() - float(est["since"])) / 3600
             margin = max(margin, min(EST_MARGIN_MAX, margin + acc * max(0.0, blind_h / 6 - 1)))
         sun_k, sun_mean, sun_free = self.room_sun(ex)
+        wind_k, wind_mean = wind_terms(ex)
         return PlanRoom(
             name=r["name"] or r["key"], t_now=t_room, t_min=t_min,
             heat_now=float(src.get("now") or 0.0), heat_delayed=float(src.get("delayed") or 0.0),
-            run_per_h=float(src.get("run") or 0.0),
+            run_per_h=float(src.get("run") or 0.0), wind_k=wind_k, wind_mean=wind_mean,
             cool_per_hk=float(fitd["value"]) / 20, free_per_h=float(ex.get("free_heat_k_per_day") or 0.0) / 24 + sun_free,
             sun_per_h=sun_k, sun_mean=sun_mean,
             margin=margin, accuracy=acc, neighbours=nbs, held=held, estimated=est is not None,
@@ -2095,6 +2099,9 @@ class VarmemodelCoordinator:
         """Vinden ind i planens timer: varmetabets faktor pr. time ud fra vejrudsigtens vind og husets lærte vindeffekt
         (1 ved kalibreringens middelvind). Uden et brugbart vindtal eller uden vind i udsigten er alt som før."""
         wm = self.wind_model()
+        for h in hours:
+            # Vejrudsigtens vind i alle timer: rum med deres egen vindfølsomhed bruger den, også uden husets vindtal (0.43.0)
+            h.wind = fw.get(h.ts)
         if not wm.get("brugt"):
             return wm
         lo, hi = WIND_LOSS_RANGE

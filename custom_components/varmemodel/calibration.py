@@ -26,7 +26,7 @@ from math import sqrt
 from statistics import median
 from typing import Any
 
-from .const import AIR_RUN_KWH, OFF_MIN_WINDOWS, SUN_MIN_T, SUN_ROOM_MAX
+from .const import AIR_RUN_KWH, OFF_MIN_WINDOWS, SUN_MIN_T, SUN_ROOM_MAX, WIND_ROOM_MAX, WIND_ROOM_MIN_T
 
 
 DEFAULT_GROUND = 9.0  # jordtemperatur i ca. 1–2 m dybde, °C
@@ -1099,6 +1099,7 @@ class RoomHour:
     aired: bool = False  # udluftning markeret i denne time
     inputs: dict[str, float | None] | None = None  # kWh pr. varmekilde (varme eller el)
     neighbours: dict[str, float | None] | None = None  # temperatur i nabozoner (fx kælder, trappeopgang)
+    wind: float | None = None  # vind, m/s (middel i timen) – til rummets egen vindfølsomhed (0.43.0)
 
 
 def _inp(h: RoomHour, k: str) -> float | None:
@@ -1157,14 +1158,17 @@ def fit_room(hours: list[RoomHour], block: int = 6, step: int = 3, min_blocks: i
     nsparse = sorted((k for k in nkeys if k not in ndense and ncover[k] > 0), key=lambda k: -ncover[k])
 
     def fit(use: list[str], nuse: list[str]) -> dict[str, Any] | None:
-        rows, y, touts = [], [], []
-        for cur, prev in cands:
-            if any(_inp(h, k) is None for k in use for h in cur + prev):
-                continue
-            # Med sol i modellen tæller kun blokke med vejrdata – en time uden data er ikke »ingen sol« (0.41.0)
-            if use_sun and any(h.sun is None for h in cur):
-                continue
-            if any((h.neighbours or {}).get(k) is None for k in nuse for h in cur):
+        rows, y, touts, blocks = [], [], [], []
+        elig = [(cur, prev) for cur, prev in cands
+                if not any(_inp(h, k) is None for k in use for h in cur + prev)
+                # Med sol i modellen tæller kun blokke med vejrdata – en time uden data er ikke »ingen sol« (0.41.0)
+                and not (use_sun and any(h.sun is None for h in cur))
+                and not any((h.neighbours or {}).get(k) is None for k in nuse for h in cur)]
+        # Rummets egen vindfølsomhed (0.43.0), når vinden er kendt i mindst halvdelen af de brugbare blokke (og mindst min_blocks)
+        nwind = sum(1 for cur, _ in elig if all(h.wind is not None for h in cur))
+        use_wind = nwind >= max(min_blocks, 0.5 * len(elig))
+        for cur, prev in elig:
+            if use_wind and any(h.wind is None for h in cur):
                 continue
             r: list[float] = []
             for k in use:
@@ -1177,7 +1181,10 @@ def fit_room(hours: list[RoomHour], block: int = 6, step: int = 3, min_blocks: i
             for k in use:
                 if k in run_keys:
                     r.append(sum(run_frac(_inp(h, k)) for h in cur))
+            if use_wind:
+                r.append(sum(h.wind * (h.t_out - cur[0].t_room) for h in cur))  # ekstra afkøling pr. m/s – står sidst
             rows.append(r)
+            blocks.append(cur)
             # Ændringen over de samme 6 timer, som tilførslen er summeret over (fra timen før blokken til dens sidste time).
             # Før 0.10.0 dækkede ændringen kun 5 timer, så alle rum blev forudsagt ca. 17 % for langsomt.
             y.append(cur[-1].t_room - prev[-1].t_room)
@@ -1200,8 +1207,12 @@ def fit_room(hours: list[RoomHour], block: int = 6, step: int = 3, min_blocks: i
         r2, rmse = _r2_rmse(y2, pred)
         sc = 2 * len(use) + 2  # solens søjle: efter kilderne, afkølingen og den gratis varme
         sun_mean = sum(r[sc] for r in rows2) / (len(rows2) * block) if use_sun and rows2 else None
+        wind_mean = None
+        if use_wind:
+            kept = [blocks[k] for k in keep]
+            wind_mean = sum(h.wind for cur in kept for h in cur) / (len(kept) * block) if kept else None
         return {"use": use, "nuse": nuse, "beta": beta, "se": se, "n": len(rows2), "r2": r2, "rmse": rmse, "outliers": len(rows) - len(keep),
-                "touts": touts, "sun_mean": sun_mean, "rk": [k for k in use if k in run_keys]}
+                "touts": touts, "sun_mean": sun_mean, "rk": [k for k in use if k in run_keys], "wind": use_wind, "wind_mean": wind_mean}
 
     best = fit(dense, ndense) if dense else None
     added: list[str] = []
@@ -1241,7 +1252,12 @@ def fit_room(hours: list[RoomHour], block: int = 6, step: int = 3, min_blocks: i
     nb0 = n_src + 2 + (1 if use_sun else 0)
     neighbours = {k: {"per_h_k": round(beta[nb0 + i], 4), "se": round(se[nb0 + i], 4),
                       "k_per_hour_at_5k": round(beta[nb0 + i] * 5, 3)} for i, k in enumerate(nuse)}
-    if b <= 0:
+    # Rummets vind (0.43.0): b er afkølingen i stille vejr, bw det ekstra pr. m/s; værdien er afkølingen ved blokkenes snitvind
+    bw = beta[-1] if best.get("wind") else None
+    se_w = se[-1] if best.get("wind") else None
+    wm = best.get("wind_mean")
+    b_eff = b + (bw * wm if bw is not None and wm is not None else 0.0)
+    if b_eff <= 0:
         return Fit(None, best["n"], best["r2"], rmse, lo, hi, note="rummet falder ikke med kulden – for lidt data", extra=base_extra)
     per_source = {k: {"now": round(beta[2 * i], 4), "delayed": round(beta[2 * i + 1], 4),
                       "total": round(beta[2 * i] + beta[2 * i + 1], 4), "se_now": round(se[2 * i], 4)} for i, k in enumerate(use)}
@@ -1251,8 +1267,8 @@ def fit_room(hours: list[RoomHour], block: int = 6, step: int = 3, min_blocks: i
         per_source[k]["se_run"] = round(se[nr0 + i], 4)
     first = per_source[use[0]]
     return Fit(
-        round(b * 20, 3), best["n"], best["r2"], rmse and round(rmse, 2), lo, hi, "fit",
-        {"time_constant_h": round(1 / b, 0),
+        round(b_eff * 20, 3), best["n"], best["r2"], rmse and round(rmse, 2), lo, hi, "fit",
+        {"time_constant_h": round(1 / b_eff, 0),
          "heat_now_k_per_kwh": first["now"], "heat_delayed_k_per_kwh": first["delayed"],
          "sources": per_source,
          "sources_added_recent": added or None,
@@ -1261,6 +1277,9 @@ def fit_room(hours: list[RoomHour], block: int = 6, step: int = 3, min_blocks: i
          "sun_k_per_clear_hour": None if s is None else round(s, 3),
          "sun_se": None if s is None else round(se[n_src + 2], 4),
          "sun_mean_per_hour": None if best.get("sun_mean") is None else round(best["sun_mean"], 3),
+         # ekstra afkøling (°C/t ved 20 K) pr. m/s vind over/under snittet, dens usikkerhed og snitvinden
+         "wind_k_per_ms": None if bw is None else round(bw * 20, 4), "wind_se": None if se_w is None else round(se_w * 20, 4),
+         "wind_mean_ms": None if wm is None or bw is None else round(wm, 2),
          "accuracy_6h_k": rmse and round(rmse, 2),
          "aired_blocks_skipped": aired_blocks, "outliers_skipped": best["outliers"], "sources_too_little_data": skipped or None,
          "value_is": "°C pr. time rummet falder ved 20 graders forskel mellem inde og ude"},
@@ -1312,6 +1331,21 @@ def sun_terms(ex: dict[str, Any]) -> tuple[float, float, float]:
     return 0.0, 0.0, sk * mean
 
 
+def wind_terms(ex: dict[str, Any]) -> tuple[float, float]:
+    """Et rums vind, som planen bruger den (0.43.0): (ekstra afkøling pr. time pr. grad pr. m/s, rummets snitvind). Kun et sikkert
+    vindled (positivt, højst WIND_ROOM_MAX °C/t ved 20 K pr. m/s, mindst WIND_ROOM_MIN_T gange usikkerheden) – ellers (0, 0):
+    rummets afkøling er allerede afkølingen ved snitvinden."""
+    def num(v: Any) -> float | None:
+        try:
+            return float(v) if v is not None else None
+        except (TypeError, ValueError):
+            return None
+    w, se, mean = num(ex.get("wind_k_per_ms")), num(ex.get("wind_se")), num(ex.get("wind_mean_ms"))
+    if w is None or mean is None or se is None or not 0 < w <= WIND_ROOM_MAX or w < WIND_ROOM_MIN_T * se:
+        return 0.0, 0.0
+    return w / 20, mean
+
+
 def validate_room(hours: list[RoomHour], fit: Fit, window: int = 6, step: int = 3, min_windows: int = 20,
                   off_window: int = 4) -> dict[str, Any] | None:
     """Rummodellen afprøvet, som planen bruger den: 6 timer frem fra den målte starttemperatur med den målte tilførsel.
@@ -1330,6 +1364,7 @@ def validate_room(hours: list[RoomHour], fit: Fit, window: int = 6, step: int = 
     srcs = {k: (float(v.get("now") or 0.0), float(v.get("delayed") or 0.0)) for k, v in ex["sources"].items()}
     runs = {k: float(v.get("run") or 0.0) for k, v in ex["sources"].items()}
     nbs = {k: float(v.get("per_h_k") or 0.0) for k, v in (ex.get("neighbours") or {}).items()}
+    wk, wmean = wind_terms(ex)
     by = {h.ts: h for h in hours}
 
     def run(t0: int, w: int, need_off: bool) -> float | None:
@@ -1349,7 +1384,8 @@ def validate_room(hours: list[RoomHour], fit: Fit, window: int = 6, step: int = 
                 return None
             if need_off and any(max(a, 0.0) > 0.02 for a, _b in qs):
                 return None
-            t = (t + sum(an * max(a, 0.0) + ad * max(b, 0.0) for (an, ad), (a, b) in zip(srcs.values(), qs)) + cool * (h.t_out - t) + free
+            ck = cool + (wk * ((h.wind if h.wind is not None else wmean) - wmean) if wk else 0.0)
+            t = (t + sum(an * max(a, 0.0) + ad * max(b, 0.0) for (an, ad), (a, b) in zip(srcs.values(), qs)) + ck * (h.t_out - t) + free
                  + sun_k * (h.sun if h.sun is not None else sun_mean)
                  + sum(runs[s] * run_frac(a) for s, (a, _b) in zip(srcs, qs))
                  + sum(kk * (x - t) for kk, x in zip(nbs.values(), tn)))

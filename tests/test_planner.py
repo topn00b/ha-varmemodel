@@ -822,3 +822,27 @@ def test_air_unit_running_term_in_rooms() -> None:
     half = simulate_rooms([r], hs[:1], [0.075])["a"][0]  # halvdelen af AIR_RUN_KWH: halvt kører-led
     assert abs(half - (20.0 + 0.2 * 0.075 + 0.075)) < 1e-9
 
+
+def test_room_wind_in_simulation() -> None:
+    """Rummets egen vind (0.43.0): blæsende timer køler mere end snitvinden, stille timer mindre; husets fælles vindfaktor
+    (loss) bruges ikke for et rum med sit eget vindled – kun for de andre."""
+    from custom_components.varmemodel.planner import simulate_rooms
+
+    base = dict(name="a", t_now=20.0, t_min=18.0, heat_now=0.0, heat_delayed=0.0, cool_per_hk=0.02)
+    r = PlanRoom(**base, wind_k=0.002, wind_mean=4.0)
+    plain = PlanRoom(**{**base, "name": "b"})
+    hs = hours(3)
+    for h in hs:
+        h.wind, h.loss = 9.0, 1.2
+    out = simulate_rooms([r, plain], hs, [0.0] * 3)
+    t_mean = simulate_rooms([PlanRoom(**base, wind_k=0.002, wind_mean=4.0)], hours(3), [0.0] * 3)["a"][-1]  # ingen vind: snittet
+    assert out["a"][-1] < t_mean  # 9 m/s køler mere end snitvinden
+    x = 20.0
+    for _ in range(3):
+        x = x + (0.02 + 0.002 * 5) * (3.0 - x)
+    assert abs(out["a"][-1] - round(x, 2)) < 0.011  # loss 1,2 er ikke brugt for rummet med eget vindled
+    y = 20.0
+    for _ in range(3):
+        y = y + 0.02 * 1.2 * (3.0 - y)
+    assert abs(out["b"][-1] - round(y, 2)) < 0.011  # rummet uden: husets faktor
+
