@@ -4057,3 +4057,43 @@ async def test_air_rooms_heat_calls_and_normal_use(ha: HomeAssistant) -> None:
     day_of = lambda ts: dt_util.as_local(dt_util.utc_from_timestamp(ts)).date().isoformat()  # noqa: E731
     n = c._el_normal(s, hours, day_of, today)  # noqa: SLF001
     assert n["planlagt"] == 6.0 and n["normalt"] == 5.4 and n["afvigelse_pct"] == 67 and n["normalt_af_døgn"] == 14
+
+
+async def test_air_ladder_by_data_chooses_powerful_on_a_lower_setpoint(ha: HomeAssistant) -> None:
+    """0.50.0 (brugeren 30/11-2026: »modellen må gennemskue om powerful og lavere setpunkt er bedre end højere setpunkt og
+    high«): med lært forbrug og virkning på alle trin og blæsernes målte varme i rummet sorteres stigen efter data. High når
+    næsten ikke rummet (0,06 °C pr. kWh el), powerful gør (0,7): fra High på 20,5 °C går stigen til powerful på 19,5 °C –
+    ikke til High på en højere temperatur – og planens trin er powerful. Mid på de højere temperaturer er fravalgt."""
+    from types import SimpleNamespace
+
+    from custom_components.varmemodel.air_control import UP_EVERY
+    from custom_components.varmemodel.planner import PlanRoom
+
+    c, s, air = await _air_ref_entry(ha)
+    attrs = {**LL_ATTRS, "preset_modes": ["none", "powerful"]}
+    ha.states.async_set("climate.ll", "off", {**attrs, "current_temperature": 21.0, "temperature": 20, "fan_mode": "Mid"})
+    c.settings[f"{air}.air_fan_day"] = c.settings[f"{air}.air_fan_night"] = "powerful"
+    p = SimpleNamespace(hours=[{"blocked": False, "t_out": 2.0, "el_kw": None} for _ in range(6)], rooms={"Loft": [19.0] * 6})
+    cold = [PlanRoom("Loft", 19.0, 19.5, 0.7, 0.0, 0.02, margin=0.3, t_max=22.5)]
+    t = time.time()
+    c._air_step(s, "climate.ll", p, cold, True, False, t)  # noqa: SLF001
+    a = c.air[air]
+    assert a["view"]["efter_data"] is None and len(a["view"]["trin_liste"]) == 12  # uden målinger: den faste stige
+    ws = {"Mid": (300, 350, 400, 450), "High": (320, 380, 430, 480), "powerful": (600, 620, 650, 700)}
+    a["w"] = {f"{f} +{lv:.1f}": w for f, row in ws.items() for lv, w in zip((-1.5, -0.5, 0.5, 1.5), row)}
+    a["eff"] = {k: [3.0, 10.0, 10] for k in a["w"]}
+    a["room_eff"] = {"Mid": {"Loft": [0.5, 10.0, 10]}, "High": {"Loft": [0.6, 10.0, 10]}, "powerful": {"Loft": [7.0, 10.0, 10]}}
+    a.update(rung="High +-0.5", changed=t, on=True)
+    d = c._air_step(s, "climate.ll", p, cold, True, False, t + UP_EVERY)  # noqa: SLF001
+    v = a["view"]
+    assert (d["preset"], d["setpoint"]) == ("powerful", 19.5) and a["rung"] == "powerful +-1.5"
+    assert v["efter_data"] == {"rum": {"Loft": 1.0}, "trin_i_alt": 12, "fravalgt": 3}
+    assert [(x["blæser"], x["setpunkt"]) for x in v["trin_liste"]][:5] == [("Mid", 19.5), ("High", 19.5), ("High", 20.5), ("High", 21.5),
+                                                                          ("High", 22.5)]
+    assert "powerful på 19,5 °C" in v["grund"] and all("varme_c_t" in x for x in v["trin_liste"])
+    # Planens el (450 W) svarer til varme, kun powerful giver rummet: planens trin er powerful på laveste temperatur
+    p2 = SimpleNamespace(hours=[{"blocked": False, "t_out": 2.0, "el_kw": 0.45} for _ in range(6)], rooms={"Loft": [19.8] * 6})
+    ok = [PlanRoom("Loft", 19.8, 19.5, 0.7, 0.0, 0.02, margin=0.3, t_max=22.5)]
+    c._air_step(s, "climate.ll", p2, ok, True, False, t + 2 * UP_EVERY)  # noqa: SLF001
+    v = a["view"]
+    assert v["trin_liste"][v["mål_trin"]]["blæser"] == "powerful" and v["trin_liste"][v["mål_trin"]]["setpunkt"] == 19.5

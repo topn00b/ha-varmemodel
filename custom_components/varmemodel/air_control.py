@@ -271,6 +271,93 @@ def efficient_step(ladder_w: list[float | None], ladder_eff: list[float | None],
     return min(ok)[1] if ok else max(known, key=lambda x: x[1] * x[2])[0]
 
 
+# Stigen efter data (0.50.0 – brugeren 30/11-2026: »modellen må gennemskue om powerful og lavere setpunkt er bedre end
+# højere setpunkt og high«): trinene sorteres efter den varme, de giver de rum, der mangler den. Blæsernes lærte varme pr.
+# rum (``room_eff``) viser, hvilken blæser der når et fjernt rum; trinets lærte forbrug viser, hvad det koster.
+NEED_TIE_K = 0.1  # er intet rum under målet, deler rummene inden for følernes opløsning af det koldeste vægten
+
+
+def need_weights(margins: dict[str, float]) -> dict[str, float]:
+    """Hvor meget hvert rum vejer, når trinenes varme sammenlignes: rummene under målet efter hvor meget de mangler; er intet
+    rum under, det rum, der er tættest på (vægten deles inden for ``NEED_TIE_K``)."""
+    if not margins:
+        return {}
+    under = {r: -m for r, m in margins.items() if m < 0}
+    if under:
+        tot = sum(under.values())
+        return {r: v / tot for r, v in under.items()}
+    lo = min(margins.values())
+    near = [r for r, m in margins.items() if m <= lo + NEED_TIE_K + 1e-9]
+    return {r: 1 / len(near) for r in near}
+
+
+def fan_room_eff(room_eff: dict[str, dict[str, list[float]]], fan: str, room: str) -> float | None:
+    """Blæserens lærte varme i rummet (°C pr. kWh el) – None før ``EFF_MIN_N`` kvarterer."""
+    v = (room_eff.get(fan) or {}).get(room)
+    return v[0] / v[1] if v and v[2] >= EFF_MIN_N and v[1] > 0 else None
+
+
+def useful_heat(w: float | None, eff: float | None, fan: str, room_eff: dict[str, dict[str, list[float]]],
+                weights: dict[str, float]) -> float | None:
+    """Den varme (°C pr. time), trinnet giver de rum, der mangler den: trinnets el (kWh el/t) × varmen i hvert rum pr. kWh el.
+    For et rum, blæseren er målt i, bruges blæserens egen varme dér; ellers trinnets virkning (snit af rummene). Et rum, der
+    blev koldere end ventet (negativ virkning), får 0. None uden lært forbrug eller virkning."""
+    if w is None or w <= 0 or not weights:
+        return None
+    tot = 0.0
+    for r, wt in weights.items():
+        e = fan_room_eff(room_eff, fan, r)
+        if e is None:
+            e = eff
+        if e is None:
+            return None
+        tot += wt * max(0.0, e)
+    return w / 1000 * tot
+
+
+def useful_ladder(ws: list[float], heat: list[float]) -> list[int]:
+    """Trinene (indeks) i stigens rækkefølge efter data: stigende varme til de rum, der mangler den (ved lige varme lavest
+    forbrug) – uden de trin, et andet trin slår på både forbrug og varme (mere el for mindre varme dér)."""
+    idx = sorted(range(len(ws)), key=lambda k: (heat[k], ws[k]))
+    return [k for k in idx
+            if not any(j != k and ws[j] <= ws[k] and heat[j] >= heat[k] and (ws[j] < ws[k] or heat[j] > heat[k]) for j in idx)]
+
+
+def useful_target(ws: list[float], heat: list[float], target_w: float | None) -> int | None:
+    """Planens trin på stigen efter data: planens el × trinenes gennemsnitlige varme pr. kWh el er den varme, planen regner
+    med; det laveste trin, der giver den, vælges (ellers det øverste). Et trin, der når de rigtige rum, klarer det for mindre
+    el."""
+    if target_w is None or not heat:
+        return None
+    if target_w <= 0:
+        return 0
+    per = [h / (w / 1000) for w, h in zip(ws, heat) if w > 0]
+    if not per:
+        return None
+    need = target_w / 1000 * sum(per) / len(per)
+    return next((k for k, h in enumerate(heat) if h >= need - 1e-9), len(heat) - 1)
+
+
+def steepest_up(ws: list[float], heat: list[float], cur: int) -> int | None:
+    """Op fra ``cur``, når et rum mangler varme: det trin, der giver det mest ekstra varme pr. ekstra watt – så springes trin
+    over, der næsten ikke giver rummet mere (fx en højere temperatur på en blæser, der ikke når derhen)."""
+    best, slope = None, 0.0
+    for j in range(cur + 1, len(heat)):
+        dh = heat[j] - heat[cur]
+        if dh <= 1e-9:
+            continue
+        s_ = dh / max(ws[j] - ws[cur], 1.0)
+        if best is None or s_ > slope + 1e-12:
+            best, slope = j, s_
+    return best
+
+
+def best_ratio(ws: list[float], heat: list[float]) -> int | None:
+    """Trinnet med mest varme til de rum, der mangler den, pr. kWh el (ved lige: lavest forbrug)."""
+    cand = [(round(heat[k] / (ws[k] / 1000), 4), -ws[k], k) for k in range(len(heat)) if ws[k] > 0]
+    return max(cand)[2] if cand else None
+
+
 def power_defrosts(points: list[tuple[float, float]], run_w: float, off_w: float | None = None) -> list[tuple[float, float, float]]:
     """Afrimninger for en luft-luft-varmepumpe uden afrimningsføler, læst af el-effekten: (start, slut, laveste W).
 

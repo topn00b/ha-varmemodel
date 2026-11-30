@@ -27,6 +27,7 @@ from .air_control import (
     POWERFUL,
     W_SETTLE,
     band,
+    best_ratio,
     build_ladder,
     choose_step,
     down_from,
@@ -35,16 +36,22 @@ from .air_control import (
     eff_update,
     efficient_step,
     fan_options,
+    fan_room_eff,
     is_night,
     learn_w,
     locate,
+    need_weights,
     power_defrosts,
     preload_per_room,
     room_gain,
     split_label,
+    steepest_up,
     target_step,
     top_of,
     up_from,
+    useful_heat,
+    useful_ladder,
+    useful_target,
     w_lookup,
 )
 from .command import Command, step
@@ -500,17 +507,48 @@ class AirControl:
         # Virkningen læres pr. ventilations-tilstand: ventilationen ændrer, hvor meget af varmen rummene får
         el_ = [eff_lookup(eff_l, *fo(x), vkey, b, own) for x in ladder]
         le = [v for v, _src, _n in el_]
-        # Mest varme pr. kWh el, når trinenes virkning er lært (egne eller delte målinger – et skøn mellem to setpunkter er
-        # for løst til at vælge mellem trin på); ellers laveste trin, hvis forbrug dækker planens el
-        real = [k for k in range(len(ladder)) if wl[k][1] in ("trin", "delt") and el_[k][1] in ("trin", "delt")]
-        tgt = efficient_step([lw[k] if k in real else None for k in range(len(ladder))],
-                             [le[k] if k in real else None for k in range(len(ladder))], el_now * 1000 if el_now else None)
-        if tgt is None:
-            tgt = target_step(lw, el_now * 1000 if el_now else None)
-        if tgt is not None and ladder[tgt].preset == POWERFUL:
-            # planens mål er aldrig powerful (det larmer – det bruges kun på vej op, når et rum er under gulvet): højeste
-            # blæser på samme temperatur
-            tgt = max(0, tgt - 1)
+        # Lært virkning pr. trin (kW el, °C pr. kWh el) til planen – alle trin (kun egne eller delte tal: et skøn mellem to
+        # setpunkter er ikke en måling)
+        eff_pts = sorted({(round(lw[k] / 1000, 3), round(le[k], 4)) for k in range(min(len(lw), len(le)))
+                          if lw[k] and le[k] and wl[k][1] != "skøn" and el_[k][1] != "skøn"})
+        # Stigen efter data (0.50.0 – brugeren 30/11-2026: »modellen må gennemskue om powerful og lavere setpunkt er bedre end
+        # højere setpunkt og high«): er forbrug og virkning lært på alle trin, og er mindst to blæsere målt i de rum, der
+        # mangler varme, sorteres trinene efter den varme, de giver dé rum pr. time (blæserens målte varme i rummet × trinets
+        # el). Trin, et andet slår på både forbrug og varme, udgår. Så går stigen op og ned i den rækkefølge, og planens trin er
+        # det billigste, der giver planens varme – også powerful, når data siger, at det når et fjernt rum bedst. Ellers den
+        # faste stige: blæseren op før temperaturen, powerful kun på vej op
+        room_eff = a.get("room_eff") or {}
+        weights = need_weights(margins)
+        fan_of = [x.preset or x.fan or "" for x in ladder]
+        heat = [useful_heat(lw[k], le[k], fan_of[k], room_eff, weights) for k in range(len(ladder))]
+        fans_known = {f for f in set(fan_of) if weights and all(fan_room_eff(room_eff, f, r) is not None for r in weights)}
+        by_data = (len(fans_known) >= 2 and all(h is not None for h in heat)
+                   and all(wl[k][1] in ("trin", "delt") for k in range(len(ladder))))
+        n_all = len(ladder)
+        if by_data:
+            keep = useful_ladder([float(lw[k] or 0.0) for k in range(n_all)], [float(heat[k] or 0.0) for k in range(n_all)])
+            ladder, wl, lw = [ladder[k] for k in keep], [wl[k] for k in keep], [lw[k] for k in keep]
+            el_, le, heat = [el_[k] for k in keep], [le[k] for k in keep], [heat[k] for k in keep]
+            names = [label(x) for x in ladder]
+            idx_of = {n_: k for k, n_ in enumerate(names)}
+            rungs = [(x.preset or x.fan or "", level(x.setpoint)) for x in ladder]
+            hw, hh = [float(v or 0.0) for v in lw], [float(v or 0.0) for v in heat]
+            tgt = useful_target(hw, hh, el_now * 1000 if el_now else None)
+            top_at = lambda k: k  # noqa: E731 – rækkefølgen er data: ingen »højeste blæser på temperaturen«
+        else:
+            hw, hh = [], []
+            top_at = lambda k: top_of(ladder, k)  # noqa: E731
+            # Mest varme pr. kWh el, når trinenes virkning er lært (egne eller delte målinger – et skøn mellem to setpunkter
+            # er for løst til at vælge mellem trin på); ellers laveste trin, hvis forbrug dækker planens el
+            real = [k for k in range(len(ladder)) if wl[k][1] in ("trin", "delt") and el_[k][1] in ("trin", "delt")]
+            tgt = efficient_step([lw[k] if k in real else None for k in range(len(ladder))],
+                                 [le[k] if k in real else None for k in range(len(ladder))], el_now * 1000 if el_now else None)
+            if tgt is None:
+                tgt = target_step(lw, el_now * 1000 if el_now else None)
+            if tgt is not None and ladder[tgt].preset == POWERFUL:
+                # planens mål er aldrig powerful på den faste stige (det bruges kun på vej op, når et rum er under gulvet):
+                # højeste blæser på samme temperatur
+                tgt = max(0, tgt - 1)
         boost = self.air_boost_active(s)
         if boost:
             i, changed, down_since, reason = len(ladder) - 1, now, None, "jeg fryser – øverste trin"
@@ -521,7 +559,7 @@ class AirControl:
             if start is None:
                 # uden et lært starttrin: højeste blæser på planens temperatur (ellers på den laveste) – en start
                 # begynder ikke på en lav blæser
-                start = top_of(ladder, tgt if tgt is not None else 0)
+                start = top_at(tgt if tgt is not None else 0)
                 start_free = tgt is None  # intet at gå efter: økonomi og balance begynder på midten
             else:
                 start_free = False
@@ -536,8 +574,7 @@ class AirControl:
                 # Lært virkning pr. trin (kW el, °C pr. kWh el) til planen; med mindst tre lærte trin vælger planen selv
                 # lavere trin og flere timer, og den faste midte bruges ikke
                 # (kun trin med egne eller delte tal – et skøn mellem to setpunkter er ikke en måling)
-                a["eff_curve"] = sorted({(round(lw[k] / 1000, 3), round(le[k], 4)) for k in range(min(len(lw), len(le)))
-                                         if lw[k] and le[k] and wl[k][1] != "skøn" and el_[k][1] != "skøn"})
+                a["eff_curve"] = eff_pts
                 learned = len(a["eff_curve"]) >= 3
                 # (midten er højeste blæser på den midterste temperatur – en start begynder ikke på en lav blæser. Den findes
                 # efter niveau, ikke efter plads: skærer toppen stigen af, er midten stadig samme arbejde for varmepumpen –
@@ -551,7 +588,7 @@ class AirControl:
                 # følge med varmetabet (fx et rum med stort varmetab), så de prøves ikke. På højeste blæser: et rum, der
                 # mangler varme, skal ikke have blæseren sat ned.
                 under = bool(margins) and min(margins.values()) < 0
-                floor_step = min(mid, top_of(ladder, tgt)) if (tgt is not None and under) else None
+                floor_step = min(mid, top_at(tgt)) if (tgt is not None and under) else None
                 start = mid if start_free else min(start, mid)
                 if floor_step is not None:
                     start = max(start, floor_step)
@@ -581,23 +618,37 @@ class AirControl:
                 # økonomi: er alle rum over målet, er planens el-mål ikke en bund – der prøves et trin lavere
                 tgt = None
             if prev is None and margins and all(v < 0 for v in margins.values()):
-                start = top_of(ladder, start if (start_learned and start is not None) else 0)  # (den lærte starttemperatur)
+                if by_data:
+                    # efter data: det trin, der giver rummene mest varme pr. kWh el (aldrig under det lærte starttrin)
+                    start = max(start if (start_learned and start is not None) else 0, best_ratio(hw, hh) or 0)
+                else:
+                    start = top_of(ladder, start if (start_learned and start is not None) else 0)  # (den lærte starttemperatur)
                 if up_every:
-                    a["soft_note"] = "alle rum er under gulvet – starter på højeste blæser"
+                    a["soft_note"] = ("alle rum er under gulvet – starter på det trin, der giver dem mest varme pr. kWh el" if by_data
+                                      else "alle rum er under gulvet – starter på højeste blæser")
             # Et trin, der lige har vist sig ikke at være nok (et rum under gulvet, der ikke steg), prøves ikke igen med det
             # samme: der gås først ned til det, når overskuddet har holdt dobbelt så længe
             ne = find(a.get("not_enough"))
             floor_i = None if ne is None else min(len(ladder) - 1, ne + 1)
             i, changed, down_since, reason = choose_step(prev, n_steps, margins, down_ok,
                                                          now, float(a.get("changed", 0.0)), a.get("down_since"), start, tgt,
-                                                         up_to=up_from(ladder, prev) if prev is not None else None, floor=floor_i,
-                                                         down_to=down_from(ladder, prev) if prev is not None else None,
+                                                         up_to=(None if prev is None else steepest_up(hw, hh, prev) if by_data
+                                                                else up_from(ladder, prev)), floor=floor_i,
+                                                         down_to=(None if prev is None else max(0, prev - 1) if by_data
+                                                                  else down_from(ladder, prev)),
                                                          **({"up_every": up_every, "rising": rising, "min_rise": min_rise, "rise_txt": rise_txt}
                                                             if up_every else {}))
             if not start_learned:
                 reason = reason.replace(" (lært for udetemperaturen)", "")
-            if i is not None and ladder[i].preset == POWERFUL and (not margins or min(margins.values()) >= 0):
-                # powerful kun, mens et rum er under gulvet – ellers højeste blæser på samme temperatur (det larmer)
+            if by_data and prev is not None and i is not None and i != prev:
+                # sig, hvad data valgte: blæser og temperatur, og hvad det giver de rum, der mangler varme
+                x_ = ladder[i]
+                rooms_ = sorted(weights, key=lambda r: -weights[r])
+                reason = (reason.replace("et trin op: næste temperatur på højeste blæser", "et trin op")
+                          + f" → {x_.preset or x_.fan} på {_dk_txt(f'{x_.setpoint:.1f}')} °C: ca. {_dk_txt(f'{hh[i]:.2f}')} °C/t til "
+                          + " og ".join(rooms_[:2]) + f" for {hw[i]:.0f} W")
+            if not by_data and i is not None and ladder[i].preset == POWERFUL and (not margins or min(margins.values()) >= 0):
+                # den faste stige: powerful kun, mens et rum er under gulvet – ellers højeste blæser på samme temperatur
                 i, changed = i - 1, now
                 reason = f"{reason} – ingen rum under gulvet: powerful slås fra"
             if reason.endswith("øverste trin") and sp_max >= top - 1e-6 and base + AIR_SPAN > top + 1e-6:
@@ -699,7 +750,11 @@ class AirControl:
                      "trin_liste": [{"trin": k, "blæser": x.preset or x.fan, "setpunkt": x.setpoint, "niveau": rungs[k][1],
                                      "w": wl[k][0], "w_kilde": wl[k][1],
                                      "grader_pr_kwh_el": None if el_[k][0] is None else round(el_[k][0], 3), "virkning_kilde": el_[k][1],
-                                     "målinger": el_[k][2]} for k, x in enumerate(ladder)],
+                                     "målinger": el_[k][2], **({"varme_c_t": round(hh[k], 3)} if by_data else {})}
+                                    for k, x in enumerate(ladder)],
+                     # stigen efter data (0.50.0): de rum, trinene er sorteret efter (vægt), og hvor mange trin der er fravalgt
+                     "efter_data": ({"rum": {r: round(v, 2) for r, v in weights.items()}, "trin_i_alt": n_all,
+                                     "fravalgt": n_all - len(ladder)} if by_data else None),
                      "rum_pr_blæser": self._room_fan_view(a.get("room_eff") or {}),
                      "ventilation": None if vent is None else ("til" if vent else "fra"),
                      "ventilation_entitet": s.conf.get(CONF_ASSIST), "ventilation_hastighed_entitet": s.conf.get(CONF_ASSIST_SPEED),
@@ -740,7 +795,7 @@ class AirControl:
     @staticmethod
     def _room_fan_view(room_eff: dict[str, dict[str, list[float]]]) -> dict[str, dict[str, Any]] | None:
         """Rummenes varme pr. kWh el for hver blæser (°C pr. kWh el og antal kvarterer) – så det kan ses, om et fjernt rum
-        får del i varmen ved lav blæser. Vises fra første måling; bruges ikke til styring endnu."""
+        får del i varmen ved lav blæser. Vises fra første måling; fra ``EFF_MIN_N`` kvarterer sorterer det stigen (0.50.0)."""
         out = {fan: {room: {"grader_pr_kwh_el": round(v[0] / v[1], 3), "målinger": int(v[2])} for room, v in rooms.items() if v[1] > 0}
                for fan, rooms in room_eff.items()}
         return {k: v for k, v in out.items() if v} or None

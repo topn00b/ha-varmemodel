@@ -318,3 +318,54 @@ def test_build_ladder_with_few_levels() -> None:
     assert [(x.fan, x.setpoint) for x in lad] == [("Low", 20.5), ("High", 20.5), ("Low", 21.5), ("High", 21.5), ("Low", 22.0), ("High", 22.0)]
     # uden få niveauer er alt som før
     assert len(build_ladder(["Low", "Mid", "HighMid", "High"], "High", 20.0, 22.0, 0.5)) == 4 * 5
+
+
+def test_ladder_by_data_prefers_the_fan_that_reaches_the_cold_room() -> None:
+    """0.50.0 (brugeren 30/11-2026: »modellen må gennemskue om powerful og lavere setpunkt er bedre end højere setpunkt og
+    high«): trinene sorteres efter den varme, de giver de rum, der mangler den. Med lærte tal fra 30/11 (det fjerne rum: High
+    0,053, powerful 0,735 °C pr. kWh el) går stigen fra High på 21,0 °C direkte til powerful på 20,5 °C – ikke gennem High
+    på højere temperaturer, der næsten intet giver rummet."""
+    from custom_components.varmemodel.air_control import (
+        best_ratio,
+        need_weights,
+        steepest_up,
+        useful_heat,
+        useful_ladder,
+        useful_target,
+    )
+
+    # Vægte: rum under målet efter hvor meget de mangler; ellers det koldeste (inden for 0,1 °C)
+    nw = need_weights({"A": -0.3, "B": -0.1, "C": 0.4})
+    assert set(nw) == {"A", "B"} and abs(nw["A"] - 0.75) < 1e-9 and abs(nw["B"] - 0.25) < 1e-9
+    assert need_weights({"A": 0.05, "B": 0.1, "C": 0.4}) == {"A": 0.5, "B": 0.5} and need_weights({}) == {}
+    room_eff = {"High": {"Fjern": [0.53, 10.0, 30]}, "powerful": {"Fjern": [7.35, 10.0, 18]}, "HighMid": {"Fjern": [-0.39, 10.0, 11]},
+                "Mid": {"Fjern": [1.0, 10.0, 3]}}  # Mid: for få målinger – trinnets egen virkning bruges
+    w = {"Fjern": 1.0}
+    assert abs(useful_heat(430, 0.567, "High", room_eff, w) - 0.43 * 0.053) < 1e-9
+    assert useful_heat(543, 0.567, "HighMid", room_eff, w) == 0.0  # koldere end ventet: 0, ikke negativ
+    assert abs(useful_heat(500, 0.4, "Mid", room_eff, w) - 0.2) < 1e-9 and useful_heat(None, 0.4, "High", room_eff, w) is None
+    # (blæser, setpunkt, W) som på stigen 30/11
+    rungs = [("HighMid", 20.0, 324), ("High", 20.0, 340), ("powerful", 20.0, 810), ("HighMid", 20.5, 429), ("High", 20.5, 410),
+             ("powerful", 20.5, 617), ("HighMid", 21.0, 543), ("High", 21.0, 430), ("powerful", 21.0, 643), ("High", 21.5, 470)]
+    ws = [float(x[2]) for x in rungs]
+    heat = [useful_heat(x[2], 0.5, x[0], room_eff, w) or 0.0 for x in rungs]
+    keep = useful_ladder(ws, heat)
+    lad = [rungs[k] for k in keep]
+    # HighMid på 20,5 og 21,0 bruger mere el end HighMid på 20,0 for samme (ingen) varme: fravalgt
+    assert ("HighMid", 20.5, 429) not in lad and ("HighMid", 21.0, 543) not in lad and lad[0] == ("HighMid", 20.0, 324)
+    kw, kh = [ws[k] for k in keep], [heat[k] for k in keep]
+    assert all(b >= a for a, b in zip(kh, kh[1:])) and all(b >= a for a, b in zip(kw, kw[1:]))
+    cur = lad.index(("High", 21.0, 430))
+    assert lad[steepest_up(kw, kh, cur)] == ("powerful", 20.5, 617)
+    # Planens el (470 W) svarer til den varme, trinene i snit giver pr. kWh el: billigst med powerful på 20,5 °C
+    assert lad[useful_target(kw, kh, 470)] == ("powerful", 20.5, 617)
+    assert useful_target(kw, kh, 0) == 0 and useful_target(kw, kh, None) is None
+    # Mest varme pr. kWh el: powerful (ved lige: laveste forbrug)
+    assert lad[best_ratio(kw, kh)] == ("powerful", 20.5, 617)
+    # Er det et rum, High når bedre (det nære rum: High 0,70 mod powerful 0,632), vælges High
+    room_eff2 = {"High": {"Naer": [7.0, 10.0, 30]}, "powerful": {"Naer": [6.32, 10.0, 18]}, "HighMid": {"Naer": [2.23, 10.0, 11]}}
+    heat2 = [useful_heat(x[2], 0.5, x[0], room_eff2, {"Naer": 1.0}) or 0.0 for x in rungs]
+    keep2 = useful_ladder(ws, heat2)
+    lad2 = [rungs[k] for k in keep2]
+    assert lad2[useful_target([ws[k] for k in keep2], [heat2[k] for k in keep2], 470)][0] == "High"
+    assert lad2[best_ratio([ws[k] for k in keep2], [heat2[k] for k in keep2])][0] == "High"
