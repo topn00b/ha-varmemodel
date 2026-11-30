@@ -2,7 +2,7 @@
 
 Varmemodel regner din varmepumpes og dit hus' tal ud af dine egne målinger i Home Assistant. Tallene skal erstatte de faste værdier, der ellers sidder i automationer og skabeloner.
 
-Integrationen **styrer ingenting**. Den udgiver tal som sensorer, og hvert tal viser, hvor det kommer fra: hvor mange målinger det bygger på, hvor godt det passer, hvilket udetemperatur-område det er målt i, og hvornår det sidst blev regnet ud.
+Varmemodel lærer huset af dine egne målinger, lægger en plan efter elprisen og – når du slår det til – styrer varmepumperne, varmt vand, rummenes termostater og cirkulationen selv. Alt, der får det til at virke, bor i integrationen; Home Assistant skal kun give den enheder, følere og målepunkter. Hvert tal viser, hvor det kommer fra: hvor mange målinger det bygger på, hvor godt det passer, hvilket udetemperatur-område det er målt i, og hvornår det sidst blev regnet ud.
 
 ## Hvad den regner ud
 
@@ -36,6 +36,23 @@ Hver nat kl. 03:17 regnes alle tal ud igen af de seneste 60 dages timestatistik.
 1. Tilføj `https://github.com/topn00b/ha-varmemodel` som brugerdefineret repository i HACS (kategori *Integration*).
 2. Installér **Varmemodel** og genstart Home Assistant.
 3. Gå til *Indstillinger → Enheder og tjenester → Tilføj integration → Varmemodel*.
+
+## Kom godt i gang
+
+1. **Huset:** vælg udeføleren, vejrudsigten og elprisen (en føler med timepriser eller kvarterspriser i attributterne, gerne inkl. tariffer og afgifter). Vil du have beskeder på telefonen, så vælg dens notify-tjeneste under *Send beskeder til*.
+2. **Varmekilder:** tilføj hver varmepumpe som underpunkt med dens elmåler – og for luft-vand gerne varmemåleren, fremløb/retur, kompressor, afrimning, varmt vand (tankføler, kontakt og mål) og elpatronen, hvis tanken har en. Fordelerens fremløb og retur kan være de rå følere: Varmemodel holder selv den sidste gode værdi, når en føler falder kort ud.
+3. **Rum:** tilføj hvert rum med dets temperaturføler og telestat. Sidder telestaten på samme enhed som rummets termostat, finder Varmemodel termostaten selv.
+4. **Gulve og knapper er Varmemodels egne:** hvert rum får tallet *Gulv*; huset får *Prisloft*, *Rød: ingen varme*, *Ferie*, *Jeg fryser* og *Drift* (auto, varme, off, køling), og varmt vand får *Bad nu*. Har du hjælpere i Home Assistant til det fra en ældre opsætning, overtager knappen **Overtag hjælperne** dem med deres værdier i ét hug.
+5. **Slå styringen til** på kortet, når planen har kørt et par dage: *Varmemodel styrer varmepumpen*, *… fremløb*, *… varmt vand*, *… termostaterne* og for luft-luft *Varmemodel styrer*.
+6. **Vagten:** importér skabelonen `blueprints/automation/varmemodel/guard.yaml` (én automation pr. varmekilde). Den ligger uden for Varmemodel og kører nøddrift, hvis planen går i stå.
+
+**Rød, gul og grøn (0.47.0):** Varmemodel regner selv zonerne af prisen: døgnets billigste tredjedel er grøn, den dyreste tredjedel rød, og alt over prisloftet er rødt (også et enkelt kvarter). Føleren *Priszone* viser zonen og har attributterne `schedule` (`TIMEINDEKS|koder`), `today`, `tomorrow`, `next_change` og `quarters_over_cap`, så opvasker, ladning og pumper kan bruge samme regel. Med *Rød: ingen varme* slået til blokerer de røde timer varmen.
+
+**Fyringssæson og drift (0.47.0):** døgnets middeltemperatur i vejrudsigten under *Fyringssæson under* (16 °C) giver fyringssæson, over *Ingen fyringssæson over* (18 °C) ingen; et skift skal have stået et døgn. *Drift* kan låse det. Uden for fyringssæsonen varmer Varmemodel ikke: den vandbårne varmepumpe slukkes, en luft-luft-varmepumpe slukkes én gang (en køling får lov at stå), og termostaterne står på gulvet.
+
+**Termostater og cirkulation (0.47.0):** med *Varmemodel styrer termostaterne* står hvert rums termostat på gulv + båndet (+ *Jeg fryser*), mens varmepumpen varmer. Er den slukket, åbnes de (gulv + *Termostater åbnes med*), så gulvkredsens pumpe cirkulerer vandet; når fordelerens ind − retur har været under *Cirkulation slut under fordelerens ΔT* i et stykke tid (tidligst 30 min. efter stoppet) – eller *Cirkulation højst* er gået – lukkes de. *Ferie* sænker alle gulve med *Ferie sænker gulvene med*.
+
+**Elpatronen (0.47.0):** vælg dens tilstand (og gerne effekt) på varmekilden. En opvarmning med elpatronen alene kører så færdig til målet, og dens el tæller med i prisen pr. grad og vises pr. døgn.
 
 ## Opsætning
 
@@ -173,6 +190,13 @@ Attributten `flow_search` viser `værn` (opstart/stopværn og målet), `startlø
 **Prisloft i fanen (0.30.0):** regnes de blokerede kvarterer efter et prisloft i din egen tal-hjælper, kan den vælges i opsætningen (*Prisloft (tal-hjælper)*). Så viser anlæg-kortet loftet som en dropdown (0,25 kr-trin), der skriver til hjælperen, og hvor mange kvarterer der ligger over det – så tallet ikke er gemt.
 
 **Varmemodel mod jævn drift (0.30.0):** hvad havde den samme varme kostet, hvis varmepumpen bare havde kørt jævnt? For hvert afsluttet døgn med priser i planloggen gemmes én række: Varmemodels faktiske drift (målt el × timens pris), varmen lagt jævnt over døgnet, og jævnt med varmepumpen slukket kl. 17–21. De to jævne regnes med husets egen COP-model ved timens udetemperatur og det fremløb, effekten kræver – dog mindst varmepumpens laveste effekt (under den kører den i ryk) – og med rimens faktor. Kun rumvarme i timer uden varmt vand, ens for alle tre, og kun døgn med mindst 18 sådanne timer. Som kontrol står også, hvad samme model giver for Varmemodels egne timer. Attributten `sammenligning` på *Planens pris* har i går, de seneste 7 og 30 døgn og døgnene enkeltvis (62 døgn gemmes); anlæg-kortet viser det i boksen *Varmemodel mod jævn drift*. Jævn drift holder rummene varmere om dagen – oversigten sammenligner kun prisen for den samme varme.
+
+**Rettelser og visning (0.47.0):**
+- Planen ser mindst et døgn frem: indtil morgendagens priser kommer, anslås de med samme time dagen før (mærket »anslået« på kortet).
+- Elpatronen alene var ikke en opvarmning: 30/11 kl. 06:47 slukkede Varmemodel midt i en opvarmning ved 42,4 °C. Nu kører den færdig.
+- »Søg laveste«-teksten bruger målingen nu – ikke den, søgningen sidst regnede på.
+- *Hvem bestemmer fremløbet*: det rum, der holder søgningen oppe, og reglerne i brug, pr. døgn og 7 døgn (attributten `bestemmer` på gulvkredsens føler, vist på Energitiltag).
+- Styringens binding står i planen: fx »styring: on til kl. 12:48 (holder mindst 60 min. tændt)«.
 
 **Prioriteten bestemmer, hvad der sker i blokerede timer (0.46.0):**
 - **Økonomi** varmer aldrig i en blokeret periode. Rummene må falde.

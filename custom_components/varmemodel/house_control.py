@@ -1,0 +1,266 @@
+"""Huset omkring varmekilderne (0.47.0): termostaterne, cirkulationen efter et stop og fyringssæsonen.
+
+Før lå det som automationer i Home Assistant. Nu bor det i Varmemodel, så en installation kun skal pege på enheder og
+følere: rummenes termostater (climate), fordelerens fremløb og retur og varmepumpens tænd/sluk.
+
+- **Termostaterne følger Varmemodel:** mens varmepumpen varmer, står hvert rums termostat på gulv + båndet (+ »jeg
+  fryser«), så kredsene er åbne, og fremløbet styrer. Er varmepumpen slukket, åbnes de (gulv + »åbnes med«), så
+  gulvkredsens pumpe kan cirkulere vandet. Når cirkulationen ikke giver mere, lukkes de (termostatens laveste).
+- **Cirkulation efter stop:** varmepumpen slukket i mindst 30 min., og fordelerens ind − retur under grænsen i et stykke
+  tid (gulvet giver ikke mere) – eller den længste tid er gået: så er cirkulationen slut.
+- **Fyringssæsonen:** døgnets middeltemperatur i vejrudsigten under »fyringssæson under« giver fyringssæson, over
+  »… over« ingen – og et skift skal have stået et døgn. »Drift« kan låse den (varme, slukket, køling). Uden for
+  fyringssæsonen varmer Varmemodel ikke: varmepumperne slukkes én gang, og termostaterne står på gulvet.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from typing import Any
+
+from homeassistant.util import dt as dt_util
+
+from .const import (
+    AIR_SWITCH,
+    CIRC_SWITCH,
+    CONF_COMFORT_OFFSET,
+    CONF_LOOP_RETURN,
+    CONF_LOOP_SUPPLY,
+    IM_COLD,
+    OPERATING_MODE,
+    OPERATING_MODES,
+    SEASON_DEBOUNCE_S,
+    SOURCE_HYDRONIC,
+    THERMO_MAX_WRITES,
+    THERMO_SWITCH,
+)
+
+_LOGGER = logging.getLogger(__name__)
+
+CIRC_MIN_OFF_S = 1800  # cirkulationen dømmes tidligst så længe efter, varmepumpen slukkede
+
+
+def _num(v: Any) -> float | None:
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if f == f else None
+
+
+def season_step(st: dict[str, Any], mean_24h: float | None, on_below: float, off_above: float, now: float,
+                debounce: float = SEASON_DEBOUNCE_S) -> dict[str, Any]:
+    """Fyringssæsonen som tilstand: 'heating' eller 'neutral'. Den rå vurdering skifter med hysterese (under ``on_below``
+    fyring, over ``off_above`` ingen, imellem uændret); tilstanden følger først, når den rå har stået ``debounce`` sekunder.
+    Uden vejrudsigt bevares alt."""
+    st = dict(st or {})
+    st.setdefault("state", "heating")
+    st.setdefault("raw", st["state"])
+    st.setdefault("raw_since", now)
+    if mean_24h is not None:
+        st["mean"] = round(mean_24h, 1)
+        raw = "heating" if mean_24h < on_below else "neutral" if mean_24h > off_above else st["raw"]
+        if raw != st["raw"]:
+            st["raw"], st["raw_since"] = raw, now
+    if st["raw"] != st["state"] and now - float(st["raw_since"]) >= debounce:
+        st["state"], st["since"] = st["raw"], now
+    return st
+
+
+def circulation_step(st: dict[str, Any], on: bool | None, dt: float | None, stop_dt: float, stop_s: float, max_s: float,
+                     now: float) -> dict[str, Any]:
+    """Cirkulationen efter et stop: ``stopped`` sættes, når varmepumpen har været slukket i mindst CIRC_MIN_OFF_S, og
+    fordelerens ind − retur (``dt``) har ligget under ``stop_dt`` i ``stop_s`` sekunder – eller når den har været slukket i
+    ``max_s`` (0 = ingen grænse). Varmepumpen tændt: alt nulstilles. Ukendt tænd/sluk: uændret. Et udfald på føleren
+    bruger den sidst kendte forskel, så nedtællingen ikke starter forfra."""
+    st = dict(st or {})
+    if on is None:
+        return st
+    if on:
+        return {}
+    st.setdefault("off_since", now)
+    if dt is not None:
+        st["dt"] = round(dt, 2)
+    d = _num(st.get("dt"))
+    if d is not None and d < stop_dt:
+        st.setdefault("low_since", now)
+    else:
+        st.pop("low_since", None)
+    off = now - float(st["off_since"])
+    if not st.get("stopped"):
+        low = st.get("low_since")
+        if (low is not None and now - float(low) >= stop_s and off >= CIRC_MIN_OFF_S) or (max_s > 0 and off >= max_s):
+            st["stopped"], st["stopped_at"] = True, round(now)
+            st["why"] = "max" if not (low is not None and now - float(low) >= stop_s) else "dt"
+    return st
+
+
+def thermostat_target(floor: float, on: bool, stopped: bool, heating: bool, band: float, boost: float, open_k: float,
+                      t_min: float, t_max: float, step: float) -> float:
+    """Termostatens mål: varmepumpen varmer → gulv + bånd (+ »jeg fryser«); slukket og cirkulationen slut → termostatens
+    laveste; slukket ellers → gulv + »åbnes med«; uden for fyringssæsonen → gulvet. Rundet til termostatens trin og holdt
+    inden for dens grænser (højst 30 °C)."""
+    if not heating:
+        v = floor
+    elif on:
+        v = floor + band + boost
+    elif stopped:
+        v = t_min
+    else:
+        v = floor + open_k
+    v = round(v / step) * step if step > 0 else v
+    return max(t_min, min(t_max, 30.0, v))
+
+
+class HouseControl:
+    """Blandes ind i koordinatoren: bruger dens hass, indstillinger, rum og kilder."""
+
+    # ---- fyringssæson og drift
+    def operating_mode(self) -> str:
+        v = self.settings.get(OPERATING_MODE)
+        return v if v in OPERATING_MODES else "auto"
+
+    async def async_set_operating_mode(self, option: str) -> None:
+        was = self.heating_season()
+        self.settings[OPERATING_MODE] = option
+        if was and not self.heating_season():
+            self._season_ended = True
+        await self._save()
+        await self.async_replan()
+        await self._house_tick()
+
+    def season(self) -> dict[str, Any]:
+        return self.air.get("season") or {"state": "heating"}
+
+    def heating_season(self) -> bool:
+        """Må der varmes? »Drift«: varme = altid, slukket/køling = aldrig, auto = fyringssæsonen."""
+        mode = self.operating_mode()
+        if mode == "heating":
+            return True
+        if mode in ("off", "cooling"):
+            return False
+        return self.season().get("state") != "neutral"
+
+    def _season_update(self, fc: dict[int, float], h0: int, t_now: float | None, now: float) -> None:
+        temps = [fc[h0 + k * 3600] for k in range(24) if h0 + k * 3600 in fc]
+        mean = sum(temps) / len(temps) if len(temps) >= 12 else t_now
+        was = self.heating_season()
+        self.air["season"] = season_step(self.air.get("season") or {}, mean, self.setting("season_on_below"),
+                                         self.setting("season_off_above"), now)
+        if was and not self.heating_season():
+            self._season_ended = True
+            _LOGGER.info("Varmemodel: fyringssæsonen er slut (døgnets middel %.1f °C) – varmen slukkes", mean if mean is not None else float("nan"))
+
+    async def _season_cleanup(self) -> None:
+        """Fyringssæsonen er lige slut: luft-luft-varmepumper, Varmemodel styrer, slukkes én gang (en køling får lov at stå).
+        Den vandbårne slukkes af styringen selv (uden for sæsonen er alt blokeret), og termostaterne går til gulvet."""
+        for s in self.sources.values():
+            if s.kind == SOURCE_HYDRONIC or not self.air_setting(s, AIR_SWITCH):
+                continue
+            clim = self.air_climate(s)
+            st = self.hass.states.get(clim) if clim else None
+            if st is not None and st.state not in ("off", "cool", "dry", "fan_only", "unavailable", "unknown"):
+                try:
+                    await self.hass.services.async_call("climate", "set_hvac_mode", {"entity_id": clim, "hvac_mode": "off"}, blocking=True)
+                except Exception:  # noqa: BLE001
+                    _LOGGER.warning("%s: kunne ikke slukkes ved fyringssæsonens slutning", s.name)
+
+    # ---- tænd/sluk og cirkulation
+    def source_on(self, s: Any) -> bool | None:
+        """Varmepumpen varmer (tænd/sluk-entiteten, den primære først); None, når ingen svarer."""
+        sts = self._onoff_states(s)
+        return next(iter(sts.values())) if sts else None
+
+    def circulation(self, s: Any) -> dict[str, Any]:
+        return self.air.get(f"circ:{s.sid}") or {}
+
+    def _circ_update(self, s: Any, now: float) -> None:
+        if not (s.eid(CONF_LOOP_SUPPLY) and s.eid(CONF_LOOP_RETURN)) or not self.settings.get(f"{s.sid}.{CIRC_SWITCH}", True):
+            self.air.pop(f"circ:{s.sid}", None)
+            return
+        a, b = self._loop_num(s.eid(CONF_LOOP_SUPPLY)), self._loop_num(s.eid(CONF_LOOP_RETURN))
+        dt = a - b if a is not None and b is not None else None
+        before = bool(self.circulation(s).get("stopped"))
+        st = circulation_step(self.circulation(s), self.source_on(s), dt, self.setting("circulation_stop_dt"),
+                              self.setting("circulation_stop_min") * 60, self.setting("circulation_max_h") * 3600, now)
+        self.air[f"circ:{s.sid}"] = st
+        if st.get("stopped") and not before:
+            _LOGGER.info("%s: cirkulationen efter stoppet er slut (%s) – termostaterne lukkes", s.name,
+                         "gulvet giver ikke mere" if st.get("why") == "dt" else "længste tid nået")
+
+    # ---- termostaterne
+    def thermostat_rooms(self, s: Any) -> list[dict[str, Any]]:
+        return [r for r in self.rooms_cfg if r.get("thermostat") and self.room_source(r) is s]
+
+    def thermostat_plan(self, s: Any) -> list[dict[str, Any]]:
+        """Hvert rums termostat: målet nu, og hvad den står på."""
+        out = []
+        on = self.source_on(s)
+        stopped = bool(self.circulation(s).get("stopped"))
+        heating = self.heating_season()
+        band = self.setting(CONF_COMFORT_OFFSET)
+        boost = self.setting("boost_delta") if self.flag(IM_COLD) else 0.0
+        open_k = self.setting("thermostat_open")
+        for r in self.thermostat_rooms(s):
+            floor = self.room_floor(r)
+            st = self.hass.states.get(r["thermostat"])
+            if floor is None or st is None or st.state in ("unavailable", "unknown"):
+                out.append({"rum": r["name"], "e": r["thermostat"], "mål": None, "står": None})
+                continue
+            at = st.attributes
+            t_min, t_max = _num(at.get("min_temp")) or 5.0, _num(at.get("max_temp")) or 35.0
+            stp = _num(at.get("target_temp_step")) or 0.5
+            tgt = thermostat_target(floor, bool(on), stopped, heating, band, boost, open_k, t_min, t_max, stp)
+            out.append({"rum": r["name"], "e": r["thermostat"], "mål": tgt, "står": _num(at.get("temperature")), "gulv": floor})
+        return out
+
+    async def _thermostats_apply(self, s: Any) -> None:
+        """Skriv målene til termostaterne, der står forkert – én ad gangen med 3 s imellem (skyen bag dem tåler ikke
+        mange kald på en gang), højst THERMO_MAX_WRITES pr. termostat pr. døgn. Kører i baggrunden."""
+        if not self.settings.get(f"{s.sid}.{THERMO_SWITCH}") or self.source_on(s) is None:
+            return
+        task = self._thermo_tasks.get(s.sid)
+        if task is not None and not task.done():
+            return
+
+        async def _run() -> None:
+            day = dt_util.now().date().isoformat()
+            w = self.air.setdefault(f"thermo:{s.sid}", {})
+            if w.get("day") != day:
+                w.clear()
+                w["day"] = day
+            for x in self.thermostat_plan(s):
+                if self._stopped:
+                    return
+                if x["mål"] is None or (x["står"] is not None and abs(x["står"] - x["mål"]) < 0.25):
+                    continue
+                n = int((w.get("n") or {}).get(x["e"]) or 0)
+                if n >= THERMO_MAX_WRITES:
+                    continue
+                try:
+                    await self.hass.services.async_call("climate", "set_temperature", {"entity_id": x["e"], "temperature": x["mål"]},
+                                                        blocking=True)
+                    w.setdefault("n", {})[x["e"]] = n + 1
+                    w["last"] = {"t": round(time.time()), "e": x["e"], "mål": x["mål"]}
+                except Exception:  # noqa: BLE001
+                    _LOGGER.warning("%s: termostaten %s kunne ikke sættes til %s °C", s.name, x["e"], x["mål"])
+                await asyncio.sleep(3)
+
+        self._thermo_tasks[s.sid] = self.hass.async_create_background_task(_run(), f"varmemodel_thermostats_{s.sid}")
+
+    async def _house_tick(self, now: float | None = None) -> None:
+        """Hvert 5. minut og ved varmepumpens tænd/sluk: cirkulationen og termostaterne for hver vandbåren kilde."""
+        now = time.time() if now is None else now
+        for s in self.sources.values():
+            if s.kind != SOURCE_HYDRONIC:
+                continue
+            try:
+                self._circ_update(s, now)
+                await self._thermostats_apply(s)
+            except Exception:  # noqa: BLE001 – huset omkring må aldrig vælte planen
+                _LOGGER.exception("%s: termostater/cirkulation fejlede", s.name)
+        if getattr(self, "_season_ended", False):
+            self._season_ended = False
+            await self._season_cleanup()

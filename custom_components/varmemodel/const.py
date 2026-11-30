@@ -22,6 +22,8 @@ CONF_DHW_TEMP = "dhw_temp"  # varmtvandstankens temperatur (°C) – med den læ
 CONF_DHW_SWITCH = "dhw_switch"  # varmt vand til/fra på varmepumpen (til sammenligning med planen)
 CONF_DHW_TARGET = "dhw_target"  # varmt vands måltemperatur på varmepumpen (til sammenligning og til varmepumpens startgrænse)
 CONF_DHW_BOOST = "dhw_boost"  # »bad nu«: varmt vand til »højt« med det samme, også i en blokeret time
+CONF_DHW_HEATER = "dhw_heater"  # valgfri: elpatronen i tanken kører (binær føler) – en opvarmning kan være elpatronen alene (0.47.0)
+CONF_DHW_HEATER_POWER = "dhw_heater_power"  # valgfri: elpatronens effekt (W); uden den regnes med »Elpatronens effekt«
 CONF_DHW_FALLBACK = "dhw_fallback"  # reserve for varmt vand til/fra og mål (fx producentens sky, når den primære er lokal)
 DHW_CONTROL = "dhw_control"  # kontakt: Varmemodel styrer varmt vand (fra = kun anbefaling)
 DHW_PRIORITY = "dhw_priority"  # varmt vands egen prioritet: økonomi – balance – komfort
@@ -199,6 +201,25 @@ CONF_ECONOMY = "economy"
 CONF_COLD_CAUTION = "cold_caution"
 PRIORITY = "priority"  # husets prioritet: økonomi – balance – komfort (valg-entitet; trinnene står i planner.PRIORITIES)
 PRIORITY_DEFAULT = "balance"
+# Husets kontakter (0.47.0): valg, der hører til huset og ikke til en enkelt varmekilde
+RED_BLOCKS = "red_blocks"  # Varmemodels egne røde timer blokerer varmen (»rød = intet kører«); uden: zonerne vises kun
+IM_COLD = "im_cold"  # »Jeg fryser« for huset (den vandbårne kilde) – Varmemodels egen kontakt med udløb efter »Jeg fryser gælder højst«
+VACATION = "vacation"  # ferie: rummenes gulve sænkes med »Ferie sænker gulvene med« (aldrig under VACATION_FLOOR_MIN)
+VACATION_FLOOR_MIN = 10.0
+HOUSE_SWITCHES = (RED_BLOCKS, IM_COLD, VACATION)
+TIMED_SWITCHES = {IM_COLD: "boost_hours"}  # kontakter, der slår sig selv fra: indstillingen med antal timer
+BATH_NOW = "bath_now"  # »Bad nu« pr. vandbåren kilde med tankføler – Varmemodels egen kontakt med udløb efter »Bad nu gælder højst«
+CONF_ROOM_THERMOSTAT = "thermostat"  # rummets termostat (climate) – Varmemodel sætter den, når »styrer termostaterne« er on
+THERMO_SWITCH = "thermostat_control"  # pr. vandbåren kilde: Varmemodel styrer rummenes termostater
+CIRC_SWITCH = "circulation_stop"  # pr. vandbåren kilde: cirkulation efter et stop, til gulvet ikke giver mere (så lukkes)
+THERMO_MAX_WRITES = 48  # pr. termostat pr. døgn
+OPERATING_MODE = "operating_mode"  # husets drift: auto (fyringssæsonen afgør), varme, slukket, køling
+OPERATING_MODES = ("auto", "heating", "off", "cooling")
+SEASON_DEBOUNCE_S = 24 * 3600  # et skift i fyringssæsonen skal have stået så længe
+ROOM_FLOOR = "room_floor"  # rummets eget gulv (0.47.0: Varmemodels tal – før en hjælper i Home Assistant)
+ROOM_FLOOR_RANGE = (5.0, 30.0, 0.5)
+CONF_NOTIFY = "notify"  # modtagere af Varmemodels beskeder (notify-tjenester, fx notify.mobile_app_telefon) – 0.47.0
+CONF_NOTIFY_URL = "notify_url"  # siden beskeden åbner (fx /dashboard-varme)
 CONF_MEASURES_CALENDAR = "measures_calendar"
 CONF_PLANT_ROOM = "plant_room"
 CONF_PLANT_LOSS = "plant_room_loss"
@@ -216,6 +237,15 @@ SETTINGS = (
     ("economy", 0, 3, 0.25, "°C", 0.0),
     # Koldere end varmetabet er målt ved: + så mange % varmetab (og +0,2 °C margen i rummene); 0 = slået fra
     ("cold_caution", 0, 30, 1, "%", 10),
+    # Prisloftet (0.47.0: Varmemodels eget tal – før en hjælper i Home Assistant): kvarterer over det er røde; 0 = intet loft
+    ("price_cap", 0, 20, 0.05, "kr/kWh", 0.0),
+    ("vacation_drop", 0, 10, 0.5, "°C", 5.0),  # ferie: så meget lavere gulve
+    ("thermostat_open", 0, 10, 0.5, "°C", 5.0),  # termostaterne åbnes så meget over gulvet, når varmepumpen er slukket
+    ("circulation_stop_dt", 0, 2, 0.1, "°C", 0.3),  # cirkulationen er slut, når fordelerens ind − retur er under dette …
+    ("circulation_stop_min", 5, 60, 5, "min", 20),  # … så længe
+    ("circulation_max_h", 0, 8, 0.5, "h", 4),  # eller når varmepumpen har været slukket så længe (0 = ingen grænse)
+    ("season_on_below", 5, 20, 0.5, "°C", 16.0),  # fyringssæson, når døgnets middel i vejrudsigten er under dette …
+    ("season_off_above", 5, 25, 0.5, "°C", 18.0),  # … og ingen, når det er over dette (et skift skal stå et døgn)
     # Lavt og jævnt: højst så mange °C over det fremløb, modellen har lært huset bruger ved timens udetemperatur
 )
 
@@ -225,7 +255,11 @@ DHW_SETTINGS = (
     ("dhw_min", 25, 55, 0.5, "°C", 40.0),  # mindst: så varm skal tanken være, når en time begynder
     ("dhw_normal", 30, 60, 0.5, "°C", 45.0),  # normalt: målet for en almindelig opvarmning
     ("dhw_high", 35, 65, 0.5, "°C", 50.0),  # højt: »bad nu« (altid) og opfyldning før en lang blokering (ikke på økonomi)
+    ("dhw_boost_hours", 1, 12, 1, "h", 3),  # »Bad nu« slår sig selv fra efter så mange timer
 )
+# Elpatronen (kun når en vandbåren kilde har en elpatron valgt): dens effekt, når der ikke er en effektmåler (en elpatron
+# trækker sin mærkeeffekt, så længe den er tændt)
+DHW_HEATER_SETTINGS = (("dhw_heater_kw", 0, 10, 0.05, "kW", 3.0),)
 
 # Luft-luft-styring (pr. varmekilde, kun når der er en klimaentitet): tal, valg, tider og kontakten
 CONF_CLIMATE = "climate"

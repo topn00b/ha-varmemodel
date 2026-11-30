@@ -1,0 +1,358 @@
+blueprint:
+  name: Varmemodel – guard (emergency mode and back again)
+  description: >-
+    A guard that lives outside Varmemodel and watches one heat source. If the plan is older than 45 minutes, or the plan
+    sensor has been gone for 15 minutes, it switches "Varmemodel controls" off for that source, sends one message and runs
+    emergency mode: outside red hours the heat pump heats at a fixed temperature (air-air: room temperature; air-water:
+    the flow temperature), in red hours it is switched off (unless "I'm cold" is on). When the plan has been fresh for
+    30 minutes, Varmemodel takes over again – at most three times a day; after that emergency mode stays until you switch
+    Varmemodel on yourself. Create one instance per heat source, plus a text helper (state) and a number helper (count).
+  domain: automation
+  source_url: https://github.com/topn00b/ha-varmemodel/blob/main/blueprints/automation/varmemodel/guard.yaml
+  input:
+    source:
+      name: Heat source
+      collapsed: false
+      input:
+        source_name:
+          name: Name in messages
+          default: Heat pump
+          selector:
+            text: {}
+        plan_sensor:
+          name: Varmemodel plan sensor for the source ("Plan now")
+          selector:
+            entity:
+              filter:
+                - integration: varmemodel
+                  domain: sensor
+        control_switches:
+          name: Varmemodel's control switches for the source
+          description: For example "Varmemodel controls heat pump" and "Varmemodel controls flow".
+          selector:
+            entity:
+              multiple: true
+              filter:
+                - integration: varmemodel
+                  domain: switch
+    helpers:
+      name: Helpers (create them first)
+      input:
+        state_helper:
+          name: State (text helper)
+          description: Holds normal or the fault. At least 120 characters long.
+          selector:
+            entity:
+              filter:
+                - domain: input_text
+        count_helper:
+          name: Returns today (number helper)
+          description: Counts how many times Varmemodel took over again today (0–10).
+          selector:
+            entity:
+              filter:
+                - domain: input_number
+    conditions:
+      name: Red hours and heating season
+      input:
+        zone_sensor:
+          name: Price zone (optional)
+          description: Varmemodel's "Price zone". Without it, red is 17–21.
+          default: []
+          selector:
+            entity:
+              filter:
+                - domain: sensor
+        red_state:
+          name: Red state
+          default: red
+          selector:
+            text: {}
+        season_sensor:
+          name: Heating season (optional)
+          description: Varmemodel's "Heating season". When it is gone, the outdoor temperature decides.
+          default: []
+          selector:
+            entity:
+              filter:
+                - domain: sensor
+        outdoor_sensor:
+          name: Outdoor temperature
+          selector:
+            entity:
+              filter:
+                - domain: sensor
+                  device_class: temperature
+        heating_below:
+          name: Heating season below (when the season sensor is gone)
+          default: 16
+          selector:
+            number:
+              min: 5
+              max: 20
+              step: 0.5
+              unit_of_measurement: °C
+        im_cold:
+          name: I'm cold (optional) – heats in red hours too
+          default: []
+          selector:
+            entity:
+              filter:
+                - domain: [switch, input_boolean]
+    emergency:
+      name: Emergency mode
+      input:
+        emergency_climate:
+          name: Climate entity to run in emergency mode
+          selector:
+            entity:
+              filter:
+                - domain: climate
+        emergency_temperature:
+          name: Fixed temperature (air-air room temperature, or air-water flow)
+          default: 21
+          selector:
+            number:
+              min: 15
+              max: 45
+              step: 0.5
+              unit_of_measurement: °C
+        emergency_sensor:
+          name: Temperature from a sensor instead (optional, e.g. "Learned flow at 0 °C outdoor")
+          default: []
+          selector:
+            entity:
+              filter:
+                - domain: sensor
+        emergency_min:
+          name: Lowest temperature from the sensor
+          default: 28
+          selector:
+            number:
+              min: 15
+              max: 45
+              step: 0.5
+              unit_of_measurement: °C
+        emergency_max:
+          name: Highest temperature from the sensor
+          default: 38
+          selector:
+            number:
+              min: 15
+              max: 55
+              step: 0.5
+              unit_of_measurement: °C
+    messages:
+      name: Messages
+      input:
+        notify_service:
+          name: Notify service (optional, e.g. notify.mobile_app_phone)
+          default: ""
+          selector:
+            text: {}
+        notify_url:
+          name: Page the message opens (optional)
+          default: ""
+          selector:
+            text: {}
+
+mode: queued
+max: 3
+
+triggers:
+  - trigger: time_pattern
+    minutes: /5
+    id: tid
+  - trigger: time
+    at: "00:00:40"
+    id: midnat
+
+variables:
+  name: !input source_name
+  plan: !input plan_sensor
+  switches: !input control_switches
+  state_e: !input state_helper
+  count_e: !input count_helper
+  zone_e: !input zone_sensor
+  red_state: !input red_state
+  season_e: !input season_sensor
+  outdoor_e: !input outdoor_sensor
+  below: !input heating_below
+  cold_e: !input im_cold
+  clim: !input emergency_climate
+  fixed_t: !input emergency_temperature
+  em_sensor: !input emergency_sensor
+  em_min: !input emergency_min
+  em_max: !input emergency_max
+  notify_svc: !input notify_service
+  notify_url: !input notify_url
+
+actions:
+  - if:
+      - condition: trigger
+        id: midnat
+    then:
+      - action: input_number.set_value
+        target:
+          entity_id: "{{ count_e }}"
+        data:
+          value: 0
+  - variables:
+      zone_ok: "{{ zone_e not in [none, '', []] and has_value(zone_e) }}"
+      rod: >-
+        {{ is_state(zone_e, red_state) if zone_ok else now().hour in [17, 18, 19, 20] }}
+      season_ok: "{{ season_e not in [none, '', []] and has_value(season_e) }}"
+      fyring: >-
+        {{ is_state(season_e, 'heating') if season_ok else (states(outdoor_e) | float(0) < below | float(16)) }}
+      fryser: "{{ cold_e not in [none, '', []] and is_state(cold_e, 'on') }}"
+      retur: "{{ states(count_e) | int(0) }}"
+      t: "{{ states(state_e) }}"
+      norm: "{{ t in ['normal', 'unknown', 'unavailable', ''] }}"
+      fejl: "{{ not norm }}"
+      sw: "{{ states((switches | list)[0]) if switches else 'unknown' }}"
+      alder: >-
+        {% set u = state_attr(plan, 'updated') %}
+        {{ (now() - as_datetime(u)).total_seconds() | round(0) if u else -1 }}
+      vaek: >-
+        {% set p = states[plan] %}
+        {{ p is none or (p.state in ['unknown', 'unavailable'] and (now() - p.last_changed).total_seconds() > 900) }}
+      gammel: "{{ alder > 2700 }}"
+      frisk: >-
+        {{ 0 <= alder < 1200 and states(plan) not in ['unknown', 'unavailable'] and state_attr(plan, 'inputs_ok') == true }}
+      siden: "{{ (now() - states[state_e].last_changed).total_seconds() if states[state_e] is not none else 0 }}"
+      ind_fejl: "{{ norm and fyring and sw != 'off' and (vaek or gammel) }}"
+      ok_igen: "{{ fejl and sw == 'on' and frisk }}"
+      retur_ok: "{{ fejl and sw == 'off' and frisk and fyring and siden >= 1800 and retur < 3 }}"
+      laas: "{{ fejl and sw == 'off' and frisk and fyring and siden >= 1800 and retur >= 3 and '(låst)' not in t and '(locked)' not in t }}"
+      nod: "{{ fyring and (ind_fejl or (fejl and sw != 'on' and not retur_ok)) }}"
+      grund: "{{ 'the plan sensor does not answer' if vaek else 'the plan is more than 45 minutes old' }}"
+      temp: >-
+        {% if em_sensor not in [none, '', []] and has_value(em_sensor) %}
+          {{ [[states(em_sensor) | float(fixed_t) | round(0), em_min | float] | max, em_max | float] | min }}
+        {% else %}{{ fixed_t | float }}{% endif %}
+  - if:
+      - condition: template
+        value_template: "{{ ind_fejl }}"
+    then:
+      - action: switch.turn_off
+        continue_on_error: true
+        target:
+          entity_id: "{{ switches }}"
+      - action: input_text.set_value
+        target:
+          entity_id: "{{ state_e }}"
+        data:
+          value: "fault: {{ grund }}"
+      - action: persistent_notification.create
+        data:
+          notification_id: "varmemodel_guard_{{ name | slugify }}"
+          title: "Heating: emergency mode ({{ name }})"
+          message: >-
+            {{ now().strftime('%H:%M') }}: {{ grund | capitalize }}. Emergency mode for {{ name }}: heating outside red hours at
+            {{ temp }} °C. Varmemodel takes over again when the plan has been fresh for 30 minutes.
+      - if:
+          - condition: template
+            value_template: "{{ notify_svc | length > 0 }}"
+        then:
+          - action: "{{ notify_svc }}"
+            continue_on_error: true
+            data:
+              title: "Heating: emergency mode"
+              message: "{{ grund | capitalize }} ({{ name }}). Varmemodel takes over again by itself."
+              data:
+                tag: "varmemodel_guard_{{ name | slugify }}"
+                clickAction: "{{ notify_url }}"
+                url: "{{ notify_url }}"
+  - if:
+      - condition: template
+        value_template: "{{ retur_ok }}"
+    then:
+      - action: switch.turn_on
+        continue_on_error: true
+        target:
+          entity_id: "{{ switches }}"
+      - action: input_text.set_value
+        target:
+          entity_id: "{{ state_e }}"
+        data:
+          value: normal
+      - action: input_number.set_value
+        target:
+          entity_id: "{{ count_e }}"
+        data:
+          value: "{{ retur + 1 }}"
+      - action: persistent_notification.create
+        data:
+          notification_id: "varmemodel_guard_{{ name | slugify }}"
+          title: "Heating: normal control again ({{ name }})"
+          message: "{{ now().strftime('%H:%M') }}: Varmemodel controls {{ name }} again."
+  - if:
+      - condition: template
+        value_template: "{{ ok_igen }}"
+    then:
+      - action: input_text.set_value
+        target:
+          entity_id: "{{ state_e }}"
+        data:
+          value: normal
+  - if:
+      - condition: template
+        value_template: "{{ laas }}"
+    then:
+      - action: input_text.set_value
+        target:
+          entity_id: "{{ state_e }}"
+        data:
+          value: "{{ (t ~ ' (locked)')[:120] }}"
+      - action: persistent_notification.create
+        data:
+          notification_id: "varmemodel_guard_{{ name | slugify }}"
+          title: "Heating: emergency mode stays ({{ name }})"
+          message: >-
+            Varmemodel has been switched on again 3 times today and fell out again. Emergency mode stays until you switch
+            "Varmemodel controls" on yourself.
+  - if:
+      - condition: template
+        value_template: "{{ nod }}"
+    then:
+      - variables:
+          mode_now: "{{ states(clim) }}"
+      - choose:
+          - conditions:
+              - condition: template
+                value_template: "{{ rod and not fryser }}"
+            sequence:
+              - if:
+                  - condition: template
+                    value_template: "{{ mode_now in ['heat', 'heat_cool', 'auto'] }}"
+                then:
+                  - action: climate.set_hvac_mode
+                    continue_on_error: true
+                    target:
+                      entity_id: "{{ clim }}"
+                    data:
+                      hvac_mode: "off"
+          - conditions:
+              - condition: template
+                value_template: "{{ mode_now not in ['unknown', 'unavailable', 'cool', 'dry', 'fan_only'] }}"
+            sequence:
+              - if:
+                  - condition: template
+                    value_template: "{{ mode_now != 'heat' }}"
+                then:
+                  - action: climate.set_hvac_mode
+                    continue_on_error: true
+                    target:
+                      entity_id: "{{ clim }}"
+                    data:
+                      hvac_mode: heat
+              - if:
+                  - condition: template
+                    value_template: "{{ (state_attr(clim, 'temperature') | float(0)) != temp | float }}"
+                then:
+                  - action: climate.set_temperature
+                    continue_on_error: true
+                    target:
+                      entity_id: "{{ clim }}"
+                    data:
+                      temperature: "{{ temp | float }}"

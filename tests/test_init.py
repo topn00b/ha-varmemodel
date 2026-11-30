@@ -654,7 +654,7 @@ async def test_air_ladder_shadow_and_control(ha: HomeAssistant) -> None:
     ha.states.async_set("climate.ll", "heat", {"fan_modes": ["Auto", "Low", "Mid", "High"], "preset_modes": ["none", "quiet", "powerful"],
                                                 "swing_modes": ["Auto", "Up"], "temperature": 20, "fan_mode": "Low", "preset_mode": "quiet"})
     calls.clear()
-    boost = next(s for s in ha.states.async_all("switch") if "cold" in s.entity_id)
+    boost = next(s for s in ha.states.async_all("switch") if "cold" in s.entity_id and not s.entity_id.startswith("switch.hus_"))
     await ha.services.async_call("switch", "turn_on", {"entity_id": boost.entity_id}, blocking=True)
     await ha.async_block_till_done()
     assert ("preset", "powerful") in calls and any(k == "sp" for k, _ in calls)
@@ -2125,6 +2125,158 @@ async def test_over_cap_quarters_from_the_price_itself(ha: HomeAssistant) -> Non
     assert st.attributes["prisloft"] is None
 
 
+async def test_own_price_zones_and_price_cap(ha: HomeAssistant) -> None:
+    """Rød, gul og grøn i Varmemodel (0.47.0): føleren »Priszone« viser zonen efter reglen (døgnets tredjedele, over loftet
+    rød) med zonerne og kvartererne over loftet som attributter. Planen blokerer kun efter dem, når »Rød: ingen varme« er
+    slået til og ingen tidsplan-entitet er valgt. Prisloftet er Varmemodels eget tal (0 = intet loft)."""
+    from datetime import datetime as _dt
+
+    loc = dt_util.get_default_time_zone()
+    c, s = await _lv_entry(ha)
+    day0 = int(_dt.now(loc).replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+    items = [{"t": _dt.fromtimestamp(day0 + k * 3600, loc).strftime("%Y-%m-%dT%H"), "el": 1.0 + k / 10} for k in range(48)]
+    ha.states.async_set("sensor.pris", "1.0", {"timer": items})
+    c.air.pop("price_ref", None)
+    await c.async_replan()
+    await ha.async_block_till_done()
+    zone = ha.states.get(er.async_get(ha).async_get_entity_id("sensor", DOMAIN, f"{c.entry.entry_id}_price_zone"))
+    a = zone.attributes
+    hour = _dt.now(loc).hour
+    exp = "green" if hour < 8 else ("yellow" if hour < 16 else "red")
+    assert zone.state == exp and a["today"] == "g" * 8 + "y" * 8 + "r" * 8 and a["tomorrow"] == "g" * 8 + "y" * 8 + "r" * 8
+    assert a["schedule"].startswith(f"{day0 // 3600}|") and a["price_cap"] is None and a["used_by_plan"] is False
+    # zonerne vises, men planen blokerer ikke efter dem, før »Rød: ingen varme« er slået til
+    assert not any(x["blocked"] for x in c.plans[s.sid]["hours"])
+    sw = er.async_get(ha).async_get_entity_id("switch", DOMAIN, f"{c.entry.entry_id}_red_blocks")
+    await ha.services.async_call("switch", "turn_on", {"entity_id": sw}, blocking=True)
+    await ha.async_block_till_done()
+    blocked = {x["ts"] for x in c.plans[s.sid]["hours"] if x["blocked"]}
+    assert blocked and all(c.zone_codes[t] == "r" for t in blocked) and c.zones_used
+    # eget prisloft: timerne over loftet bliver røde, og et kvarter over loftet er rødt lige nu
+    cap = er.async_get(ha).async_get_entity_id("number", DOMAIN, f"{c.entry.entry_id}_price_cap")
+    await ha.services.async_call("number", "set_value", {"entity_id": cap, "value": 1.05}, blocking=True)
+    await ha.async_block_till_done()
+    assert c.price_cap() == 1.05 and all(c.zone_codes[day0 + k * 3600] == "r" for k in range(1, 24))
+    zone = ha.states.get(zone.entity_id)
+    assert zone.attributes["price_cap"] == 1.05 and zone.attributes["quarters_over_cap"]
+    if hour >= 1:
+        assert zone.state == "red" and c.live_blocked()
+    # zonerne huskes hen over en genstart, til priserne er der igen
+    assert c.air["zones"] == zone.attributes["schedule"]
+
+
+async def test_take_over_helpers_thermostats_and_circulation(ha: HomeAssistant, monkeypatch) -> None:
+    """Huset i Varmemodel (0.47.0): »Overtag hjælperne« gør rummenes gulve, prisloftet, »jeg fryser«, »bad nu« og zonerne til
+    Varmemodels egne med værdierne fra hjælperne – i én genindlæsning. Termostaterne følger: gulv + bånd (+ jeg fryser),
+    mens varmepumpen varmer; gulv + »åbnes med«, når den er slukket; termostatens laveste, når cirkulationen er slut; og
+    ferien sænker gulvene."""
+    from custom_components.varmemodel import house_control
+
+    async def _nosleep(_s):  # noqa: ANN001
+        return None
+
+    monkeypatch.setattr(house_control.asyncio, "sleep", _nosleep)
+    h0 = int(time.time() // 3600 * 3600)
+    for eid, v in (("input_number.gulv_a", "20.0"), ("input_number.gulv_b", "19.0"), ("input_number.loft", "3.0")):
+        ha.states.async_set(eid, v, {"min": 5, "max": 30, "step": 0.5})
+    ha.states.async_set("input_boolean.fryser", "on")
+    ha.states.async_set("input_boolean.bad", "off")
+    ha.states.async_set("sensor.zoner", f"{h0 // 3600}|" + "g" * 30)
+    ha.states.async_set("sensor.prisstatus", "grøn")
+    for eid in ("sensor.rum_a", "sensor.rum_b"):
+        ha.states.async_set(eid, "20.5", {"state_class": "measurement", "unit_of_measurement": "°C"})
+    for eid in ("climate.a", "climate.b"):
+        ha.states.async_set(eid, "heat", {"temperature": 21.0, "min_temp": 15.0, "max_temp": 30.0, "target_temp_step": 0.5})
+    ha.states.async_set("climate.vp", "heat", {"temperature": 30})
+    ha.states.async_set("sensor.ind", "30.0", {"state_class": "measurement"})
+    ha.states.async_set("sensor.ud", "27.0", {"state_class": "measurement"})
+    ha.states.async_set("sensor.tank", "45.0", {"state_class": "measurement", "unit_of_measurement": "°C"})
+    ha.states.async_set("switch.vv", "off")
+    rooms = [_sub({"name": n, "temperature": t, "minimum_entity": m, "thermostat": c_, "valve": v, "in_plan": True}, "room")
+             for n, t, m, c_, v in (("A", "sensor.rum_a", "input_number.gulv_a", "climate.a", "binary_sensor.va"),
+                                    ("B", "sensor.rum_b", "input_number.gulv_b", "climate.b", "binary_sensor.vb"))]
+    hyd = {**HYD, "onoff_target": "climate.vp", "loop_supply_temp": "sensor.ind", "loop_return_temp": "sensor.ud",
+           "dhw_temp": "sensor.tank", "dhw_switch": "switch.vv", "dhw_boost": "input_boolean.bad"}
+    e = MockConfigEntry(domain=DOMAIN, title="Hus", version=2,
+                        data={**HOUSE, "price_entity": "sensor.pris", "price_cap_entity": "input_number.loft", "boost_entity": "input_boolean.fryser",
+                              "block_entity": "sensor.zoner", "block_codes": "r", "block_now_entity": "sensor.prisstatus", "block_now_states": "rød"},
+                        subentries_data=[_sub(hyd, "source"), *rooms])
+    from datetime import datetime as _dt
+
+    loc = dt_util.get_default_time_zone()
+    items = [{"t": _dt.fromtimestamp(h0 + k * 3600, loc).strftime("%Y-%m-%dT%H"), "el": 1.0} for k in range(24)]
+    ha.states.async_set("sensor.pris", "1.0", {"timer": items})
+    ha.states.async_set("sensor.ude", "2.0", {"state_class": "measurement"})
+    e.add_to_hass(ha)
+    assert await ha.config_entries.async_setup(e.entry_id)
+    await ha.async_block_till_done()
+    c = e.runtime_data
+    assert set(c.helpers_to_take_over()) == {"input_number.gulv_a", "input_number.gulv_b", "input_number.loft", "input_boolean.fryser",
+                                             "sensor.zoner", "sensor.prisstatus", "input_boolean.bad"}
+    reg = er.async_get(ha)
+    btn = reg.async_get_entity_id("button", DOMAIN, f"{e.entry_id}_take_over_helpers")
+    assert btn and not any(x.entity_id.endswith("i_m_cold") for x in ha.states.async_all("switch"))
+    await ha.services.async_call("button", "press", {"entity_id": btn}, blocking=True)
+    await ha.async_block_till_done()
+    c = e.runtime_data
+    conf = {**e.data, **e.options}
+    assert not any(conf.get(k) for k in ("price_cap_entity", "boost_entity", "block_entity", "block_now_entity"))
+    assert all("minimum_entity" not in sub.data for sub in e.subentries.values()) and all("dhw_boost" not in sub.data for sub in e.subentries.values())
+    ra, rb = (next(r for r in c.rooms_cfg if r["name"] == n) for n in ("A", "B"))
+    assert c.room_floor(ra) == 20.0 and c.room_floor(rb) == 19.0 and c.price_cap() == 3.0 and c.flag("red_blocks") and c.flag("im_cold")
+    assert not c.helpers_to_take_over()
+    names = {x.entity_id for x in ha.states.async_all()}
+    assert any(n.endswith("i_m_cold") for n in names) and any(n.endswith("_bath_now") for n in names)
+    floors = [n for n in names if n.startswith("number.") and n.endswith("_floor")]
+    assert len(floors) == 2
+    # gulvet ændres i Varmemodels eget tal
+    fa = next(n for n in floors if ha.states.get(n).state == "20.0")
+    await ha.services.async_call("number", "set_value", {"entity_id": fa, "value": 20.5}, blocking=True)
+    assert c.room_floor(ra) == 20.5
+    # termostaterne: Varmemodel styrer dem – varmepumpen varmer: gulv + bånd 1 + jeg fryser 1
+    calls: list = []
+    ha.services.async_register("climate", "set_temperature", lambda call: calls.append((call.data["entity_id"], call.data["temperature"])))
+    sw = next(n for n in names if n.endswith("_controls_the_thermostats"))
+    await ha.services.async_call("switch", "turn_on", {"entity_id": sw}, blocking=True)
+    await ha.async_block_till_done(wait_background_tasks=True)
+    assert sorted(calls) == [("climate.a", 22.5)]  # B står allerede på 19 + 1 + 1 = 21
+    # ferie: gulvene 5 °C lavere
+    calls.clear()
+    vac = next(n for n in names if n.endswith("_vacation"))
+    await ha.services.async_call("switch", "turn_on", {"entity_id": vac}, blocking=True)
+    await ha.async_block_till_done(wait_background_tasks=True)
+    assert sorted(calls) == [("climate.a", 17.5), ("climate.b", 16.0)] and c.room_floor(rb) == 14.0
+    await ha.services.async_call("switch", "turn_off", {"entity_id": vac}, blocking=True)
+    await ha.async_block_till_done(wait_background_tasks=True)
+    # varmepumpen slukker: termostaterne åbnes (gulv + 5), så gulvkredsen kan cirkulere
+    for eid, v in (("climate.a", 22.5), ("climate.b", 21.0)):
+        ha.states.async_set(eid, "heat", {"temperature": v, "min_temp": 15.0, "max_temp": 30.0, "target_temp_step": 0.5})
+    calls.clear()
+    ha.states.async_set("climate.vp", "off", {"temperature": 30})
+    await ha.async_block_till_done()
+    await c._house_tick()
+    await ha.async_block_till_done(wait_background_tasks=True)
+    assert sorted(calls) == [("climate.a", 25.5), ("climate.b", 24.0)]
+    # gulvet giver ikke mere (ind − retur under 0,3 i 20 min., slukket i over 30 min.): cirkulationen er slut – lukket
+    for eid, v in (("climate.a", 25.5), ("climate.b", 24.0)):
+        ha.states.async_set(eid, "heat", {"temperature": v, "min_temp": 15.0, "max_temp": 30.0, "target_temp_step": 0.5})
+    ha.states.async_set("sensor.ind", "25.1", {"state_class": "measurement"})
+    ha.states.async_set("sensor.ud", "25.0", {"state_class": "measurement"})
+    await c._house_tick()
+    st = c.air[next(k for k in c.air if k.startswith("circ:"))]
+    st["off_since"] -= 3600
+    st["low_since"] -= 1500
+    calls.clear()
+    await c._house_tick()
+    await ha.async_block_till_done(wait_background_tasks=True)
+    assert c.circulation(next(iter(c.sources.values())))["stopped"]
+    assert sorted(calls) == [("climate.a", 15.0), ("climate.b", 15.0)]
+    stopped = next(x for x in ha.states.async_all("binary_sensor") if x.entity_id.endswith("circulation_stopped"))
+    c._notify()
+    await ha.async_block_till_done()
+    assert ha.states.get(stopped.entity_id).state == "on"
+
+
 async def test_wind_in_the_plan(ha: HomeAssistant) -> None:
     """Vinden i planen (0.40.0): uden lært vindtal er alt som før. Med et sikkert vindtal får de blæsende timer et større
     varmetab (1 ved kalibreringens middelvind), behovet stiger, og begrundelsen og »Plan nu« viser det. Et usikkert eller
@@ -2698,6 +2850,59 @@ async def test_hot_water_watchdog_reports_when_nothing_heats(ha: HomeAssistant) 
     await c.async_replan()
     await ha.async_block_till_done()
     assert "wait" not in st and len(events) == 1
+
+
+async def test_hot_water_heater_alone_runs_to_the_target(ha: HomeAssistant) -> None:
+    """Elpatronen alene er en opvarmning (0.47.0): 30/11-2026 startede varmepumpen ikke (tanken lå over dens egen
+    startgrænse), elpatronen tog over – og Varmemodel slukkede ved planens slut midt i opvarmningen ved 42,4 °C. Nu kører
+    den færdig til målet, og elpatronens el i dag lægges sammen."""
+    now = time.time()
+    h0 = int(now // 3600 * 3600)
+    loc = dt_util.get_default_time_zone()
+    from datetime import datetime as _dt
+
+    items = [{"t": _dt.fromtimestamp(h0 + k * 3600, loc).strftime("%Y-%m-%dT%H"), "el": 1.0} for k in range(24)]
+    ha.states.async_set("sensor.pris", "1.0", {"timer": items})
+    ha.states.async_set("sensor.ude", "2.0", {"state_class": "measurement"})
+    ha.states.async_set("sensor.tank", "41.5", {"state_class": "measurement", "unit_of_measurement": "°C"})
+    ha.states.async_set("switch.vv", "on", {})
+    ha.states.async_set("binary_sensor.vv", "off", {})
+    ha.states.async_set("binary_sensor.elpatron", "on", {})
+    ha.states.async_set("climate.vv", "auto", {"temperature": 45.0, "min_temp": 40, "max_temp": 55})
+    hyd = {**HYD, "dhw_temp": "sensor.tank", "dhw": "binary_sensor.vv", "dhw_switch": "switch.vv", "dhw_target": "climate.vv",
+           "dhw_heater": "binary_sensor.elpatron"}
+    e = MockConfigEntry(domain=DOMAIN, title="Hus", version=2, data={**HOUSE, "price_entity": "sensor.pris"}, subentries_data=[_sub(hyd, "source")])
+    e.add_to_hass(ha)
+    assert await ha.config_entries.async_setup(e.entry_id)
+    await ha.async_block_till_done()
+    c = e.runtime_data
+    s = next(iter(c.sources.values()))
+    calls: list = []
+    for dom, srv in (("switch", "turn_on"), ("switch", "turn_off"), ("climate", "set_temperature")):
+        ha.services.async_register(dom, srv, lambda call: calls.append((call.domain, call.service, dict(call.data))))
+    assert any(x.entity_id.endswith("booster_heater_power") for x in ha.states.async_all("number"))
+    await c.async_set_dhw_control(s, True)
+    await ha.async_block_till_done()
+    d = c.dhw[s.sid]
+    # varmepumpen varmer ikke, men elpatronen gør: opvarmningen er i gang og kører mod målet – der slukkes ikke
+    assert d["running"] and d["plan"]["state"] == "normal" and ("switch", "turn_off", {"entity_id": "switch.vv"}) not in calls
+    assert d["heater"]["on"] and d["heater"]["kw"] == 3.0 and d["heater"]["runs_today"] == 1
+    # 20 minutter senere: 1 kWh el med 3 kW
+    c.air[f"heater:{s.sid}"]["t"] -= 1200
+    ha.states.async_set("sensor.tank", "43.0", {"state_class": "measurement", "unit_of_measurement": "°C"})
+    await c.async_replan()
+    await ha.async_block_till_done()
+    d = c.dhw[s.sid]
+    assert abs(d["heater"]["kwh_today"] - 1.0) < 0.02 and d["running"] and ("switch", "turn_off", {"entity_id": "switch.vv"}) not in calls
+    hw = next(x for x in ha.states.async_all("sensor") if x.entity_id.endswith("hot_water"))
+    assert hw.attributes["elpatron"]["kwh_el_i_dag"] == d["heater"]["kwh_today"]
+    # elpatronen slukker ved målet: så er opvarmningen færdig, og varmt vand slås fra
+    ha.states.async_set("binary_sensor.elpatron", "off", {})
+    ha.states.async_set("sensor.tank", "45.2", {"state_class": "measurement", "unit_of_measurement": "°C"})
+    await ha.async_block_till_done()
+    await c.async_replan()
+    await ha.async_block_till_done()
+    assert ("switch", "turn_off", {"entity_id": "switch.vv"}) in calls and not c.dhw[s.sid]["heater"]["on"]
 
 
 async def test_hot_water_control_writes_the_plan(ha: HomeAssistant) -> None:
@@ -3524,3 +3729,60 @@ async def test_economy_keeps_trying_a_lower_step(ha: HomeAssistant) -> None:
         d = c._air_step(s, "climate.ll", p, ok, True, False, t + DOWN_HOLD + 5)  # noqa: SLF001
         assert (d["step"] < first) is goes_down, prio
         await ha.config_entries.async_unload(c.entry.entry_id)
+
+
+async def test_minimal_installation_without_local_things(ha: HomeAssistant) -> None:
+    """Prøveinstallation (0.47.0): kun en udeføler og en varmepumpe med en elmåler – ingen priser, rum, hjælpere eller
+    tidsplaner. Alt sættes op, planen regnes, og intet fejler. Husets egne valg (drift, sæson, ferie, rød, prisloft) findes."""
+    import logging
+
+    records: list[logging.LogRecord] = []
+
+    class _H(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    h = _H(level=logging.ERROR)
+    logging.getLogger("custom_components.varmemodel").addHandler(h)
+    ha.states.async_set("sensor.ude", "3.0", {"state_class": "measurement", "device_class": "temperature"})
+    e = MockConfigEntry(domain=DOMAIN, title="Hus", version=2, data={"name": "Hus", "outdoor_temp": "sensor.ude"},
+                        subentries_data=[_sub({"name": "VP", "source_type": "hydronic", "electricity_energy": "sensor.vp_el"}, "source")])
+    e.add_to_hass(ha)
+    assert await ha.config_entries.async_setup(e.entry_id)
+    await ha.async_block_till_done()
+    c = e.runtime_data
+    await c.async_replan()
+    await c._house_tick()
+    await ha.async_block_till_done()
+    names = {x.entity_id for x in ha.states.async_all() if x.entity_id.split(".")[1].startswith("hus_")}
+    for suffix in ("operation", "heating_season", "vacation", "red_hours_no_heating", "price_cap", "vacation_lowers_the_floors_by"):
+        assert any(n.endswith(suffix) for n in names), suffix
+    logging.getLogger("custom_components.varmemodel").removeHandler(h)
+    assert not records, [r.getMessage() for r in records]
+    assert c.heating_season() and c.zone_now() is None and not c.helpers_to_take_over()
+
+
+async def test_thermostat_found_from_the_valve_device(ha: HomeAssistant) -> None:
+    """Rummets termostat findes af sig selv (0.47.0): telestaten sidder på en enhed med præcis én klimaentitet."""
+    from homeassistant.helpers import device_registry as dr
+
+    other = MockConfigEntry(domain="termo")
+    other.add_to_hass(ha)
+    dev = dr.async_get(ha).async_get_or_create(config_entry_id=other.entry_id, identifiers={("termo", "1")})
+    reg = er.async_get(ha)
+    reg.async_get_or_create("binary_sensor", "termo", "akt", device_id=dev.id, suggested_object_id="stue_aktuator")
+    reg.async_get_or_create("climate", "termo", "kl", device_id=dev.id, suggested_object_id="stue")
+    ha.states.async_set("sensor.ude", "3.0", {"state_class": "measurement"})
+    ha.states.async_set("sensor.rum_s", "20.0", {"state_class": "measurement"})
+    room = _sub({"name": "Stue", "temperature": "sensor.rum_s", "valve": "binary_sensor.stue_aktuator", "minimum": 20.0}, "room")
+    e = MockConfigEntry(domain=DOMAIN, title="Hus", version=2, data={"name": "Hus", "outdoor_temp": "sensor.ude"},
+                        subentries_data=[_sub({"name": "VP", "source_type": "hydronic", "electricity_energy": "sensor.vp_el"}, "source"), room])
+    e.add_to_hass(ha)
+    assert await ha.config_entries.async_setup(e.entry_id)
+    await ha.async_block_till_done()
+    c = e.runtime_data
+    r = next(x for x in c.rooms_cfg if x["name"] == "Stue")
+    assert r["thermostat"] == "climate.stue"
+    s = next(iter(c.sources.values()))
+    assert c.thermostat_rooms(s) == [r]
+    assert any(x.entity_id.endswith("controls_the_thermostats") for x in ha.states.async_all("switch"))

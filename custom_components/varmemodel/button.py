@@ -13,6 +13,8 @@ from .entity import VarmemodelEntity
 async def async_setup_entry(hass: HomeAssistant, entry: VarmemodelConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback) -> None:
     c = entry.runtime_data
     async_add_entities([CalibrateButton(c, "recalibrate")])
+    if c.helpers_to_take_over():
+        async_add_entities([TakeOverButton(c, "take_over_helpers")])
     from .sensor import SourceEntity  # noqa: PLC0415 – undgår cirkulær import
 
     class AirRelearnButton(SourceEntity, ButtonEntity):
@@ -36,3 +38,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: VarmemodelConfigEntry, a
 class CalibrateButton(VarmemodelEntity, ButtonEntity):
     async def async_press(self) -> None:
         await self.coordinator.async_calibrate()
+
+
+class TakeOverButton(VarmemodelEntity, ButtonEntity):
+    """Overtag hjælperne (0.47.0): rummenes gulve, prisloftet, »jeg fryser«, »bad nu« og zonerne bliver Varmemodels egne
+    – med de værdier, hjælperne har nu. Vises kun, så længe der er noget at overtage."""
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        return {"hjælpere": self.coordinator.helpers_to_take_over()}
+
+    async def async_press(self) -> None:
+        await self.coordinator.async_take_over_helpers()

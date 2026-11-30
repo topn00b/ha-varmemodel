@@ -1,0 +1,57 @@
+"""Huset omkring varmekilderne (0.47.0): fyringssæson, cirkulation efter stop og termostaternes mål."""
+
+from __future__ import annotations
+
+from custom_components.varmemodel.house_control import circulation_step, season_step, thermostat_target
+
+H = 3600
+
+
+def test_season_hysteresis_and_a_day_to_switch() -> None:
+    st = season_step({}, 10.0, 16.0, 18.0, 0)
+    assert st["state"] == "heating" and st["raw"] == "heating"
+    st = season_step(st, 17.0, 16.0, 18.0, H)  # imellem: uændret
+    assert st["raw"] == "heating"
+    st = season_step(st, 18.5, 16.0, 18.0, 2 * H)  # over: rå skifter, tilstanden venter et døgn
+    assert st["raw"] == "neutral" and st["state"] == "heating"
+    st = season_step(st, 19.0, 16.0, 18.0, 2 * H + 23 * H)
+    assert st["state"] == "heating"
+    st = season_step(st, 19.0, 16.0, 18.0, 2 * H + 24 * H)
+    assert st["state"] == "neutral" and st["since"] == 26 * H
+    # et kort vip tilbage nulstiller ventetiden
+    st = season_step(st, 15.0, 16.0, 18.0, 30 * H)
+    st = season_step(st, 19.0, 16.0, 18.0, 31 * H)
+    assert st["state"] == "neutral" and st["raw"] == "neutral"
+    # uden vejrudsigt: uændret
+    assert season_step(st, None, 16.0, 18.0, 40 * H)["state"] == "neutral"
+
+
+def test_circulation_ends_when_the_floor_gives_no_more() -> None:
+    st = circulation_step({}, True, 2.0, 0.3, 1200, 4 * H, 0)
+    assert st == {}
+    st = circulation_step(st, False, 1.0, 0.3, 1200, 4 * H, 0)  # slukket: cirkulerer
+    assert st["off_since"] == 0 and not st.get("stopped")
+    st = circulation_step(st, False, 0.2, 0.3, 1200, 4 * H, 600)  # lav ΔT fra 10 min.
+    st = circulation_step(st, False, None, 0.3, 1200, 4 * H, 1500)  # føleren væk: sidst kendte ΔT gælder
+    assert st["low_since"] == 600 and not st.get("stopped")  # 15 min. lav, men kun 25 min. slukket
+    st = circulation_step(st, False, 0.2, 0.3, 1200, 4 * H, 1800)
+    assert st["stopped"] and st["why"] == "dt"
+    assert circulation_step(st, None, 0.2, 0.3, 1200, 4 * H, 1900)["stopped"]  # ukendt tænd/sluk: uændret
+    assert circulation_step(st, True, 0.2, 0.3, 1200, 4 * H, 2000) == {}  # tændt igen: forfra
+    # længste tid
+    st = circulation_step({}, False, 1.5, 0.3, 1200, 4 * H, 0)
+    st = circulation_step(st, False, 1.5, 0.3, 1200, 4 * H, 4 * H)
+    assert st["stopped"] and st["why"] == "max"
+    st = circulation_step({}, False, 1.5, 0.3, 1200, 0, 0)
+    assert not circulation_step(st, False, 1.5, 0.3, 1200, 0, 10 * H).get("stopped")  # 0 = ingen grænse
+
+
+def test_thermostat_targets() -> None:
+    args = dict(band=1.0, boost=0.0, open_k=5.0, t_min=15.0, t_max=30.0, step=0.5)
+    assert thermostat_target(20.0, True, False, True, **args) == 21.0
+    assert thermostat_target(20.0, True, False, True, **{**args, "boost": 1.0}) == 22.0
+    assert thermostat_target(20.0, False, False, True, **args) == 25.0
+    assert thermostat_target(20.0, False, True, True, **args) == 15.0
+    assert thermostat_target(20.0, True, False, False, **args) == 20.0  # uden for fyringssæsonen: gulvet
+    assert thermostat_target(27.0, False, False, True, **args) == 30.0
+    assert thermostat_target(19.3, True, False, True, **args) == 20.5

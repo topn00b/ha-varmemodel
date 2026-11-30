@@ -68,12 +68,14 @@ def _at(series: list[tuple[float, float]], t: float) -> float | None:
 
 def learn_tank(temps: list[tuple[float, float]], runs: list[tuple[float, float]], hour_of: Any, amb: float = 20.0,
                targets: list[tuple[float, float]] | None = None, el: list[tuple[float, float]] | None = None,
-               prev: TankModel | None = None) -> TankModel:
+               prev: TankModel | None = None, gap_runs: list[tuple[float, float]] | None = None) -> TankModel:
     """Tankens model ud fra målinger.
 
     ``temps``: (tidspunkt, tanktemperatur) i tidsrækkefølge. ``runs``: (start, slut) for varmepumpens opvarmninger.
     ``hour_of``: funktion fra tidspunkt til lokal time på døgnet (0–23). ``targets``: (tidspunkt, mål) når målet ændres.
     ``el``: (tidspunkt, kWh) fra en elmåler, der tæller op. ``prev``: den forrige model – det, der ikke kan læres nu, beholdes.
+    ``gap_runs``: de opvarmninger, varmepumpen selv startede (startgrænsen læres kun af dem – en elpatron kan gå i gang tæt
+    på målet); uden dem gælder ``runs``.
 
     - Tab og forbrug: for hver hel time uden opvarmning (og uden for timen efter en – føleren er forsinket) ses på
       faldet. Tabet i ro læres af vinduer på seks sammenhængende rolige timer (glidende, en time ad gangen; et kortere
@@ -126,7 +128,8 @@ def learn_tank(temps: list[tuple[float, float]], runs: list[tuple[float, float]]
         x = _at(temps, a)
         after = [v for ts, v in temps if b <= ts <= b + 600]
         y = max(after) if after else _at(temps, b)
-        if x is not None and targets and (g := _at(targets, a + 60)) is not None and g - x >= 1 and a >= m.gap_t:
+        own = gap_runs is None or any(abs(a - ga) < 600 for ga, _gb in gap_runs)  # startet af varmepumpen selv
+        if own and x is not None and targets and (g := _at(targets, a + 60)) is not None and g - x >= 1 and a >= m.gap_t:
             gaps.append(g - x)  # også når tanken ikke steg (nogen brugte vand imens): opvarmningen gik i gang ved den afstand
         if x is None or y is None or y - x < 2:
             continue
@@ -146,6 +149,36 @@ def learn_tank(temps: list[tuple[float, float]], runs: list[tuple[float, float]]
         # over standarden)
         m.gap = round(min(min(gaps), m.gap), 1)
     return m
+
+
+def merge_runs(runs: list[tuple[float, float]], gap: float = 120.0) -> list[tuple[float, float]]:
+    """Opvarmninger lagt sammen, når de overlapper eller ligger tættere end ``gap`` sekunder (varmepumpen og elpatronen i
+    samme opvarmning – elpatronen kommer typisk nogle minutter efter og kan køre videre, når varmepumpen er stoppet)."""
+    out: list[list[float]] = []
+    for a, b in sorted(runs):
+        if out and a <= out[-1][1] + gap:
+            out[-1][1] = max(out[-1][1], b)
+        else:
+            out.append([a, b])
+    return [(a, b) for a, b in out]
+
+
+def heater_energy(on: list[tuple[float, bool]], power: list[tuple[float, float]] | None, kw: float, end: float) -> list[tuple[float, float]]:
+    """Elpatronens el som en tæller (tidspunkt, kWh lagt sammen) ud fra dens til/fra og – når der er en – effektmåleren
+    (kW); uden måler regnes med ``kw``, mens den er tændt. Et punkt ved hvert skift, så tælleren kan læses med ``_at``."""
+    ev = sorted([(t, "s", 1.0 if v else 0.0) for t, v in on] + [(t, "p", p) for t, p in (power or [])])
+    tot, last_t, is_on, p_now = 0.0, None, False, (None if power else kw)
+    out: list[tuple[float, float]] = []
+    for t, kind, v in [*ev, (end, "e", 0.0)]:
+        if last_t is not None and is_on and p_now is not None and t > last_t:
+            tot += p_now * (t - last_t) / 3600
+        last_t = t
+        if kind == "s":
+            is_on = v > 0
+        elif kind == "p":
+            p_now = v
+        out.append((t, round(tot, 4)))
+    return out
 
 
 def run_pause(runs: list[tuple[float, float]], comp_on: list[tuple[float, float]]) -> float | None:

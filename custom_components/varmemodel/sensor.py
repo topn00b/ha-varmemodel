@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from datetime import timedelta
 from typing import Any
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorStateClass
@@ -12,7 +13,21 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.util import dt as dt_util
 
 from . import VarmemodelConfigEntry
-from .const import CONF_COMPRESSOR, CONF_DEFROST, CONF_DHW_TEMP, CONF_HEAT, CONF_LOOP_RETURN, CONF_LOOP_SUPPLY, FIT_KEYS, SOURCE_HYDRONIC
+from homeassistant.helpers.event import async_track_time_change
+
+from .const import (
+    CONF_BLOCK_ENTITY,
+    CONF_COMPRESSOR,
+    CONF_DEFROST,
+    CONF_DHW_TEMP,
+    CONF_HEAT,
+    CONF_LOOP_RETURN,
+    CONF_LOOP_SUPPLY,
+    CONF_PRICE_ENTITY,
+    FIT_KEYS,
+    SOURCE_HYDRONIC,
+)
+from .zones import next_change, schedule_string
 from .coordinator import SourceState, VarmemodelCoordinator, after_red
 from .entity import VarmemodelEntity
 
@@ -27,6 +42,9 @@ def _ts_local(ts: float | None) -> str | None:
 async def async_setup_entry(hass: HomeAssistant, entry: VarmemodelConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback) -> None:
     c = entry.runtime_data
     async_add_entities([StatusSensor(c), MeasuresSensor(c)])
+    if c.conf.get(CONF_PRICE_ENTITY):
+        async_add_entities([PriceZoneSensor(c)])
+    async_add_entities([SeasonSensor(c)])
     for sid, s in c.sources.items():
         ents: list[SensorEntity] = []
         if s.kind == SOURCE_HYDRONIC:
@@ -270,7 +288,7 @@ class FloorLoopSensor(SourceEntity, SensorEntity):
     _attr_native_unit_of_measurement = "L/min"
     _attr_suggested_display_precision = 1
     _attr_icon = "mdi:pipe"
-    _unrecorded_attributes = frozenset({"typisk", "nætter", "ændringer", "åben"})
+    _unrecorded_attributes = frozenset({"typisk", "nætter", "ændringer", "åben", "bestemmer"})
 
     def __init__(self, coordinator: VarmemodelCoordinator, s: SourceState) -> None:
         super().__init__(coordinator, s, "floor_loop")
@@ -289,6 +307,8 @@ class FloorLoopSensor(SourceEntity, SensorEntity):
             "mønster": (v.get("nu") or {}).get("mønster"), "tid": (v.get("nu") or {}).get("tid"), "seneste": v.get("seneste"),
             "typisk": v.get("typisk"), "nætter": v.get("nætter"), "ændringer": v.get("ændringer"), "timer_med_rolig_drift": v.get("timer"),
             "åben": v.get("åben"),
+            # hvem bestemmer fremløbet, og hvilken regel er i brug – pr. døgn og 7 døgn (0.47.0)
+            "bestemmer": self.coordinator.who_decides(self.src),
             "metode": "flow = varmen i timen ÷ (4,18 × fordelerens fremløb − retur) i timer med rolig drift: kompressoren kørte hele "
                       "timen, ingen varmt vand, gulvkredsens pumpe kørte, hver telestat helt åben eller lukket, ΔT mindst 1,5 °C",
         }
@@ -342,6 +362,9 @@ class HotWaterSensor(SourceEntity, SensorEntity):
             "seneste_skrivning": ({"kl": _ts_local(last["t"]), "tilstand": last.get("state"), "mål": last.get("target"), "skrev": last.get("wrote"),
                                    "via": last.get("via")} if (last := d.get("last")) else None),
             "reserve_brugt": _ts_local((d.get("fallback") or {}).get("t")),
+            # elpatronen (0.47.0): tilstand, effekt og el i dag – kun når en elpatron er valgt
+            "elpatron": ({"tilstand": "on" if hz["on"] else "off", "kw": hz["kw"], "kwh_el_i_dag": hz["kwh_today"], "kørsler_i_dag": hz["runs_today"],
+                          "siden": _ts_local(hz.get("since")), "målt": hz["measured"]} if (hz := d.get("heater")) else None),
             "opdateret": _ts_local(d.get("updated")),
         }
 
@@ -408,6 +431,18 @@ class StatusSensor(VarmemodelEntity, SensorEntity):
         }
 
 
+def _bound_until(c: dict[str, Any], since: float | None, hydronic: bool) -> str | None:
+    """Hvornår styringens mindstetid slutter, når den holder on/off ud over planens ønske (fx »on til kl. 12:48«)."""
+    from .command import MIN_OFF, MIN_ON  # noqa: PLC0415
+
+    r = str(c.get("reason") or "")
+    if not since or since <= 0 or not r.startswith("holder mindst"):
+        return None
+    on = "tændt" in r
+    hold = (MIN_ON if on else MIN_OFF) if hydronic else (MIN_ON / 2 if on else MIN_OFF / 2)
+    return _ts_local(since + hold)
+
+
 def _room_name(coordinator: VarmemodelCoordinator, source: str) -> str:
     st = coordinator.hass.states.get(source)
     return (st.name if st else source.split(".")[-1]).removesuffix(" Temperature").removesuffix(" temperatur")
@@ -448,12 +483,14 @@ class RoomSensor(RoomEntity, SensorEntity):
         e = r.get("extra") or {}
         return {
             "temperaturføler": self.source,
-            "min_entitet": (cfg := next((x for x in self.coordinator.rooms_cfg if x["key"] == self.source), {})).get("min_entity"),
+            # gulvets entitet: hjælperen – eller Varmemodels eget tal for rummet (0.47.0), som kortet ændrer gulvet i
+            "min_entitet": ((cfg := next((x for x in self.coordinator.rooms_cfg if x["key"] == self.source), {})).get("min_entity")
+                            or self.coordinator._floor_eids.get(self.source)),
             "telestat": cfg.get("valve") or ("altid åben" if cfg.get("always_open") else None),
+            "termostat": cfg.get("thermostat"),
             "i_plan": cfg.get("in_plan"),
-            # Rummets gulv (min.) og loft (maks.) lige nu – til kortenes farver og planens grænser
-            "gulv": (self.coordinator._state_num(cfg.get("min_entity")) if cfg.get("min_entity")
-                     else (float(cfg["min"]) if cfg.get("min") is not None else None)),
+            # Rummets gulv (min.) og loft (maks.) lige nu – til kortenes farver og planens grænser (under ferie det sænkede)
+            "gulv": self.coordinator.room_floor(cfg) if cfg else None,
             "loft": float(cfg["max"]) if cfg.get("max") is not None else None,
             "varmekilde": (lambda s: s.name if s else None)(self.coordinator.room_source(next((x for x in self.coordinator.rooms_cfg if x["key"] == self.source), {}))),
             "tidskonstant_timer": e.get("time_constant_h"),
@@ -581,7 +618,10 @@ class PlanNowSensor(SourceEntity, SensorEntity):
                       **({"free": x["free"]} if x.get("free") is not None else {}),
                       **({"setpoint": x["setpoint"]} if x.get("setpoint") is not None else {}),
                       **({"preload": x["preload"]} if x.get("preload") else {}),
+                      **({"est": True} if x.get("est") else {}), **({"hold": True} if x.get("hold") else {}),
                       **{k: x[k] for k in ("wind", "loss", "sun", "sun_kw") if x.get(k) is not None}} for x in hrs],
+            # timer med anslået pris (samme time dagen før), til de rigtige priser kommer (0.47.0)
+            "est_from": _ts_local(next((x["ts"] for x in hrs if x.get("est")), None)),
             "kind": p.get("kind") or "hydronic", "caps": p.get("caps") or None, "e_min": p.get("e_min"), "e_max": p.get("e_max"),
             "rooms_forecast": p.get("rooms"),
             "rooms_check": self.coordinator.rooms_check or None,
@@ -659,6 +699,74 @@ class PlanCostSensor(SourceEntity, SensorEntity):
                 "horizon_h": self.coordinator.plan_meta.get("horizon_h"), "i_går": y or None, "i_går_timer": hrs,
                 # Varmemodel mod jævn drift og jævn drift med pause kl. 17–21: hvad samme varme havde kostet
                 "sammenligning": self.coordinator.compare_view(self.src)}
+
+
+class PriceZoneSensor(VarmemodelEntity, SensorEntity):
+    """Rød, gul og grøn lige nu efter Varmemodels egen regel (0.47.0): døgnets billigste tredjedel grøn, dyreste rød, og
+    over prisloftet altid rød (også et enkelt kvarter). Attributterne har zonerne for i dag og i morgen og kvartererne over
+    loftet, så andre automationer (opvasker, ladning, pumper) kan bruge samme regel."""
+
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = ["green", "yellow", "red"]
+
+    def __init__(self, coordinator: VarmemodelCoordinator) -> None:
+        super().__init__(coordinator, "price_zone")
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        # Zonen skifter på kvarteret – også mellem planens gennemregninger
+        self.async_on_remove(async_track_time_change(self.hass, lambda _now: self.async_write_ha_state(), minute=[0, 15, 30, 45], second=1))
+
+    @property
+    def native_value(self) -> str | None:
+        return self.coordinator.zone_now()
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        c = self.coordinator
+        now = time.time()
+        codes = c.zone_codes
+        today = dt_util.now().date()
+        def day_str(d: Any) -> str | None:
+            hrs = sorted(t for t in codes if dt_util.as_local(dt_util.utc_from_timestamp(t)).date() == d)
+            return "".join(codes[t] for t in hrs) or None
+        nc = next_change(codes, c.over_cap_q, now)
+        return {
+            "schedule": schedule_string(codes),
+            "today": day_str(today), "tomorrow": day_str(today + timedelta(days=1)),
+            "next_change": _ts_local(nc[0]) if nc else None, "next_zone": nc[1] if nc else None,
+            "price_cap": c.price_cap(),
+            "quarters_over_cap": [_ts_local(q) for q in sorted(c.over_cap_q)],
+            "quarters_over_cap_ahead": c.over_cap_count(now),
+            "used_by_plan": c.zones_used,
+            "rule": "cheapest third of the day green, most expensive third red, above the price cap red",
+            "block_entity": c.conf.get(CONF_BLOCK_ENTITY),
+        }
+
+
+class SeasonSensor(VarmemodelEntity, SensorEntity):
+    """Fyringssæsonen (0.47.0): »heating« eller »neutral« efter døgnets middel i vejrudsigten (hysterese og et døgns ventetid)
+    – og om der varmes efter »Drift«."""
+
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = ["heating", "neutral"]
+
+    def __init__(self, coordinator: VarmemodelCoordinator) -> None:
+        super().__init__(coordinator, "season")
+
+    @property
+    def native_value(self) -> str | None:
+        return self.coordinator.season().get("state")
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        c = self.coordinator
+        st = c.season()
+        pending = st.get("raw") != st.get("state") and st.get("raw_since")
+        return {"døgnets_middel": st.get("mean"), "siden": _ts_local(st.get("since")),
+                "skifter": ({"til": st.get("raw"), "kl": _ts_local(float(st["raw_since"]) + 86400)} if pending else None),
+                "under": c.setting("season_on_below"), "over": c.setting("season_off_above"),
+                "drift": c.operating_mode(), "varmer": c.heating_season()}
 
 
 class MeasuresSensor(VarmemodelEntity, SensorEntity):
@@ -740,6 +848,8 @@ class CommandSensor(SourceEntity, SensorEntity):
             "setpoint": c.get("setpoint"), "fan_mode": c.get("fan_mode"), "preset": c.get("preset"), "step": c.get("step"),
             "reason": c.get("reason"),
             "since": _ts_local(since) if since and since > 0 else None,
+            # styringens binding (0.47.0): holder den on/off ud over planens ønske, til hvornår (mindstetiderne)
+            "bound_until": _bound_until(c, since, self.src.kind == SOURCE_HYDRONIC),
             "writes_today": c.get("writes", 0), "switches_today": c.get("flips", 0), "heat_in_blocked_today": c.get("blocked_on", 0),
             "written_today": self.coordinator.written_today(self.src),
             # varmer i en blokeret periode efter Varmemodels egen regel (balance/komfort: et rum er for langt under gulvet)

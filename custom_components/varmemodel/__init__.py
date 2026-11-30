@@ -170,6 +170,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: VarmemodelConfigEntry) -
 
 
 async def _async_reload(hass: HomeAssistant, entry: VarmemodelConfigEntry) -> None:
+    import time  # noqa: PLC0415
+
+    c = getattr(entry, "runtime_data", None)
+    if c is not None and time.time() < float(getattr(c, "_bulk_until", 0.0) or 0.0):
+        return  # »Overtag hjælperne«: én samlet genindlæsning er allerede planlagt
     await hass.config_entries.async_reload(entry.entry_id)
 
 

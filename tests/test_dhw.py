@@ -205,3 +205,23 @@ def test_start_threshold_only_learns_from_runs_after_a_correction() -> None:
     new = learn_tank(temps, runs, lambda ts: 0, targets=targets, prev=TankModel(gap=11.0, gap_t=60 * 200.0))
     assert new.gap == 11.0 and new.gap_t == 60 * 200.0  # kun den nye opvarmning tæller (45 − 34 = 11)
     assert TankModel.from_dict(new.as_dict()).gap_t == 60 * 200.0
+
+
+def test_heater_runs_merge_and_energy() -> None:
+    """Elpatronen i opvarmningerne (0.47.0): varmepumpens og elpatronens kørsler lægges sammen, elpatronens el regnes af
+    effekten (eller mærkeeffekten), og startgrænsen læres kun af varmepumpens egne starter."""
+    from custom_components.varmemodel.dhw import heater_energy, merge_runs
+
+    assert merge_runs([(0, 1200), (600, 2400), (2450, 3000), (5000, 5600)]) == [(0, 3000), (5000, 5600)]
+    # uden måler: 3 kW i 20 min. = 1 kWh
+    cum = heater_energy([(0, False), (600, True), (1800, False)], None, 3.0, 3600)
+    assert abs(cum[-1][1] - 1.0) < 1e-6
+    # med måler: 2,8 kW de første 10 min., 2,9 de næste 10
+    cum = heater_energy([(600, True), (1800, False)], [(600, 2.8), (1200, 2.9)], 3.0, 3600)
+    assert abs(cum[-1][1] - (2.8 + 2.9) / 6) < 1e-3
+    # en elpatron, der går i gang tæt på målet, lærer ikke varmepumpen en lille startgrænse
+    temps = [(t, 44.0 + (t - 1000) / 600 if t >= 1000 else 44.0) for t in range(0, 4000, 60)]
+    m = learn_tank(temps, [(1000, 1600)], lambda ts: 12, 20.0, targets=[(0, 45.0)], gap_runs=[])
+    assert m.gap == 5.0
+    m = learn_tank(temps, [(1000, 1600)], lambda ts: 12, 20.0, targets=[(0, 45.0)])
+    assert m.gap == 1.0

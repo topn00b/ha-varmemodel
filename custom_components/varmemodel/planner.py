@@ -42,6 +42,9 @@ class PlanHour:
     # sol-led, og husets gratis varme fra solen i forhold til normalen (kW: over 0 i solskin, under 0 når det er overskyet)
     sun: float | None = None
     sun_kw: float = 0.0
+    # Anslået time (0.47.0): prisen er endnu ikke kendt (morgendagens kommer først ved middagstid) og er sat til samme time
+    # dagen før – så planen ser hen over midnat, også om formiddagen
+    est: bool = False
 
 
 @dataclass
@@ -715,7 +718,7 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
         cop = _cop(model, h.t_out, pw, target) * fg[i] if p > 0 else None
         e_el = p / cop if cop else 0.0
         plan.hours.append({"ts": h.ts, "heat_kw": p, "flow": flow,
-                           "price": round(h.price, 3), "t_out": round(h.t_out, 1), "blocked": h.blocked,
+                           "price": round(h.price, 3), "t_out": round(h.t_out, 1), "blocked": h.blocked, **({"est": True} if h.est else {}),
                            "cop": round(cop, 2) if cop else None, "cost": round(e_el * h.price, 2),
                            "preload": round(pq[i], 2), **({"free": round(fr[i], 2)} if 0 < fr[i] < 1 else {}),
                            **({"dhw": round(1 - av[i] / fr[i], 2)} if fr[i] > 0 and av[i] < fr[i] - 1e-9 else {}),
@@ -891,7 +894,7 @@ def make_air_plan(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 0
         if e > 0:
             setpoint = sp if sp is not None else round(2 * (max((need(r, i) for r in planned), default=21.0) + 1.0)) / 2
         plan.hours.append({"ts": h.ts, "heat_kw": e, "el_kw": e, "flow": None, "setpoint": setpoint,
-                           "price": round(h.price, 3), "t_out": round(h.t_out, 1), "blocked": h.blocked, "cop": None,
+                           "price": round(h.price, 3), "t_out": round(h.t_out, 1), "blocked": h.blocked, "cop": None, **({"est": True} if h.est else {}),
                            "cost": round(e * h.price, 2), "preload": round(pq[i], 2), "hold": i in held, **_wind_out(h)})
         plan.el_kwh += e
         plan.cost_kr += e * h.price
@@ -917,7 +920,8 @@ def plan_input_dump(hours: list[PlanHour], model: SourceModel, rooms: list[PlanR
         "hours": [{"h": (h.ts - t0) // 3600, "price": h.price, "t_out": h.t_out, "blocked": h.blocked,
                    **({"free": h.free, "free_end": h.free_end} if h.free < 1 else {}),
                    **({"loss": h.loss} if h.loss != 1 else {}), **({"wind": h.wind} if h.wind is not None else {}),
-                   **({"sun": h.sun} if h.sun is not None else {}), **({"sun_kw": h.sun_kw} if h.sun_kw else {})} for h in hours],
+                   **({"sun": h.sun} if h.sun is not None else {}), **({"sun_kw": h.sun_kw} if h.sun_kw else {}),
+                   **({"est": True} if h.est else {})} for h in hours],
         "model": asdict(model),
         "rooms": [{**asdict(r), "name": f"rum_{i + 1}"} for i, r in enumerate(rooms)],
         "target": target,

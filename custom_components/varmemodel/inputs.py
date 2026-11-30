@@ -185,18 +185,26 @@ def wind_loss_factor(v: float | None, pct: float, mean: float, lo: float = 0.85,
     return max(lo, min(hi, (1 + w * v) / (1 + w * mean)))
 
 
+EST_HORIZON_H = 24  # timer frem, planen mindst ser – manglende priser anslås med samme time dagen før (0.47.0)
+
+
 def build_hours(h0: int, prices: dict[int, float], forecast: dict[int, float], blocks: dict[int, bool], t_now: float | None,
-                horizon: int, safety_hours: int = 24) -> tuple[list[PlanHour], bool]:
+                horizon: int, safety_hours: int = 24, est_hours: int = EST_HORIZON_H) -> tuple[list[PlanHour], bool]:
     """Planens timer fra nu (UTC-timer).
 
     Mangler prisen for én enkelt time (fx når uret stilles tilbage, og to lokale timer
-    hedder det samme), bruges snittet af nabotimerne. Mangler alle priser, laves en nødplan
+    hedder det samme), bruges snittet af nabotimerne. Når priserne slutter (morgendagens kommer først ved middagstid),
+    anslås resten op til ``est_hours`` timer frem med samme time et døgn før (eller to) – og blokeringen med den – så planen
+    om formiddagen ser hen over midnat (0.47.0: 29/11 gav 25 af 33 planer kl. 08–12 ingen varme, fordi planen sluttede ved
+    midnat, og behovet efter midnat ikke var med). Timerne er mærket ``est``. Mangler alle priser, laves en nødplan
     med flad pris, så rummene stadig holdes varme (anden værdi = True)."""
     t_def = t_now if t_now is not None else 5.0
     hours: list[PlanHour] = []
     for k in range(horizon):
         ts = h0 + k * 3600
         p = prices.get(ts)
+        est = False
+        b = blocks.get(ts)
         if p is None:
             prev = hours[-1].price if hours else prices.get(ts - 3600)
             nxt = prices.get(ts + 3600)
@@ -204,9 +212,13 @@ def build_hours(h0: int, prices: dict[int, float], forecast: dict[int, float], b
                 p = (prev + nxt) / 2
             elif not hours and nxt is not None:
                 p = nxt
+            elif hours and k < est_hours and (src := next((ts - d * 86400 for d in (1, 2) if ts - d * 86400 in prices), None)) is not None:
+                p, est = prices[src], True
+                if b is None:
+                    b = blocks.get(src)
             else:
                 break
-        hours.append(PlanHour(ts=ts, price=p, t_out=forecast.get(ts, t_def), blocked=bool(blocks.get(ts, False))))
+        hours.append(PlanHour(ts=ts, price=p, t_out=forecast.get(ts, t_def), blocked=bool(b), est=est))
     if hours:
         return hours, False
     return [PlanHour(ts=h0 + k * 3600, price=1.0, t_out=forecast.get(h0 + k * 3600, t_def), blocked=bool(blocks.get(h0 + k * 3600, False)))

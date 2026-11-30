@@ -927,3 +927,27 @@ def test_air_plan_holds_rooms_in_blocked_hours_on_balance() -> None:
     # en time over prisloftet er ikke med i ``hold_hours``: dér varmes der ikke, heller ikke på balance
     part = make_air_plan(hs, [room], e_min=0.3, e_max=1.0, red_allowance=1.0, hold_hours=hold - {hs[5].ts})
     assert next(h for h in part.hours if h["ts"] == hs[5].ts)["heat_kw"] == 0
+
+
+def test_build_hours_estimates_missing_prices_from_the_day_before() -> None:
+    """Horisonten om formiddagen (0.47.0): når priserne slutter ved midnat, anslås de næste timer op til et døgn frem med
+    samme time dagen før – og blokeringen med den – så planen ser hen over midnat. Timerne er mærket ``est``."""
+    from custom_components.varmemodel.inputs import build_hours
+
+    day0 = 1_800_000_000 // 86400 * 86400
+    prices = {day0 + k * 3600: 1.0 + k / 10 for k in range(24)}
+    blocks = {day0 + 18 * 3600: True}
+    h0 = day0 + 8 * 3600
+    hours, safety = build_hours(h0, prices, {}, blocks, 5.0, 48)
+    assert not safety and len(hours) == 24 and hours[-1].ts == h0 + 23 * 3600
+    known = [h for h in hours if not h.est]
+    est = [h for h in hours if h.est]
+    assert len(known) == 16 and len(est) == 8 and est[0].ts == day0 + 24 * 3600 and est[0].price == 1.0
+    # i morgen kl. 18 er uden for de 24 timer; i dag kl. 18 er blokeret og kendt
+    assert hours[10].blocked and not hours[10].est
+    # sent på dagen rækker de anslåede timer til næste formiddag, og blokeringen følger med
+    hours, _ = build_hours(day0 + 20 * 3600, {**prices}, {}, {day0 + 7 * 3600: True}, 5.0, 48)
+    assert len(hours) == 24 and any(h.est and h.blocked and h.ts == day0 + 31 * 3600 for h in hours)
+    # uden anslag (est_hours=0) slutter planen ved midnat som før
+    hours, _ = build_hours(h0, prices, {}, blocks, 5.0, 48, est_hours=0)
+    assert len(hours) == 16

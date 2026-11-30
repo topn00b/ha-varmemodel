@@ -22,7 +22,9 @@
           "block_now_states": "Blokerende tilstande",
           "block_quarters_entity": "Blokerede kvarterer (valgfri)",
           "price_cap_entity": "Prisloft (tal-hjælper)",
-          "ground_temp": "Jordtemperatur"
+          "ground_temp": "Jordtemperatur",
+          "notify": "Send beskeder til (valgfri)",
+          "notify_url": "Siden beskeden åbner (valgfri)"
         },
         "data_description": {
           "weather": "Fx Met.no. Vind, vindretning, skydække og UV gemmes time for time, så vindens og solens betydning kan regnes ud.",
@@ -36,7 +38,9 @@
           "block_now_states": "Kommasepareret, fx »rød, on«.",
           "block_quarters_entity": "Lad feltet stå tomt, så regner Varmemodel selv kvartererne over prisloftet ud fra elprisen. Ellers en sensor med attributten »kvarterer« (starttider for blokerede kvarterer). En time med mindst 2 af dem planlægges som blokeret, så varmen lægges før.",
           "price_cap_entity": "Tal-hjælperen med prisloftet i kr pr. kWh el. Kvarterer, hvor elprisen ligger over loftet, er blokeret – ingen varme. Loftet vises i Varmemodels fane og kan ændres dér.",
-          "ground_temp": "Typisk jordtemperatur i kælderdybde (ca. 8–10 °C i Danmark)."
+          "ground_temp": "Typisk jordtemperatur i kælderdybde (ca. 8–10 °C i Danmark).",
+          "notify": "Notify-tjenester, der får Varmemodels beskeder direkte (problemer forude, manglende data, fejl) – fx telefonens app. Uden en sender Varmemodel kun hændelsen varmemodel_varsel til dine egne automationer.",
+          "notify_url": "Fx /dashboard-varme – et tryk på beskeden på telefonen åbner den."
         }
       }
     },
@@ -66,7 +70,9 @@
           "block_now_states": "Blokerende tilstande",
           "block_quarters_entity": "Blokerede kvarterer (valgfri)",
           "price_cap_entity": "Prisloft (tal-hjælper)",
-          "ground_temp": "Jordtemperatur"
+          "ground_temp": "Jordtemperatur",
+          "notify": "Send beskeder til (valgfri)",
+          "notify_url": "Siden beskeden åbner (valgfri)"
         },
         "data_description": {
           "weather": "Fx Met.no. Vind, vindretning, skydække og UV gemmes time for time, så vindens og solens betydning kan regnes ud.",
@@ -80,7 +86,9 @@
           "block_now_states": "Kommasepareret, fx »rød, on«.",
           "block_quarters_entity": "Lad feltet stå tomt, så regner Varmemodel selv kvartererne over prisloftet ud fra elprisen. Ellers en sensor med attributten »kvarterer« (starttider for blokerede kvarterer). En time med mindst 2 af dem planlægges som blokeret, så varmen lægges før.",
           "price_cap_entity": "Tal-hjælperen med prisloftet i kr pr. kWh el. Kvarterer, hvor elprisen ligger over loftet, er blokeret – ingen varme. Loftet vises i Varmemodels fane og kan ændres dér.",
-          "ground_temp": "Typisk jordtemperatur i kælderdybde (ca. 8–10 °C i Danmark)."
+          "ground_temp": "Typisk jordtemperatur i kælderdybde (ca. 8–10 °C i Danmark).",
+          "notify": "Notify-tjenester, der får Varmemodels beskeder direkte (problemer forude, manglende data, fejl) – fx telefonens app. Uden en sender Varmemodel kun hændelsen varmemodel_varsel til dine egne automationer.",
+          "notify_url": "Fx /dashboard-varme – et tryk på beskeden på telefonen åbner den."
         }
       }
     },
@@ -215,6 +223,21 @@
       },
       "floor_loop": {
         "name": "Gulvkredsens flow"
+      },
+      "price_zone": {
+        "name": "Priszone",
+        "state": {
+          "green": "grøn",
+          "yellow": "gul",
+          "red": "rød"
+        }
+      },
+      "season": {
+        "name": "Fyringssæson",
+        "state": {
+          "heating": "fyring",
+          "neutral": "neutral"
+        }
       }
     },
     "button": {
@@ -223,6 +246,9 @@
       },
       "air_relearn": {
         "name": "Lær stigen fra historikken"
+      },
+      "take_over_helpers": {
+        "name": "Overtag hjælperne"
       }
     },
     "select": {
@@ -295,6 +321,15 @@
         "state": {
           "house": "som huset"
         }
+      },
+      "operating_mode": {
+        "name": "Drift",
+        "state": {
+          "auto": "auto",
+          "heating": "varme",
+          "off": "off",
+          "cooling": "køling"
+        }
       }
     },
     "number": {
@@ -327,11 +362,50 @@
       },
       "dhw_high": {
         "name": "Varmt vand: højt (bad nu, før lange blokeringer)"
+      },
+      "dhw_heater_kw": {
+        "name": "Elpatronens effekt"
+      },
+      "price_cap": {
+        "name": "Prisloft"
+      },
+      "room_floor_device": {
+        "name": "Gulv"
+      },
+      "vacation_drop": {
+        "name": "Ferie sænker gulvene med"
+      },
+      "thermostat_open": {
+        "name": "Termostater åbnes med, når varmepumpen er slukket"
+      },
+      "circulation_stop_dt": {
+        "name": "Cirkulation slut under fordelerens ΔT"
+      },
+      "circulation_stop_min": {
+        "name": "Cirkulation slut efter lav ΔT i"
+      },
+      "circulation_max_h": {
+        "name": "Cirkulation højst"
+      },
+      "season_on_below": {
+        "name": "Fyringssæson under"
+      },
+      "season_off_above": {
+        "name": "Ingen fyringssæson over"
+      },
+      "dhw_boost_hours": {
+        "name": "Bad nu gælder højst"
       }
     },
     "binary_sensor": {
       "missing_data": {
         "name": "Mangler data"
+      },
+      "circulation_stopped": {
+        "name": "Cirkulation stoppet"
+      },
+      "loop_pump_running": {
+        "name": "Gulvkredsens pumpe kører"
       }
     },
     "switch": {
@@ -352,6 +426,24 @@
       },
       "air_vent_control": {
         "name": "Varmemodel styrer ventilationen"
+      },
+      "red_blocks": {
+        "name": "Rød: ingen varme"
+      },
+      "im_cold": {
+        "name": "Jeg fryser"
+      },
+      "vacation": {
+        "name": "Ferie"
+      },
+      "thermostat_control": {
+        "name": "Varmemodel styrer termostaterne"
+      },
+      "circulation_stop": {
+        "name": "Cirkulation efter stop"
+      },
+      "bath_now": {
+        "name": "Bad nu"
       }
     },
     "time": {
@@ -405,7 +497,9 @@
             "onoff_fallback": "Tænd/sluk – reserve (en anden climate-entitet for samme varmepumpe)",
             "loop_supply_temp": "Gulvkredsens fremløb (fordeler ind)",
             "loop_return_temp": "Gulvkredsens retur (fordeler retur)",
-            "loop_pump": "Gulvkredsens pumpe kører"
+            "loop_pump": "Gulvkredsens pumpe kører",
+            "dhw_heater": "Elpatronen kører (valgfri)",
+            "dhw_heater_power": "Elpatronens effekt (valgfri)"
           },
           "data_description": {
             "heat_energy": "Uden den kan COP, varmetab og gulvets afgivelse ikke regnes ud.",
@@ -422,7 +516,9 @@
             "onoff_fallback": "Bruges, når den primære ikke svarer, eller når varmepumpen ikke står som ønsket halvandet minut efter en tænd/sluk – fx lokal Modbus som primær og producentens sky som reserve.",
             "loop_supply_temp": "Valgfri. Vandets temperatur ind i gulvkredsen ved fordeleren. Med fremløb og retur lærer Varmemodel gulvenes neutrale retur – returen, når kredsen ikke får varme – og lader aldrig fremløbsmålet gå under den plus det løft, der giver varme.",
             "loop_return_temp": "Valgfri. Vandet, der kommer tilbage fra gulvene. Målt inde i huset bliver det ikke kølet af vand, der har stået stille i udedelen.",
-            "loop_pump": "Valgfri. Tændt, mens gulvkredsen cirkulerer (fx en ekstra cirkulationspumpe). Den neutrale retur aflæses først, når den har kørt i 10 minutter."
+            "loop_pump": "Valgfri. Tændt, mens gulvkredsen cirkulerer (fx en ekstra cirkulationspumpe). Den neutrale retur aflæses først, når den har kørt i 10 minutter.",
+            "dhw_heater": "En binær føler, der er on, mens elpatronen i tanken kører. Så kører en opvarmning med elpatronen alene færdig til målet, og dens el tæller med i prisen pr. grad.",
+            "dhw_heater_power": "Dens effekt i W eller kW. Uden den regnes med tallet »Elpatronens effekt«, mens den kører."
           }
         },
         "air_air": {
@@ -473,7 +569,8 @@
             "neighbours": "Nabozoner",
             "heat_source": "Varmekilde",
             "extra_sources": "Andre varmekilder",
-            "maximum": "Maks.-temperatur (loft)"
+            "maximum": "Maks.-temperatur (loft)",
+            "thermostat": "Termostat (valgfri)"
           },
           "data_description": {
             "minimum_entity": "Fx en input_number med rummets laveste komforttemperatur.",
@@ -483,7 +580,8 @@
             "neighbours": "Temperaturfølere i tilstødende zoner, fx kælderen under stueetagen eller trappeopgangen. Modellen lærer, hvor meget varme der går imellem.",
             "heat_source": "Den varmekilde, som rummets termostat eller telestat styrer, og som varmer rummet direkte. Tom = rummet lærer af alle kilder.",
             "extra_sources": "Kilder der også varmer rummet direkte. Rummet lærer kun af sin egen og disse kilder – varme der kommer fra andre rum, læres via nabozoner. Kilder der kører på samme tider kan ikke skilles ad af data alene.",
-            "maximum": "Luft-luft-planen varmer aldrig rummet over dette."
+            "maximum": "Luft-luft-planen varmer aldrig rummet over dette.",
+            "thermostat": "Rummets termostat. Med »Varmemodel styrer termostaterne« on sættes den til gulv + bånd, mens varmepumpen varmer, åbnes, mens den er slukket, og lukkes, når cirkulationen ikke giver mere."
           }
         },
         "reconfigure": {
@@ -500,7 +598,8 @@
             "neighbours": "Nabozoner",
             "heat_source": "Varmekilde",
             "extra_sources": "Andre varmekilder",
-            "maximum": "Maks.-temperatur (loft)"
+            "maximum": "Maks.-temperatur (loft)",
+            "thermostat": "Termostat (valgfri)"
           },
           "data_description": {
             "minimum_entity": "Fx en input_number med rummets laveste komforttemperatur.",
@@ -510,7 +609,8 @@
             "neighbours": "Temperaturfølere i tilstødende zoner, fx kælderen under stueetagen eller trappeopgangen. Modellen lærer, hvor meget varme der går imellem.",
             "heat_source": "Den varmekilde, som rummets termostat eller telestat styrer, og som varmer rummet direkte. Tom = rummet lærer af alle kilder.",
             "extra_sources": "Kilder der også varmer rummet direkte. Rummet lærer kun af sin egen og disse kilder – varme der kommer fra andre rum, læres via nabozoner. Kilder der kører på samme tider kan ikke skilles ad af data alene.",
-            "maximum": "Luft-luft-planen varmer aldrig rummet over dette."
+            "maximum": "Luft-luft-planen varmer aldrig rummet over dette.",
+            "thermostat": "Rummets termostat. Med »Varmemodel styrer termostaterne« on sættes den til gulv + bånd, mens varmepumpen varmer, åbnes, mens den er slukket, og lukkes, når cirkulationen ikke giver mere."
           }
         }
       },

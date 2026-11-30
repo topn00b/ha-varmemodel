@@ -12,13 +12,27 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from . import VarmemodelConfigEntry
 import time as _time
 
-from .const import AIR_BOOST, AIR_SWITCH, AIR_VENT_SWITCH, CONF_ASSIST, CONF_DHW_SWITCH, CONF_DHW_TEMP, CONF_FLOW_TARGET, CONF_ONOFF_TARGET, DHW_CONTROL, FLOW_SWITCH, HYDRO_SWITCH
+from .const import BATH_NOW, CIRC_SWITCH, CONF_BOOST_ENTITY, CONF_DHW_BOOST, CONF_LOOP_RETURN, CONF_LOOP_SUPPLY, IM_COLD, SOURCE_HYDRONIC, THERMO_SWITCH, HOUSE_SWITCHES, AIR_BOOST, AIR_SWITCH, AIR_VENT_SWITCH, CONF_ASSIST, CONF_DHW_SWITCH, CONF_DHW_TEMP, CONF_FLOW_TARGET, CONF_ONOFF_TARGET, DHW_CONTROL, FLOW_SWITCH, HYDRO_SWITCH
+from .entity import VarmemodelEntity
 from .sensor import SourceEntity
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: VarmemodelConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback) -> None:
     c = entry.runtime_data
+    hyd = any(x.kind == SOURCE_HYDRONIC for x in c.sources.values())
+    # »Jeg fryser« for huset kun med en vandbåren kilde og uden en valgt hjælper (0.47.0)
+    async_add_entities([HouseSwitch(c, k) for k in HOUSE_SWITCHES if k != IM_COLD or (hyd and not c.conf.get(CONF_BOOST_ENTITY))])
     for sid, s in c.sources.items():
+        if s.kind == SOURCE_HYDRONIC:
+            ents = []
+            if c.thermostat_rooms(s):
+                ents.append(SourceFlagSwitch(c, s, THERMO_SWITCH, False))
+            if s.eid(CONF_LOOP_SUPPLY) and s.eid(CONF_LOOP_RETURN):
+                ents.append(SourceFlagSwitch(c, s, CIRC_SWITCH, True))
+            if s.eid(CONF_DHW_TEMP) and not s.eid(CONF_DHW_BOOST):
+                ents.append(SourceTimedSwitch(c, s, BATH_NOW))
+            if ents:
+                async_add_entities(ents, config_subentry_id=sid)
         if c.air_climate(s):
             async_add_entities([AirControlSwitch(c, s), AirBoostSwitch(c, s)], config_subentry_id=sid)
             if s.conf.get(CONF_ASSIST):
@@ -30,6 +44,89 @@ async def async_setup_entry(hass: HomeAssistant, entry: VarmemodelConfigEntry, a
                 async_add_entities([HydroControlSwitch(c, s)], config_subentry_id=sid)
             if s.eid(CONF_DHW_TEMP) and s.eid(CONF_DHW_SWITCH):
                 async_add_entities([DhwControlSwitch(c, s)], config_subentry_id=sid)
+
+
+class HouseSwitch(VarmemodelEntity, SwitchEntity):
+    """Husets egne valg som kontakter (0.47.0), fx »Rød: ingen varme«."""
+
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(self, coordinator: Any, key: str) -> None:
+        super().__init__(coordinator, key)
+        self.key = key
+
+    @property
+    def is_on(self) -> bool:
+        return self.coordinator.flag(self.key)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        hours = self.coordinator._timed_hours(self.key)
+        return {"until": _until(self.coordinator.flag_since(self.key), hours)} if hours is not None else None
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self.coordinator.async_set_flag(self.key, True)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self.coordinator.async_set_flag(self.key, False)
+
+
+class SourceFlagSwitch(SourceEntity, SwitchEntity):
+    """En vandbåren kildes valg som kontakt (0.47.0): »Varmemodel styrer termostaterne«, »Cirkulation efter stop«."""
+
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(self, coordinator: Any, s: Any, key: str, default: bool) -> None:
+        super().__init__(coordinator, s, key)
+        self.key, self.default = key, default
+
+    @property
+    def is_on(self) -> bool:
+        return bool(self.coordinator.settings.get(f"{self.src.sid}.{self.key}", self.default))
+
+    async def _set(self, on: bool) -> None:
+        self.coordinator.settings[f"{self.src.sid}.{self.key}"] = on
+        await self.coordinator._save()
+        await self.coordinator.async_replan()
+        await self.coordinator._house_tick()
+        self.coordinator._notify()
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self._set(True)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self._set(False)
+
+
+class SourceTimedSwitch(SourceEntity, SwitchEntity):
+    """»Bad nu« pr. vandbåren kilde (0.47.0): varmt vand »højt« med det samme – slår sig selv fra efter »Bad nu gælder højst«."""
+
+    def __init__(self, coordinator: Any, s: Any, key: str) -> None:
+        super().__init__(coordinator, s, key)
+        self.key = key
+
+    @property
+    def is_on(self) -> bool:
+        return self.coordinator.flag(self.key, self.src)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        since = self.coordinator.flag_since(self.key, self.src)
+        return {"until": _until(since, self.coordinator._timed_hours(self.key))}
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self.coordinator.async_set_flag(self.key, True, self.src)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self.coordinator.async_set_flag(self.key, False, self.src)
+
+
+def _until(since: float | None, hours: float | None) -> str | None:
+    from homeassistant.util import dt as dt_util
+
+    if since is None or hours is None:
+        return None
+    return dt_util.as_local(dt_util.utc_from_timestamp(since + hours * 3600)).isoformat()
 
 
 class AirControlSwitch(SourceEntity, SwitchEntity):

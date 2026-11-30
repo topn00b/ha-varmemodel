@@ -22,7 +22,9 @@
           "block_now_states": "Blocking states",
           "block_quarters_entity": "Blocked quarter-hours (optional)",
           "price_cap_entity": "Price cap (number helper)",
-          "ground_temp": "Ground temperature"
+          "ground_temp": "Ground temperature",
+          "notify": "Send messages to (optional)",
+          "notify_url": "Page the message opens (optional)"
         },
         "data_description": {
           "weather": "E.g. Met.no. Wind, direction, cloud cover and UV are stored hourly so the effect of wind and sun can be calibrated.",
@@ -36,7 +38,9 @@
           "block_now_states": "Comma separated, e.g. “red, on”.",
           "block_quarters_entity": "Leave empty and Varmemodel works out the quarter-hours above the price cap from the electricity price itself. Otherwise a sensor with the attribute “kvarterer” (start times of blocked quarter-hours). An hour with at least 2 of them is planned as blocked, so heat is placed before it.",
           "price_cap_entity": "The number helper holding the price cap in currency per kWh electricity. Quarter-hours priced above the cap are blocked – no heating. The cap is shown in the Varmemodel tab and can be changed there.",
-          "ground_temp": "Typical ground temperature at basement depth (about 8–10 °C in Northern Europe)."
+          "ground_temp": "Typical ground temperature at basement depth (about 8–10 °C in Northern Europe).",
+          "notify": "Notify services that get Varmemodel's messages directly (problems ahead, missing data, faults) – for example your phone's mobile app. Without one, Varmemodel only fires the event varmemodel_varsel for your own automations.",
+          "notify_url": "For example /dashboard-heating – tapping the message on the phone opens it."
         }
       }
     },
@@ -66,7 +70,9 @@
           "block_now_states": "Blocking states",
           "block_quarters_entity": "Blocked quarter-hours (optional)",
           "price_cap_entity": "Price cap (number helper)",
-          "ground_temp": "Ground temperature"
+          "ground_temp": "Ground temperature",
+          "notify": "Send messages to (optional)",
+          "notify_url": "Page the message opens (optional)"
         },
         "data_description": {
           "weather": "E.g. Met.no. Wind, direction, cloud cover and UV are stored hourly so the effect of wind and sun can be calibrated.",
@@ -80,7 +86,9 @@
           "block_now_states": "Comma separated, e.g. “red, on”.",
           "block_quarters_entity": "Leave empty and Varmemodel works out the quarter-hours above the price cap from the electricity price itself. Otherwise a sensor with the attribute “kvarterer” (start times of blocked quarter-hours). An hour with at least 2 of them is planned as blocked, so heat is placed before it.",
           "price_cap_entity": "The number helper holding the price cap in currency per kWh electricity. Quarter-hours priced above the cap are blocked – no heating. The cap is shown in the Varmemodel tab and can be changed there.",
-          "ground_temp": "Typical ground temperature at basement depth (about 8–10 °C in Northern Europe)."
+          "ground_temp": "Typical ground temperature at basement depth (about 8–10 °C in Northern Europe).",
+          "notify": "Notify services that get Varmemodel's messages directly (problems ahead, missing data, faults) – for example your phone's mobile app. Without one, Varmemodel only fires the event varmemodel_varsel for your own automations.",
+          "notify_url": "For example /dashboard-heating – tapping the message on the phone opens it."
         }
       }
     },
@@ -215,6 +223,21 @@
       },
       "floor_loop": {
         "name": "Floor loop flow"
+      },
+      "price_zone": {
+        "name": "Price zone",
+        "state": {
+          "green": "green",
+          "yellow": "yellow",
+          "red": "red"
+        }
+      },
+      "season": {
+        "name": "Heating season",
+        "state": {
+          "heating": "heating",
+          "neutral": "neutral"
+        }
       }
     },
     "button": {
@@ -223,6 +246,9 @@
       },
       "air_relearn": {
         "name": "Relearn ladder from history"
+      },
+      "take_over_helpers": {
+        "name": "Take over helpers"
       }
     },
     "select": {
@@ -295,6 +321,15 @@
         "state": {
           "house": "same as the house"
         }
+      },
+      "operating_mode": {
+        "name": "Operation",
+        "state": {
+          "auto": "auto",
+          "heating": "heating",
+          "off": "off",
+          "cooling": "cooling"
+        }
       }
     },
     "number": {
@@ -327,11 +362,50 @@
       },
       "dhw_high": {
         "name": "Hot water: high"
+      },
+      "dhw_heater_kw": {
+        "name": "Booster heater power"
+      },
+      "price_cap": {
+        "name": "Price cap"
+      },
+      "room_floor_device": {
+        "name": "Floor"
+      },
+      "vacation_drop": {
+        "name": "Vacation lowers the floors by"
+      },
+      "thermostat_open": {
+        "name": "Thermostats open by when the heat pump is off"
+      },
+      "circulation_stop_dt": {
+        "name": "Circulation ends below manifold ΔT"
+      },
+      "circulation_stop_min": {
+        "name": "Circulation ends after low ΔT for"
+      },
+      "circulation_max_h": {
+        "name": "Circulation at most"
+      },
+      "season_on_below": {
+        "name": "Heating season below"
+      },
+      "season_off_above": {
+        "name": "No heating season above"
+      },
+      "dhw_boost_hours": {
+        "name": "Bath now lasts at most"
       }
     },
     "binary_sensor": {
       "missing_data": {
         "name": "Missing data"
+      },
+      "circulation_stopped": {
+        "name": "Circulation stopped"
+      },
+      "loop_pump_running": {
+        "name": "Floor loop pump running"
       }
     },
     "switch": {
@@ -352,6 +426,24 @@
       },
       "air_vent_control": {
         "name": "Varmemodel controls ventilation"
+      },
+      "red_blocks": {
+        "name": "Red hours: no heating"
+      },
+      "im_cold": {
+        "name": "I'm cold"
+      },
+      "vacation": {
+        "name": "Vacation"
+      },
+      "thermostat_control": {
+        "name": "Varmemodel controls the thermostats"
+      },
+      "circulation_stop": {
+        "name": "Circulation after a stop"
+      },
+      "bath_now": {
+        "name": "Bath now"
       }
     },
     "time": {
@@ -405,7 +497,9 @@
             "onoff_fallback": "On/off fallback (another climate entity for the same heat pump)",
             "loop_supply_temp": "Floor loop supply (manifold in)",
             "loop_return_temp": "Floor loop return (manifold return)",
-            "loop_pump": "Floor loop pump running"
+            "loop_pump": "Floor loop pump running",
+            "dhw_heater": "Booster heater running (optional)",
+            "dhw_heater_power": "Booster heater power (optional)"
           },
           "data_description": {
             "heat_energy": "Without it COP, heat loss and emission cannot be calibrated.",
@@ -422,7 +516,9 @@
             "onoff_fallback": "Used when the primary does not respond, or when the heat pump is not in the wanted state 90 seconds after switching – e.g. local Modbus as primary and the vendor cloud as fallback.",
             "loop_supply_temp": "Optional. The water temperature going into the floor loop at the manifold. With supply and return Varmemodel learns the floors' neutral return – the return when the loop gets no heat – and never lets the flow target go below it plus the lift that gives heat.",
             "loop_return_temp": "Optional. The water coming back from the floors. Measured inside the house, it is not cooled by water standing in the outdoor unit.",
-            "loop_pump": "Optional. On while the floor loop circulates (e.g. a second circulation pump). The neutral return is only read after it has run 10 minutes."
+            "loop_pump": "Optional. On while the floor loop circulates (e.g. a second circulation pump). The neutral return is only read after it has run 10 minutes.",
+            "dhw_heater": "A binary sensor that is on while the electric booster heater in the tank runs. A heat-up by the booster alone then runs to the target, and its electricity counts in the price per degree.",
+            "dhw_heater_power": "Its power in W or kW. Without it, the number “Booster heater power” is used while it runs."
           }
         },
         "air_air": {
@@ -473,7 +569,8 @@
             "neighbours": "Neighbouring zones",
             "heat_source": "Heat source",
             "extra_sources": "Other heat sources",
-            "maximum": "Maximum temperature (cap)"
+            "maximum": "Maximum temperature (cap)",
+            "thermostat": "Thermostat (optional)"
           },
           "data_description": {
             "minimum_entity": "E.g. an input_number with the lowest comfort temperature.",
@@ -483,7 +580,8 @@
             "neighbours": "Temperature sensors in adjacent zones, e.g. the basement or a stairwell. The model learns how much heat flows between them.",
             "heat_source": "The heat source controlled by the room's thermostat or valve, which heats it directly. Empty = the room learns from all sources.",
             "extra_sources": "Sources that also heat the room directly. The room only learns from its own and these sources – heat from other rooms is learned via neighbouring zones. Sources that run at the same times cannot be separated by data alone.",
-            "maximum": "Air-to-air plan: never heats the room above this."
+            "maximum": "Air-to-air plan: never heats the room above this.",
+            "thermostat": "The room's thermostat. With “Varmemodel controls the thermostats” on, it is set to the floor + band while the heat pump heats, opened while it is off, and closed when the circulation gives no more."
           }
         },
         "reconfigure": {
@@ -500,7 +598,8 @@
             "neighbours": "Neighbouring zones",
             "heat_source": "Heat source",
             "extra_sources": "Other heat sources",
-            "maximum": "Maximum temperature (cap)"
+            "maximum": "Maximum temperature (cap)",
+            "thermostat": "Thermostat (optional)"
           },
           "data_description": {
             "minimum_entity": "E.g. an input_number with the lowest comfort temperature.",
@@ -510,7 +609,8 @@
             "neighbours": "Temperature sensors in adjacent zones, e.g. the basement or a stairwell. The model learns how much heat flows between them.",
             "heat_source": "The heat source controlled by the room's thermostat or valve, which heats it directly. Empty = the room learns from all sources.",
             "extra_sources": "Sources that also heat the room directly. The room only learns from its own and these sources – heat from other rooms is learned via neighbouring zones. Sources that run at the same times cannot be separated by data alone.",
-            "maximum": "Air-to-air plan: never heats the room above this."
+            "maximum": "Air-to-air plan: never heats the room above this.",
+            "thermostat": "The room's thermostat. With “Varmemodel controls the thermostats” on, it is set to the floor + band while the heat pump heats, opened while it is off, and closed when the circulation gives no more."
           }
         }
       },

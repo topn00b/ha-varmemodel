@@ -31,6 +31,8 @@ from .const import (
     CONF_DHW,
     CONF_DHW_BOOST,
     CONF_DHW_FALLBACK,
+    CONF_DHW_HEATER,
+    CONF_DHW_HEATER_POWER,
     CONF_LOOP_PUMP,
     CONF_LOOP_RETURN,
     CONF_LOOP_SUPPLY,
@@ -55,6 +57,7 @@ from .const import (
     CONF_ROOM_SOURCE,
     CONF_ROOM_EXTRA_SOURCES,
     CONF_ROOM_TEMP,
+    CONF_ROOM_THERMOSTAT,
     CONF_ROOM_VALVE,
     CONF_ROOM_WEIGHT,
     CONF_SOURCE_NAME,
@@ -74,6 +77,8 @@ from .const import (
     DEFAULT_BLOCK_NOW_STATES,
     CONF_BOOST_ENTITY,
     CONF_MEASURES_CALENDAR,
+    CONF_NOTIFY,
+    CONF_NOTIFY_URL,
     CONF_PLANT_ROOM,
     CONF_PLANT_LOSS,
     CONF_GROUND_TEMP,
@@ -102,7 +107,7 @@ TYPE = selector.SelectSelector(
 STAT_KEYS = (CONF_ELECTRICITY, CONF_ELECTRICITY_BACKUP, CONF_HEAT, CONF_OUTDOOR, CONF_FLOW, CONF_RETURN)
 
 
-def _house_schema(with_name: bool) -> vol.Schema:
+def _house_schema(with_name: bool, notify_services: list[str] | None = None) -> vol.Schema:
     fields: dict[Any, Any] = {}
     if with_name:
         fields[vol.Required(CONF_NAME, default="Hus")] = TEXT
@@ -121,6 +126,9 @@ def _house_schema(with_name: bool) -> vol.Schema:
         vol.Optional(CONF_PRICE_CAP_ENTITY): selector.EntitySelector(selector.EntitySelectorConfig(domain=["input_number", "number"])),
         vol.Optional(CONF_BOOST_ENTITY): selector.EntitySelector(selector.EntitySelectorConfig(domain=["input_boolean", "binary_sensor", "switch"])),
         vol.Optional(CONF_MEASURES_CALENDAR): selector.EntitySelector(selector.EntitySelectorConfig(domain="calendar")),
+        vol.Optional(CONF_NOTIFY): selector.SelectSelector(selector.SelectSelectorConfig(
+            options=notify_services or [], multiple=True, custom_value=True, mode=selector.SelectSelectorMode.DROPDOWN)),
+        vol.Optional(CONF_NOTIFY_URL): TEXT,
         vol.Optional(CONF_PLANT_ROOM): TEMP,
         vol.Optional(CONF_PLANT_LOSS, default=DEFAULT_PLANT_LOSS): selector.NumberSelector(
             selector.NumberSelectorConfig(min=0, max=100, step=1, unit_of_measurement="W/K", mode=selector.NumberSelectorMode.BOX)),
@@ -146,6 +154,8 @@ HYDRONIC_SCHEMA = vol.Schema({
     vol.Optional(CONF_DHW_SWITCH): selector.EntitySelector(selector.EntitySelectorConfig(domain=["switch", "input_boolean", "water_heater"])),
     vol.Optional(CONF_DHW_TARGET): selector.EntitySelector(selector.EntitySelectorConfig(domain=["sensor", "climate", "water_heater", "number", "input_number"])),
     vol.Optional(CONF_DHW_BOOST): selector.EntitySelector(selector.EntitySelectorConfig(domain=["input_boolean", "binary_sensor", "switch"])),
+    vol.Optional(CONF_DHW_HEATER): BINARY,
+    vol.Optional(CONF_DHW_HEATER_POWER): selector.EntitySelector(selector.EntitySelectorConfig(domain="sensor", device_class="power")),
     vol.Optional(CONF_DHW_FALLBACK): selector.EntitySelector(selector.EntitySelectorConfig(domain=["water_heater", "switch", "input_boolean"])),
     vol.Optional(CONF_FLOW_TARGET): selector.EntitySelector(selector.EntitySelectorConfig(domain=["climate", "number", "input_number"])),
     vol.Optional(CONF_ONOFF_TARGET): selector.EntitySelector(selector.EntitySelectorConfig(domain="climate")),
@@ -178,6 +188,7 @@ ROOM_SCHEMA = vol.Schema({
         selector.NumberSelectorConfig(min=10, max=30, step=0.5, mode=selector.NumberSelectorMode.BOX)
     ),
     vol.Optional(CONF_ROOM_VALVE): selector.EntitySelector(selector.EntitySelectorConfig(domain=["binary_sensor", "climate", "switch", "valve"])),
+    vol.Optional(CONF_ROOM_THERMOSTAT): selector.EntitySelector(selector.EntitySelectorConfig(domain="climate")),
     vol.Optional(CONF_ROOM_ALWAYS_OPEN, default=False): selector.BooleanSelector(),
     vol.Optional(CONF_ROOM_WEIGHT, default=1.0): selector.NumberSelector(
         selector.NumberSelectorConfig(min=0.1, max=10, step=0.1, mode=selector.NumberSelectorMode.BOX)
@@ -185,6 +196,11 @@ ROOM_SCHEMA = vol.Schema({
     vol.Optional(CONF_ROOM_IN_PLAN, default=True): selector.BooleanSelector(),
     vol.Optional(CONF_ROOM_NEIGHBOURS): TEMPS,
 })
+
+
+def _notify_services(hass: HomeAssistant) -> list[str]:
+    """De notify-tjenester, Home Assistant har lige nu (til valget af modtagere for Varmemodels beskeder)."""
+    return sorted(f"notify.{k}" for k in (hass.services.async_services().get("notify") or {}) if k not in ("send_message", "persistent_notification"))
 
 
 def _validate(hass: HomeAssistant, data: dict[str, Any]) -> dict[str, str]:
@@ -221,7 +237,7 @@ class VarmemodelConfigFlow(ConfigFlow, domain=DOMAIN):
                 data = _clean(user_input)
                 return self.async_create_entry(title=data.get(CONF_NAME, "Hus"), data=data)
         return self.async_show_form(
-            step_id="user", data_schema=self.add_suggested_values_to_schema(_house_schema(True), user_input or {}), errors=errors
+            step_id="user", data_schema=self.add_suggested_values_to_schema(_house_schema(True, _notify_services(self.hass)), user_input or {}), errors=errors
         )
 
     @staticmethod
@@ -244,7 +260,7 @@ class VarmemodelOptionsFlow(OptionsFlow):
                 return self.async_create_entry(data=_clean(user_input))
         current = {**self.config_entry.data, **self.config_entry.options}
         return self.async_show_form(
-            step_id="init", data_schema=self.add_suggested_values_to_schema(_house_schema(False), user_input or current), errors=errors
+            step_id="init", data_schema=self.add_suggested_values_to_schema(_house_schema(False, _notify_services(self.hass)), user_input or current), errors=errors
         )
 
 
