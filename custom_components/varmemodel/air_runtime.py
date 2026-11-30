@@ -1,0 +1,1185 @@
+"""Luft-luft – en del af koordinatoren (0.48.0: delt op efter ansvar).
+
+Luft-luft: stigen, ventilationen, skrivningen til klimaentiteten, planen og det lærte pr. trin.
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import datetime, timedelta
+from functools import partial
+import logging
+from statistics import median
+import time
+from typing import Any
+
+from homeassistant.components.recorder import get_instance, history
+from homeassistant.components.recorder.statistics import statistics_during_period
+from homeassistant.helpers import entity_registry as er
+from homeassistant.util import dt as dt_util
+
+from .air_control import (
+    EFF_HOLD,
+    LEARN_HOLD,
+    POWERFUL,
+    W_SETTLE,
+    band,
+    build_ladder,
+    choose_step,
+    down_from,
+    eff_lookup,
+    eff_per_kwh,
+    eff_update,
+    efficient_step,
+    fan_options,
+    is_night,
+    learn_w,
+    locate,
+    power_defrosts,
+    preload_per_room,
+    room_gain,
+    split_label,
+    target_step,
+    top_of,
+    up_from,
+    w_lookup,
+)
+from .command import Command, step
+from .common import SourceState, _clock, _dk_txt, _lvl, _num, _ts, _ts_local_iso, wind_note
+from .const import (
+    AIR_ANCHOR_BELOW,
+    AIR_ANCHOR_HYST,
+    AIR_BOOST,
+    AIR_ECONOMY,
+    AIR_ECONOMY_HOUSE,
+    AIR_ECONOMY_STEPS,
+    AIR_EFF_AIRING_DROP,
+    AIR_EFF_BACKFILL_DAYS,
+    AIR_EFF_BF_VERSION,
+    AIR_LADDER_VERSION,
+    AIR_PRIORITY,
+    AIR_REF,
+    AIR_REF_UNIT,
+    AIR_SOFT_MIN_RISE,
+    AIR_SOFT_SHARE,
+    AIR_SOFT_UP_EVERY,
+    AIR_SPAN,
+    AIR_SP_LOW,
+    AIR_SP_TOP,
+    AIR_START_MAP,
+    AIR_SWITCH,
+    AIR_TIMES,
+    AIR_VENT_DAY,
+    AIR_VENT_HOLD,
+    AIR_VENT_NIGHT,
+    AIR_VENT_ROOMS,
+    AIR_VENT_SWITCH,
+    CONF_ASSIST,
+    CONF_ASSIST_SPEED,
+    CONF_BOOST_HOURS,
+    CONF_CLIMATE,
+    CONF_COMFORT_OFFSET,
+    CONF_DEFROST,
+    CONF_ELECTRICITY,
+    CONF_EL_POWER,
+    CONF_MEASURES_CALENDAR,
+    CONF_OUTDOOR,
+    CONF_RED_ALLOWANCE,
+    CONF_UNIT_TEMP,
+    CONF_UNIT_TEMP_ATTR,
+    DOMAIN,
+    LEARN_IGNORE_WORDS,
+    PRIORITY_DEFAULT,
+    SOURCE_HYDRONIC,
+    UNCHANGED,
+)
+from .planner import PRIORITIES, PlanHour, PlanRoom, make_air_plan
+
+_LOGGER = logging.getLogger(__name__)
+
+
+class AirControl:
+    """Luft-luft: stigen, ventilationen, skrivningen til klimaentiteten, planen og det lærte pr. trin."""
+
+    def _air_defrost_sync(self, s: SourceState) -> dict[str, Any] | None:
+        """Det seneste døgns afrimninger for en luft-luft-varmepumpe uden afrimningsføler, læst af el-effekten
+        (``power_defrosts``). »Kører« er halvdelen af det laveste lærte trin; slukket-effekten er den laveste, der er set."""
+        peid = s.conf.get(CONF_EL_POWER)
+        a = self.air.get(s.sid) or {}
+        end = dt_util.utcnow()
+        res = history.get_significant_states(self.hass, end - timedelta(hours=24), end, [peid], include_start_time_state=True,
+                                             significant_changes_only=False, no_attributes=True)
+        pts = [(z.last_updated.timestamp(), v) for z in res.get(peid, []) if (v := _num(z.state)) is not None]
+        if len(pts) < 60:
+            return None
+        mins: dict[int, list[float]] = {}
+        for ts, w in pts:
+            mins.setdefault(int(ts // 60), []).append(w)
+        off = min([sum(v) / len(v) for v in mins.values()] + ([float(a["p_off"])] if a.get("p_off") is not None else []))
+        learned = [float(v) for v in (a.get("w") or {}).values() if _num(v)]
+        d = power_defrosts(pts, 0.5 * min(learned) if learned else 150.0, off)
+        return {"p_off": round(off, 1),
+                "defrost": {"n": len(d), "last": round(d[-1][1]) if d else None, "t": round(end.timestamp()),
+                            "list": [[round(x), round(y), round(z)] for x, y, z in d[-12:]]}}
+
+    def air_climate(self, s: SourceState) -> str | None:
+        """Luft-luft-kildens klimaentitet: den valgte, ellers den på samme enhed som enhedens føler eller elmåler."""
+        if s.kind == SOURCE_HYDRONIC:
+            return None
+        if eid := s.conf.get(CONF_CLIMATE):
+            return eid
+        reg = er.async_get(self.hass)
+        for key in (CONF_UNIT_TEMP, CONF_ELECTRICITY):
+            eid = s.conf.get(key)
+            if not eid:
+                continue
+            if eid.startswith("climate."):
+                return eid
+            e = reg.async_get(eid)
+            if e and e.device_id:
+                for x in er.async_entries_for_device(reg, e.device_id):
+                    if x.domain == "climate":
+                        return x.entity_id
+        return None
+
+    def _vent_decide(self, s: SourceState, a: dict[str, Any], show: list[Any], pre: dict[str, float], blocked: bool, boost: bool,
+                     night: bool, g: float | None, now: float) -> dict[str, Any]:
+        """Skal ventilationen køre nu – og med hvilken hastighed? (se _air_step)."""
+        sel = str(self.air_setting(s, AIR_VENT_ROOMS) or "")
+        names = [x.strip() for x in sel.split("+") if x.strip()]
+        rooms = [r for r in show if r.name in names and r.t_min > -50]
+        maks = self.air_setting(s, AIR_VENT_NIGHT if night else AIR_VENT_DAY)
+        running = bool(self.air_assist(s))
+        vs = a.setdefault("vent", {})
+        res: dict[str, Any] = {"styrer": bool(self.air_setting(s, AIR_VENT_SWITCH)), "rum": names, "nat": night, "maks": maks,
+                               "maks_dag": self.air_setting(s, AIR_VENT_DAY), "maks_nat": self.air_setting(s, AIR_VENT_NIGHT), "kører": running}
+        if not rooms or g is None:
+            res.update(til=False, grund="ingen rum eller føler ved enheden")
+            return res
+        under = min(r.t_now - r.t_min - pre.get(r.name, 0.0) for r in rooms)
+        forvarm = any(pre.get(r.name, 0.0) > 0 for r in rooms)
+        coldest = min(r.t_now for r in rooms)
+        need = under < 0 or (running and under < 0.3) or (forvarm and under < 0.5)
+        warm = g >= coldest + (0.5 if running else 1.0)
+        want = need and warm and (not blocked or boost)
+        if not need:
+            why = f"rummene har varme nok (koldeste {under:+.1f} °C over gulvet{' + forvarmning' if forvarm else ''})"
+        elif not warm:
+            why = f"føleren ved enheden ({g:.1f} °C) er ikke varmere end det koldeste rum ({coldest:.1f} °C) + {0.5 if running else 1.0:.1f}"
+        elif blocked and not boost:
+            why = "blokeret – slukket"
+        else:
+            why = f"et rum skal bruge varme ({under:+.1f} °C fra gulvet{' + forvarmning' if forvarm else ''})"
+        if want != running and not (blocked and not want) and now - float(vs.get("t", 0.0)) < AIR_VENT_HOLD:
+            want, why = running, f"{why} – venter (skifter højst hvert {AIR_VENT_HOLD // 60}. minut)"
+        res.update(til=want, grund=why, under=round(under, 2))
+        return res
+
+    async def _vent_apply(self, s: SourceState, v: dict[str, Any]) -> None:
+        """Ventilationen til/fra og dens hastighed – kun det, der ikke allerede står sådan."""
+        mode_e, sp_e = s.conf.get(CONF_ASSIST), s.conf.get(CONF_ASSIST_SPEED)
+        mst = self.hass.states.get(mode_e or "")
+        if mst is None or mst.state in ("unknown", "unavailable"):
+            return
+        want = bool(v.get("til"))
+        a = self.air.setdefault(s.sid, {}).setdefault("vent", {})
+        dom = mode_e.split(".", 1)[0]
+        if want and sp_e and (maks := _num(v.get("maks"))) is not None and _num((self.hass.states.get(sp_e) or mst).state) != maks:
+            await self.hass.services.async_call(sp_e.split(".", 1)[0], "set_value", {"entity_id": sp_e, "value": maks}, blocking=True)
+        if bool(self.air_assist(s)) == want:
+            return
+        if dom in ("select", "input_select"):
+            opts = mst.attributes.get("options") or []
+            pick = next((o for o in opts if o.lower() in (("on", "til") if want else ("off", "fra"))), None)
+            if pick is None:
+                return
+            await self.hass.services.async_call(dom, "select_option", {"entity_id": mode_e, "option": pick}, blocking=True)
+        else:
+            await self.hass.services.async_call(dom if dom in ("fan", "switch", "input_boolean", "light") else "homeassistant",
+                                                "turn_on" if want else "turn_off", {"entity_id": mode_e}, blocking=True)
+        a["t"] = time.time()
+        _LOGGER.info("%s: ventilation %s (%s)", s.name, "til" if want else "fra", v.get("grund"))
+
+    def air_assist(self, s: SourceState) -> bool | None:
+        """Kører ventilationen, der fordeler varmen? None uden en valgt ventilation."""
+        eid = s.conf.get(CONF_ASSIST)
+        st = self.hass.states.get(eid) if eid else None
+        if st is None or st.state in ("unknown", "unavailable"):
+            return None
+        on = st.state.lower() not in ("off", "fra", "0", "false", "slukket")
+        if on and (sp := s.conf.get(CONF_ASSIST_SPEED)):
+            v = self._state_num(sp)
+            on = v is not None and v > 0
+        return on
+
+    def air_options(self, s: SourceState, key: str) -> list[str]:
+        """Valgmuligheder for en luft-luft-indstilling, læst fra klimaentiteten."""
+        st = self.hass.states.get(self.air_climate(s) or "")
+        a = st.attributes if st else {}
+        if key in ("air_fan_day", "air_fan_night"):
+            # »powerful« (varmepumpens preset) som øverste valg: så bruger stigen den på vej op – aldrig på vej ned
+            return [*fan_options(a.get("fan_modes")), *([POWERFUL] if POWERFUL in (a.get("preset_modes") or []) else [])] or ["–"]
+        if key == "air_fan_min":
+            # laveste trin kan være varmepumpens »quiet« – så står den først
+            return [*(["quiet"] if "quiet" in (a.get("preset_modes") or []) else []), *fan_options(a.get("fan_modes"))] or ["–"]
+        if key == AIR_PRIORITY:
+            return list(PRIORITIES)
+        if key == AIR_ECONOMY:
+            return [AIR_ECONOMY_HOUSE, *AIR_ECONOMY_STEPS]
+        if key == "air_swing_v":
+            return [UNCHANGED, *(a.get("swing_modes") or [])]
+        if key == "air_swing_h":
+            return [UNCHANGED, *(a.get("swing_horizontal_modes") or [])]
+        if key == AIR_REF:
+            # føleren ved enheden: dens egen, eller føleren i et af kildens rum (det, varmepumpen hænger i)
+            return [AIR_REF_UNIT, *[r["name"] or r["key"] for r in self.rooms_cfg if self.room_source(r) is s]]
+        if key == AIR_VENT_ROOMS:
+            # alle kombinationer af kildens rum (uden rummet ved enheden – det er dér, varmen hentes fra)
+            ref = self.air_setting(s, AIR_REF)
+            names = [r["name"] or r["key"] for r in self.rooms_cfg if self.room_source(r) is s and (r["name"] or r["key"]) != ref][:5]
+            out = []
+            for m in range(1, 1 << len(names)):
+                out.append(" + ".join(n for k, n in enumerate(names) if m >> k & 1))
+            return sorted(out, key=lambda x: (-x.count("+"), x)) or ["–"]
+        if key in (AIR_VENT_DAY, AIR_VENT_NIGHT):
+            sp = self.hass.states.get(s.conf.get(CONF_ASSIST_SPEED) or "")
+            if sp is None:
+                return ["til"]
+            lo, hi = _num(sp.attributes.get("min")), _num(sp.attributes.get("max"))
+            lo, hi = max(1, int(lo or 1)), int(hi or 4)
+            return [str(k) for k in range(lo, hi + 1)]
+        if key in (AIR_SP_TOP, AIR_SP_LOW):
+            lo, hi, stp = float(a.get("min_temp") or 16), float(a.get("max_temp") or 30), float(a.get("target_temp_step") or 0.5)
+            if key == AIR_SP_LOW and (base := self._air_floor_base(s)) is not None:
+                lo = base  # det laveste setpunkt kan ikke være lavere end det, rummene skal holde
+            return [f"{lo + k * stp:.1f}" for k in range(int(round((hi - lo) / stp)) + 1)]
+        return []
+
+    def air_setting(self, s: SourceState, key: str) -> Any:
+        """En luft-luft-indstilling for kilden (gemt i Varmemodel), ellers standarden."""
+        v = self.settings.get(f"{s.sid}.{key}")
+        if key == AIR_SP_LOW:
+            # brugerens valg – men aldrig under rummenes højeste gulv (hæves gulvene, følger det laveste setpunkt med)
+            low = [x for x in (_num(v), self._air_floor_base(s)) if x is not None]
+            return f"{max(low):.1f}" if low else None
+        if v is not None:
+            return v
+        if key in (AIR_SWITCH, AIR_VENT_SWITCH):
+            return False
+        if key == AIR_VENT_ROOMS:
+            return self.air_options(s, key)[0]  # alle rum
+        if key in (AIR_VENT_DAY, AIR_VENT_NIGHT):
+            o = self.air_options(s, key)
+            return o[-1] if key == AIR_VENT_DAY else o[0]
+        for k, dflt in AIR_TIMES:
+            if k == key:
+                return dflt
+        if key == AIR_PRIORITY:
+            # til 0.28 hed valget »Opstart« (rolig/hurtig): rolig = balance, hurtig = komfort
+            return AIR_START_MAP.get(self.settings.get(f"{s.sid}.air_start"), PRIORITY_DEFAULT)
+        if key == "air_fan_min":
+            return self.air_options(s, "air_fan_min")[0]  # laveste: ingen grænse
+        if key == AIR_REF:
+            return AIR_REF_UNIT
+        if key == AIR_ECONOMY:
+            return AIR_ECONOMY_HOUSE
+        if key == AIR_SP_TOP:
+            return self._air_top_default(s)
+        cst = self.hass.states.get(self.air_climate(s) or "")
+        fans = fan_options((cst.attributes if cst else {}).get("fan_modes")) or ["–"]
+        if key == "air_fan_day":
+            return fans[-1]
+        if key == "air_fan_night":
+            return fans[-2] if len(fans) > 1 else fans[-1]
+        return UNCHANGED
+
+    def _air_floor_base(self, s: SourceState) -> float | None:
+        """Det højeste gulv blandt de rum, kilden betjener, som setpunkt (afrundet til klimaentitetens trin og inden for
+        dens grænser): så varmt skal der mindst være ved enheden, før rummene kan holde deres gulv. None uden rum med gulv."""
+        st = self.hass.states.get(self.air_climate(s) or "")
+        a = st.attributes if st else {}
+        lo, hi, stp = float(a.get("min_temp") or 16), float(a.get("max_temp") or 30), float(a.get("target_temp_step") or 0.5)
+        floors = []
+        for r in self.rooms_cfg:
+            if self.room_source(r) is s and r["in_plan"]:
+                t = self.room_floor(r)
+                if t is not None:
+                    floors.append(t)
+        return min(hi, max(lo, round(max(floors) / stp) * stp)) if floors else None
+
+    def _air_top_default(self, s: SourceState) -> str:
+        """Stigens højeste setpunkt, når brugeren ikke har valgt et: rummenes højeste gulv + AIR_SPAN (inden for
+        klimaentitetens grænser) – som teksten i valglisten."""
+        st = self.hass.states.get(self.air_climate(s) or "")
+        hi = float((st.attributes if st else {}).get("max_temp") or 30)
+        base = self._air_floor_base(s)
+        return f"{min(hi, (base if base is not None else 20.0) + AIR_SPAN):.1f}"
+
+    def _air_ref(self, s: SourceState, attrs: Any = None) -> tuple[float | None, str, str | None]:
+        """Føleren ved enheden, som stigens temperaturer måles fra: (temperatur, navn, entitet med historik).
+
+        Brugerens valg: føleren i et af kildens rum (det, varmepumpen hænger i) – ellers enhedens egen føler (den valgte
+        entitet, eller klimaentitetens egen temperatur; så er entiteten None). Er rummets føler væk, bruges enhedens."""
+        sel = self.air_setting(s, AIR_REF)
+        if sel and sel != AIR_REF_UNIT:
+            r = next((x for x in self.rooms_cfg if self.room_source(x) is s and (x["name"] or x["key"]) == sel), None)
+            if r is not None:
+                v, _held = self._held_num(r["key"])
+                if v is not None:
+                    return v, str(sel), r["key"]
+        if attrs is None:
+            st = self.hass.states.get(self.air_climate(s) or "")
+            attrs = st.attributes if st else {}
+        if (eid := s.eid(CONF_UNIT_TEMP)) and (ust := self.hass.states.get(eid)) is not None:
+            attr = s.conf.get(CONF_UNIT_TEMP_ATTR) or ("current_temperature" if eid.startswith("climate.") else None)
+            v = _num(ust.attributes.get(attr)) if attr else _num(ust.state)
+            if v is not None:
+                return v, AIR_REF_UNIT, None if attr else eid
+        return _num(attrs.get("current_temperature")), AIR_REF_UNIT, None
+
+    @staticmethod
+    def _air_migrate(a: dict[str, Any]) -> None:
+        """Ny opbygning af stigen (eller en anden føler ved enheden): trinenes navne skifter betydning, så det lærte –
+        forbrug, virkning, starttrin – samles forfra (historikken læses igen), og stigen starter fra en frisk tilstand."""
+        if a.get("lad_v") == AIR_LADDER_VERSION:
+            return
+        for k in ("w", "eff", "start", "room_eff", "eff_curve", "soft_cap_w", "soft_tested", "step", "rung", "anchor", "cmd",
+                  "not_enough", "bf", "bf_eff", "bf_eff_info", "act", "e", "tp"):
+            a.pop(k, None)
+        a["lad_v"] = AIR_LADDER_VERSION
+
+    def _rise_sync(self, rooms: dict[str, str], seconds: int = 1800) -> dict[str, float]:
+        """Rummenes målte stigning (°C/t) de seneste ``seconds`` (mindste kvadrater, inkl. værdien nu)."""
+        end = dt_util.utcnow()
+        start = end - timedelta(seconds=seconds)
+        res = history.get_significant_states(self.hass, start, end, list(rooms.values()), include_start_time_state=True,
+                                             significant_changes_only=False, no_attributes=True)
+        out: dict[str, float] = {}
+        for name, eid in rooms.items():
+            pts = [(max(z.last_updated, start).timestamp(), v) for z in res.get(eid, []) if (v := _num(z.state)) is not None]
+            now_v = self._state_num(eid)
+            if now_v is not None:
+                pts.append((end.timestamp(), now_v))
+            if len(pts) >= 2 and pts[-1][0] - pts[0][0] >= seconds * 0.6:
+                n = len(pts)
+                mt, mv = sum(p[0] for p in pts) / n, sum(p[1] for p in pts) / n
+                den = sum((p[0] - mt) ** 2 for p in pts)
+                out[name] = round(sum((p[0] - mt) * (p[1] - mv) for p in pts) / den * 3600, 3) if den > 0 else 0.0
+        return out
+
+    def air_boost_active(self, s: SourceState) -> bool:
+        """»Jeg fryser« for kilden: slået til for under »jeg fryser gælder højst« timer siden."""
+        since = float(self.settings.get(f"{s.sid}.{AIR_BOOST}") or 0)
+        return since > 0 and time.time() - since < self.setting(CONF_BOOST_HOURS) * 3600
+
+    async def async_set_air(self, s: SourceState, key: str, value: Any) -> None:
+        if key == AIR_REF and value != self.air_setting(s, AIR_REF):
+            # en anden føler ved enheden: trinenes niveauer måles fra den, så det lærte samles forfra
+            self.air.setdefault(s.sid, {}).pop("lad_v", None)
+        self.settings[f"{s.sid}.{key}"] = value
+        await self._save()
+        await self.async_replan()
+
+    def _air_step(self, s: SourceState, clim: str, p: Any, show: list[PlanRoom], on: bool, blocked: bool, now: float,
+                  p_w: float | None = None, shift: float = 0.0) -> dict[str, Any]:
+        """Stigen for en luft-luft-kilde: hvilket trin (blæser + setpunkt) planens »varme« skal køre på.
+
+        Lærer samtidig forbrug pr. trin og starttrin pr. udetemperatur ud fra det, der faktisk kører –
+        også når Varmemodel ikke selv styrer (så tallene er klar, når den gør)."""
+        st = self.hass.states.get(clim)
+        attrs = st.attributes if st else {}
+        fans = fan_options(attrs.get("fan_modes"))
+        quiet = "quiet" in (attrs.get("preset_modes") or [])
+        lt = dt_util.now()
+        night = is_night(lt.hour * 60 + lt.minute, str(self.air_setting(s, "air_night_start")), str(self.air_setting(s, "air_night_end")))
+        cap = self.air_setting(s, "air_fan_night" if night else "air_fan_day")
+        if cap == POWERFUL and POWERFUL not in (attrs.get("preset_modes") or []):
+            cap = fans[-1] if fans else None  # varmepumpen har ikke (længere) powerful: højeste blæser
+        # Stigens temperaturer måles fra føleren ved enheden: laveste trin ligger AIR_ANCHOR_BELOW under den (varmepumpens
+        # laveste effekt – længere nede stopper og starter den selv), og setpunkterne følger føleren, så et trin er et
+        # bestemt arbejde for varmepumpen og ikke en bestemt temperatur. Toppen er brugerens valg (standard: rummenes
+        # højeste gulv + AIR_SPAN).
+        a = self.air.setdefault(s.sid, {})
+        self._air_migrate(a)
+        stp = float(attrs.get("target_temp_step") or 0.5)
+        lo, hi = float(attrs.get("min_temp") or 16), float(attrs.get("max_temp") or 30)
+        top_v = _num(self.air_setting(s, AIR_SP_TOP))
+        top = min(hi, max(lo, top_v if top_v is not None else hi))
+        ref, ref_name, _ref_eid = self._air_ref(s, attrs)
+        below = AIR_ANCHOR_BELOW if ref is not None else 0.0
+        floors = [r.t_min for r in show if r.t_min > -50]
+        # Stigens laveste setpunkt – modstykket til toppen: brugerens valg, men aldrig under rummenes højeste gulv. Der
+        # skal mindst være så varmt ved enheden, som de rum, den betjener, skal holde – ellers kan de ikke nå deres gulv.
+        low_v = [x for x in (_num(self.settings.get(f"{s.sid}.{AIR_SP_LOW}")), round(max(floors) / stp) * stp if floors else None) if x is not None]
+        sp_low = min(top, max(lo, max(low_v))) if low_v else None
+        if ref is None:
+            # ingen føler ved enheden: fra rummenes højeste gulv
+            anchor = round((max(floors) if floors else 20.0) / stp) * stp
+        else:
+            # ankeret flytter først, når føleren er gået et stykke forbi afrundingens grænse (ellers skifter setpunktet
+            # frem og tilbage om et halvt trin)
+            want_a, prev_a = ref - below, a.get("anchor")
+            anchor = prev_a if prev_a is not None and abs(want_a - prev_a) <= stp / 2 + AIR_ANCHOR_HYST else round(want_a / stp) * stp
+        anchor = round(anchor, 2)
+        a["anchor"] = anchor
+        # Stigen starter aldrig under det laveste setpunkt, og spændet regnes derfra: ellers bliver trin under det laveste
+        # til kopier (samme setpunkt og blæser) og toppen kun ankeret + spændet (gangen 18,5 → 19,5–20,0 i stedet for 19,5–22,5)
+        base = max(anchor, sp_low) if sp_low is not None else anchor
+        sp_min = round(min(max(lo, base), top), 2)
+        sp_max = max(sp_min, min(top, base + AIR_SPAN))
+        fmin = self.air_setting(s, "air_fan_min")
+        ladder = build_ladder(fans, cap, sp_min, sp_max, stp, quiet, fmin if fmin in fans else None)
+        prio = self.air_setting(s, AIR_PRIORITY)
+        prio = prio if prio in PRIORITIES else PRIORITY_DEFAULT
+        # Trin navngives efter blæser og niveau: setpunktets afstand til føleren ved enheden (laveste trin = −AIR_ANCHOR_BELOW).
+        # Navnet følger trinnet, når setpunktet flytter med føleren – så det lærte hører til trinnet, uanset hvor varmt der er
+        level = lambda sp: _lvl(float(sp) - anchor - below)  # noqa: E731
+        rel = lambda fan, sp: f"{fan} +{level(sp):.1f}"  # noqa: E731
+        label = lambda x: rel(x.preset or x.fan, x.setpoint)  # noqa: E731
+        names = [label(x) for x in ladder]
+        idx_of = {n_: k for k, n_ in enumerate(names)}
+        rungs = [(x.preset or x.fan or "", level(x.setpoint)) for x in ladder]
+        order = ["quiet", *fans, POWERFUL]
+
+        def find(lab: Any) -> int | None:
+            """Trinnets plads på stigen nu (stigen bygges om ved nat/dag, min. blæser og toppen): det samme trin, ellers det nærmeste."""
+            if not isinstance(lab, str):
+                return None
+            if lab in idx_of:
+                return idx_of[lab]
+            sl_ = split_label(lab)
+            return locate(rungs, sl_[0], sl_[1], order) if sl_ else None
+        pre, blk = preload_per_room([{"blocked": h["blocked"]} for h in p.hours], p.rooms, 3.0)
+        # Må rummene gå under gulvet i røde timer (brugerens valg), forvarmes der tilsvarende mindre
+        allow = self.setting(CONF_RED_ALLOWANCE)
+        pre = {k: round(v - allow, 2) for k, v in pre.items() if v - allow > 0}
+        meas = [r for r in show if r.t_min > -50 and not r.held]
+        if shift:
+            # Hold i rød (balance/komfort, 0.46.0): rummene måles mod grænsen i røde timer (gulvet minus ``shift``), uden
+            # forvarmning – der varmes kun, til de er oppe ved den igen
+            pre = {}
+            meas = [replace(r, t_min=r.t_min - shift) for r in meas]
+        margins = {r.name: round(r.t_now - r.t_min - pre.get(r.name, 0.0), 2) for r in meas}
+        # Ned kun når alle rum er over gulv + forvarmning + rummodellens egen usikkerhed (ingen fast margen)
+        down_ok = bool(meas) and all(r.t_now - r.t_min - pre.get(r.name, 0.0) >= r.margin for r in meas)
+        if prio == "economy" and meas:
+            # Økonomi prøver hele tiden et trin lavere, så længe varmepumpen skal køre: når alle rum er over målet (gulv +
+            # forvarmning) og – med den målte tendens – stadig er det om en time. Rummodellens usikkerhed som margen er for
+            # forsigtig her: et trin, der viser sig at være for lidt, gås der op fra igen (og det prøves ikke straks igen)
+            rise_ = self._air_rise.get(s.sid) or {}
+            down_ok = all((m_ := r.t_now - r.t_min - pre.get(r.name, 0.0)) >= 0 and m_ + min(0.0, rise_.get(r.name, 0.0)) >= 0
+                          for r in meas)
+        t_out = p.hours[0]["t_out"] if p.hours else None
+        b = band(t_out)
+        starts = a.setdefault("start", {})
+        w_l = a.get("w", {})
+        el_now = p.hours[0].get("el_kw") if p.hours else None
+        eff_l = a.get("eff", {})
+        vent = self.air_assist(s)
+        vkey = "" if vent is None else ("|vent til" if vent else "|vent fra")
+        # Pr. udetemperatur-bånd (5 °C): ved kulde trækker samme trin mere og giver mindre varme pr. kWh el.
+        # Uden nok data i båndet bruges trinets samlede tal (alle udetemperaturer).
+        bkey = f"@{b}" if b is not None else ""
+        # Det, der er lært på ét trin, deles med de andre: nat og dag har hver sin maks. blæser og dermed hver sine trin,
+        # men samme setpunkt over gulvet. Uden egne målinger bruges de andre blæseres tal (»delt«), ellers et skøn mellem
+        # de nærmeste lærte setpunkter (»skøn«). Kun stigens egne blæsere deles (ikke fx »Auto« fra en anden styring).
+        own = {*fans, "quiet"}
+        fo = lambda x: (x.preset or x.fan or "", level(x.setpoint))  # noqa: E731
+        wl = [w_lookup(w_l, *fo(x), b, own) for x in ladder]
+        lw = [v for v, _src in wl]
+        # Virkningen læres pr. ventilations-tilstand: ventilationen ændrer, hvor meget af varmen rummene får
+        el_ = [eff_lookup(eff_l, *fo(x), vkey, b, own) for x in ladder]
+        le = [v for v, _src, _n in el_]
+        # Mest varme pr. kWh el, når trinenes virkning er lært (egne eller delte målinger – et skøn mellem to setpunkter er
+        # for løst til at vælge mellem trin på); ellers laveste trin, hvis forbrug dækker planens el
+        real = [k for k in range(len(ladder)) if wl[k][1] in ("trin", "delt") and el_[k][1] in ("trin", "delt")]
+        tgt = efficient_step([lw[k] if k in real else None for k in range(len(ladder))],
+                             [le[k] if k in real else None for k in range(len(ladder))], el_now * 1000 if el_now else None)
+        if tgt is None:
+            tgt = target_step(lw, el_now * 1000 if el_now else None)
+        if tgt is not None and ladder[tgt].preset == POWERFUL:
+            # planens mål er aldrig powerful (det larmer – det bruges kun på vej op, når et rum er under gulvet): højeste
+            # blæser på samme temperatur
+            tgt = max(0, tgt - 1)
+        boost = self.air_boost_active(s)
+        if boost:
+            i, changed, down_since, reason = len(ladder) - 1, now, None, "jeg fryser – øverste trin"
+        elif on and not blocked:
+            # Starttrinnet er måske lært med en anden maks. blæser (nat/dag): så det nærmeste på denne stige
+            start = find(starts.get(b)) if b else None
+            start_learned = start is not None
+            if start is None:
+                # uden et lært starttrin: højeste blæser på planens temperatur (ellers på den laveste) – en start
+                # begynder ikke på en lav blæser
+                start = top_of(ladder, tgt if tgt is not None else 0)
+                start_free = tgt is None  # intet at gå efter: økonomi og balance begynder på midten
+            else:
+                start_free = False
+            prev = find(a.get("rung")) if a.get("on") else None
+            n_steps, up_every, rising = len(ladder), None, None
+            min_rise, rise_txt = AIR_SOFT_MIN_RISE, ""
+            if prio != "comfort":
+                # Økonomi og balance (før: »rolig opstart«): højst ét trin pr. halve time – også når et rum er under
+                # gulvet (så tager det 30–60 min. længere). Kun »Jeg fryser« bruger øverste trin.
+                # Rolig opstart: start højst midt på stigen, hold hvert trin 30 min., og gå kun op, hvis det kolde rum
+                # ikke stiger mindst AIR_SOFT_MIN_RISE °C/t (målt) – så prøves et trin af, før der skrues op
+                # Lært virkning pr. trin (kW el, °C pr. kWh el) til planen; med mindst tre lærte trin vælger planen selv
+                # lavere trin og flere timer, og den faste midte bruges ikke
+                # (kun trin med egne eller delte tal – et skøn mellem to setpunkter er ikke en måling)
+                a["eff_curve"] = sorted({(round(lw[k] / 1000, 3), round(le[k], 4)) for k in range(min(len(lw), len(le)))
+                                         if lw[k] and le[k] and wl[k][1] != "skøn" and el_[k][1] != "skøn"})
+                learned = len(a["eff_curve"]) >= 3
+                # (midten er højeste blæser på den midterste temperatur – en start begynder ikke på en lav blæser. Den findes
+                # efter niveau, ikke efter plads: skærer toppen stigen af, er midten stadig samme arbejde for varmepumpen –
+                # eller stigens øverste trin, hvis den ikke når så højt)
+                mid_i = locate(rungs, rungs[-1][0], _lvl(AIR_SPAN * AIR_SOFT_SHARE - below), order)
+                # planen har brug for mere end midten for at nå gulvet (se _air_plan): så er midten ikke et loft
+                mid = len(ladder) - 1 if learned or mid_i is None or a.get("plan_uncapped") else mid_i
+                if tgt is not None:
+                    tgt = min(tgt, mid)
+                # Bund: under gulvet køres aldrig under planens trin (dets forbrug dækker planens varme) – lavere trin kan ikke
+                # følge med varmetabet (fx et rum med stort varmetab), så de prøves ikke. På højeste blæser: et rum, der
+                # mangler varme, skal ikke have blæseren sat ned.
+                under = bool(margins) and min(margins.values()) < 0
+                floor_step = min(mid, top_of(ladder, tgt)) if (tgt is not None and under) else None
+                start = mid if start_free else min(start, mid)
+                if floor_step is not None:
+                    start = max(start, floor_step)
+                a["soft_cap_w"] = lw[mid] if mid < len(lw) else None  # planen regner med midterste trin pr. time
+                up_every = AIR_SOFT_UP_EVERY
+                rising = self._air_rise.get(s.sid) or {}
+                if prio == "economy" and margins:
+                    # Økonomi: trinnet holdes, så længe det koldeste rum stiger mindst så hurtigt, som planen selv regner
+                    # med i den kommende time (planen har valgt timer og mængde efter pris) – aldrig strengere end balance
+                    fc = p.rooms.get(min(margins, key=lambda r: margins[r])) or []
+                    if len(fc) >= 2:
+                        min_rise, rise_txt = round(min(AIR_SOFT_MIN_RISE, max(0.0, fc[1] - fc[0])), 2), " (planen regner med det)"
+                # Højere end det afprøvede: gå ned til midten (eller det trin, der er vist nødvendigt) og prøv det i 30 min.
+                tested = find(a.get("soft_tested"))
+                ceiling = max(mid, tested) if tested is not None else mid
+                if prev is not None and prev > ceiling:
+                    prev = ceiling
+                    a["changed"] = now
+                    a["soft_note"] = f"rolig opstart: prøver trin {ceiling} i 30 min., før der skrues op"
+                elif prev is not None and floor_step is not None and prev < floor_step:
+                    prev = floor_step
+                    a["changed"] = now
+                    a["soft_note"] = f"rummene er under gulvet – prøver planens trin {floor_step} i 30 min."
+            # En start, hvor alle rum er under gulvet (fx efter en lang blokering): direkte på højeste blæser (powerful, når den
+            # er tilladt nu) på stigens laveste temperatur – ikke ét trin pr. halve time op fra midten
+            if prio == "economy" and down_ok:
+                # økonomi: er alle rum over målet, er planens el-mål ikke en bund – der prøves et trin lavere
+                tgt = None
+            if prev is None and margins and all(v < 0 for v in margins.values()):
+                start = top_of(ladder, start if (start_learned and start is not None) else 0)  # (den lærte starttemperatur)
+                if up_every:
+                    a["soft_note"] = "alle rum er under gulvet – starter på højeste blæser"
+            # Et trin, der lige har vist sig ikke at være nok (et rum under gulvet, der ikke steg), prøves ikke igen med det
+            # samme: der gås først ned til det, når overskuddet har holdt dobbelt så længe
+            ne = find(a.get("not_enough"))
+            floor_i = None if ne is None else min(len(ladder) - 1, ne + 1)
+            i, changed, down_since, reason = choose_step(prev, n_steps, margins, down_ok,
+                                                         now, float(a.get("changed", 0.0)), a.get("down_since"), start, tgt,
+                                                         up_to=up_from(ladder, prev) if prev is not None else None, floor=floor_i,
+                                                         down_to=down_from(ladder, prev) if prev is not None else None,
+                                                         **({"up_every": up_every, "rising": rising, "min_rise": min_rise, "rise_txt": rise_txt}
+                                                            if up_every else {}))
+            if not start_learned:
+                reason = reason.replace(" (lært for udetemperaturen)", "")
+            if i is not None and ladder[i].preset == POWERFUL and (not margins or min(margins.values()) >= 0):
+                # powerful kun, mens et rum er under gulvet – ellers højeste blæser på samme temperatur (det larmer)
+                i, changed = i - 1, now
+                reason = f"{reason} – ingen rum under gulvet: powerful slås fra"
+            if reason.endswith("øverste trin") and sp_max >= top - 1e-6 and base + AIR_SPAN > top + 1e-6:
+                # stigen er skåret af ved brugerens højeste setpunkt: sig det, så grænsen kan findes og flyttes
+                reason += f" (stigens højeste setpunkt, {top:.1f} °C)"
+            if prev is not None and i is not None:
+                if i > prev and margins and min(margins.values()) < 0:
+                    a["not_enough"] = names[min(prev, len(names) - 1)]
+                elif i < prev and floor_i is not None and i < floor_i:
+                    a["not_enough"] = None  # overskuddet blev ved: trinnet prøves igen
+            if up_every:
+                if prev is not None and i is not None and i > prev:
+                    a["soft_tested"] = names[min(i, len(names) - 1)]  # trinnet under var ikke nok: dette trin er vist nødvendigt
+                elif margins and min(margins.values()) >= 0:
+                    a["soft_tested"] = None  # rummene er nået op: næste gang prøves fra midten igen
+                if note := a.pop("soft_note", None):
+                    reason = f"{note} – {reason}"
+        else:
+            i, changed, down_since = find(a.get("rung")), float(a.get("changed", 0.0)), None
+            reason = "blokeret – slukket" if blocked else "planen varmer ikke nu"
+        a.update(on=bool((on and not blocked) or boost), step=i, changed=changed, down_since=down_since)
+        if i is not None:
+            a["rung"] = names[min(i, len(names) - 1)]  # trinnet huskes ved navn: stigen bygges om ved nat/dag og når føleren flytter
+        if not a["on"]:
+            a["soft_tested"] = a["not_enough"] = None  # ny start prøver fra midten igen
+        if a["on"] and not boost and i is not None and margins and min(margins.values()) >= 0 and not pre and b and now - changed >= LEARN_HOLD:
+            starts[b] = label(ladder[min(i, len(ladder) - 1)])
+        # Det trin, der faktisk kører nu (matches på blæser og setpunkt), og forbruget pr. trin ud fra elmåleren
+        act = None
+        if st is not None and st.state == "heat":
+            nm = ("quiet" if (quiet and attrs.get("preset_mode") == "quiet")
+                  else POWERFUL if attrs.get("preset_mode") == POWERFUL else attrs.get("fan_mode"))
+            sp_a, cmd = _num(attrs.get("temperature")), a.get("cmd")
+            if cmd and nm == cmd[0] and sp_a is not None and abs(sp_a - float(cmd[1])) < 0.01:
+                act = cmd[2]  # det trin, stigen selv har sat – også når setpunktet siden er fulgt med føleren
+            elif sp_a is not None and ref is not None:
+                act = f"{nm} +{_lvl(round((sp_a - ref) / stp) * stp):.1f}"  # sat af andre: setpunktets afstand til føleren nu
+            else:
+                act = rel(nm, sp_a if sp_a is not None else sp_min)
+        if act != (a.get("act") or [None])[0]:
+            a["act"] = [act, now]
+        e_eid = s.eid(CONF_ELECTRICITY)
+        e_now = self._state_num(e_eid)
+        unit = str((self.hass.states.get(e_eid).attributes if e_eid and self.hass.states.get(e_eid) else {}).get("unit_of_measurement") or "kWh")
+        prev_e = a.get("e")
+        df = s.eid(CONF_DEFROST)
+        defrosting = bool(df and (x := self.hass.states.get(df)) and x.state == "on")
+        if (act and prev_e and 600 <= now - prev_e[1] <= 1300 and prev_e[2] == act
+                and now - a["act"][1] >= W_SETTLE + (now - prev_e[1]) and not defrosting
+                and (p_w is not None or (e_now is not None and prev_e[0] is not None and e_now >= prev_e[0]))):
+            # Effektmåleren (W, snit af kvarteret) er præcis; energimåleren er grov (fx 0,1 kWh) og bruges kun uden den
+            if p_w is not None:
+                kwh, w_meas = p_w * (now - prev_e[1]) / 3.6e6, p_w
+            else:
+                kwh = (e_now - prev_e[0]) / (1000.0 if unit.lower() == "wh" else 1.0)
+                w_meas = kwh * 3600 / (now - prev_e[1]) * 1000
+            if w_meas > 50:
+                a["w"] = learn_w(learn_w(a.get("w", {}), act, w_meas), act + bkey, w_meas) if bkey else learn_w(a.get("w", {}), act, w_meas)  # type: ignore[arg-type]
+            # Virkning: rummenes temperaturændring ud over afkøling og opdrift, pr. kWh el (kun når trinnet har kørt længe)
+            tp = a.get("tp") or {}
+            if (kwh > 0.02 and now - a["act"][1] >= EFF_HOLD + (now - prev_e[1]) and t_out is not None
+                    and (len(prev_e) < 4 or prev_e[3] == vkey)):
+                gains = [room_gain(tp[r.name], r.t_now, (now - prev_e[1]) / 3600, t_out, r.cool_per_hk, r.free_per_h, r.neighbours)
+                         for r in meas if r.name in tp]
+                if gains:
+                    g_, k_ = sum(gains) / len(gains), act + (prev_e[3] if len(prev_e) > 3 else "")
+                    a["eff"] = eff_update(a.get("eff", {}), k_, g_, kwh)
+                    if bkey:
+                        a["eff"] = eff_update(a["eff"], k_ + bkey, g_, kwh)
+                    # Pr. rum og blæser: grundlaget for at lære, hvilken blæser et fjernt rum har brug for
+                    if (sl := split_label(act)) is not None:
+                        re_ = a.setdefault("room_eff", {})
+                        for r_, gr in zip([r for r in meas if r.name in tp], gains):
+                            re_[sl[0]] = eff_update(re_.get(sl[0], {}), r_.name, gr, kwh)
+        a["e"] = [e_now, now, act, vkey] if (e_now is not None or p_w is not None) else None
+        a["tp"] = {r.name: r.t_now for r in meas}
+        w = a.get("w", {})
+        cur = ladder[min(i, len(ladder) - 1)] if i is not None else None
+        if shift:
+            # Hold i rød: rummene er målt mod grænsen i røde timer, ikke mod gulvet
+            reason = _dk_txt((reason or "").replace("under gulvet", f"under grænsen i røde timer (gulvet minus {shift:.1f} °C)"))
+        if pre and margins and all(margins[r] + pre.get(r, 0.0) >= 0 for r in margins):
+            # Rummene er over deres gulv, men under kravet før en blokering (gulv + forvarmning): sig det, som det er (0.44.0)
+            reason = (reason or "").replace("rummene er under gulvet", "rummene mangler forvarmning før blokeringen").replace(
+                "er under gulvet", "mangler forvarmning før blokeringen")
+        a["view"] = {"klima": clim, "trin": i, "mål_trin": tgt, "el_mål_w": round(el_now * 1000) if el_now else None, "nat": night, "maks_blæser": cap,
+                     "min_blæser": fmin if fmin in fans else None, "prioritet": prio,
+                     "styrer": bool(self.air_setting(s, AIR_SWITCH)), "grund": _dk_txt(reason),
+                     "kører_nu": act, "blokering": blk, "forvarmning": pre or None, "margen": margins or None,
+                     "ude_bånd": b,
+                     # føleren ved enheden, som trinenes temperaturer måles fra, og stigens grænser
+                     "føler": ref_name if ref is not None else None, "føler_temp": None if ref is None else round(ref, 1),
+                     "laveste_under_føleren": below if ref is not None else None, "top": top, "laveste": sp_low,
+                     "top_entitet_valg": self.air_setting(s, AIR_SP_TOP),
+                     # det trin, der senest viste sig ikke at være nok (prøves ikke igen med det samme)
+                     "ikke_nok": find(a.get("not_enough")) if a.get("on") else None,
+                     # kilde: »trin« (egne målinger), »delt« (samme temperatur med andre blæsere) eller »skøn« (mellem temperaturer)
+                     # niveau: setpunktets afstand til føleren ved enheden (det, trinnet beder varmepumpen om)
+                     "trin_liste": [{"trin": k, "blæser": x.preset or x.fan, "setpunkt": x.setpoint, "niveau": rungs[k][1],
+                                     "w": wl[k][0], "w_kilde": wl[k][1],
+                                     "grader_pr_kwh_el": None if el_[k][0] is None else round(el_[k][0], 3), "virkning_kilde": el_[k][1],
+                                     "målinger": el_[k][2]} for k, x in enumerate(ladder)],
+                     "rum_pr_blæser": self._room_fan_view(a.get("room_eff") or {}),
+                     "ventilation": None if vent is None else ("til" if vent else "fra"),
+                     "ventilation_entitet": s.conf.get(CONF_ASSIST), "ventilation_hastighed_entitet": s.conf.get(CONF_ASSIST_SPEED),
+                     "ventilation_virkning_pct": self._vent_effect(a.get("eff", {})),
+                     "starttrin": dict(starts), "skiftet": _ts_local_iso(changed) if changed else None,
+                     # afrimninger det seneste døgn, læst af el-effekten (ingen afrimningsføler på luft-luft)
+                     **({"afrimninger_24t": df_["n"], "seneste_afrimning": _ts_local_iso(df_["last"]) if df_.get("last") else None,
+                         "afrimninger": [{"start": _ts_local_iso(x), "min": round((y - x) / 60), "laveste_w": z} for x, y, z in df_.get("list") or []]}
+                        if (df_ := a.get("defrost")) else {})}
+        out: dict[str, Any] = {"step": i}
+        a["view"]["løftet_til_laveste"] = None
+        if a["on"] and cur is not None:
+            sp_out = cur.setpoint
+            if sp_low is not None and sp_out < sp_low:
+                # Trinnets eget setpunkt ligger under stigens laveste (føleren ved enheden er kold, fx efter en lang
+                # blokering): setpunktet holdes på det laveste. Trinnet er det samme; når føleren er nået op, tager
+                # trinnets eget setpunkt over.
+                sp_out = sp_low
+                a["view"]["løftet_til_laveste"] = sp_low
+                a["view"]["grund"] = f"{a['view']['grund']} – setpunktet holdes på stigens laveste setpunkt ({_dk_txt(f'{sp_low:.1f}')} °C)"
+            out.update(setpoint=sp_out, fan_mode=cur.fan, preset=cur.preset)
+            # det, stigen har sat: sådan kendes trinnet igen på klimaentiteten ved næste kvarter (navnet er det, der
+            # faktisk køres – også når setpunktet er løftet til gulvet)
+            a["cmd"] = [cur.preset or cur.fan, sp_out, rel(cur.preset or cur.fan, sp_out)]
+        # Ventilationen, der fordeler varmen (fx fra gangen ind i værelserne): kører, når et af dens rum skal bruge varme –
+        # under gulvet (plus forvarmning før en blokering), stopper først 0,3 °C over (0,5 °C mens planen forvarmer) – og
+        # føleren ved enheden er varmere end det koldeste af dem (1 °C for at starte, 0,5 °C for at blive ved). Højeste
+        # hastighed efter kildens nat/dag. Blokeret: slukket, undtagen »Jeg fryser«. Skifter højst hvert AIR_VENT_HOLD sek.
+        if s.conf.get(CONF_ASSIST):
+            out["vent"] = self._vent_decide(s, a, show, pre, blocked, boost, night, ref if ref is not None else _num(attrs.get("current_temperature")), now)
+            a["view"]["ventilation_styring"] = out["vent"]
+        presets = attrs.get("preset_modes") or []
+        if boost:
+            out.update(on=True, preset="powerful" if "powerful" in presets else out.get("preset"))
+        a["view"]["jeg_fryser"] = boost
+        return out
+
+    @staticmethod
+    def _room_fan_view(room_eff: dict[str, dict[str, list[float]]]) -> dict[str, dict[str, Any]] | None:
+        """Rummenes varme pr. kWh el for hver blæser (°C pr. kWh el og antal kvarterer) – så det kan ses, om et fjernt rum
+        får del i varmen ved lav blæser. Vises fra første måling; bruges ikke til styring endnu."""
+        out = {fan: {room: {"grader_pr_kwh_el": round(v[0] / v[1], 3), "målinger": int(v[2])} for room, v in rooms.items() if v[1] > 0}
+               for fan, rooms in room_eff.items()}
+        return {k: v for k, v in out.items() if v} or None
+
+    @staticmethod
+    def _vent_effect(eff: dict[str, list[float]]) -> float | None:
+        """Hvor meget mere varme rummene får pr. kWh el med ventilationen kørende (%), over trin målt begge veje."""
+        ratios = []
+        for k in eff:
+            if k.endswith("|vent til"):
+                base = k[: -len("|vent til")]
+                on, off = eff_per_kwh(eff, k), eff_per_kwh(eff, base + "|vent fra")
+                if on is not None and off is not None and off > 0:
+                    ratios.append(on / off)
+        return round((sum(ratios) / len(ratios) - 1) * 100) if ratios else None
+
+    def _power_mean_sync(self, eid: str, start: float, end: float) -> float | None:
+        """Snit af eleffekten (W) i perioden fra 5-minutters statistik."""
+        st = statistics_during_period(self.hass, dt_util.utc_from_timestamp(start), dt_util.utc_from_timestamp(end), {eid}, "5minute",
+                                      None, {"mean"})
+        vals = [v for x in st.get(eid, []) if (v := _num(x.get("mean"))) is not None]
+        return sum(vals) / len(vals) if vals else None
+
+    async def _learn_skip_windows(self, start: float, end: float) -> list[tuple[float, float]]:
+        """Perioder, læringen skal springe over: begivenheder i tiltags-kalenderen med »ignorer« (fx en dørtest)."""
+        cal = self._id(CONF_MEASURES_CALENDAR)
+        if not cal:
+            return []
+        try:
+            resp = await self.hass.services.async_call(
+                "calendar", "get_events", {"start_date_time": dt_util.utc_from_timestamp(start), "end_date_time": dt_util.utc_from_timestamp(end)},
+                target={"entity_id": cal}, blocking=True, return_response=True)
+        except Exception:  # noqa: BLE001
+            return []
+        out = []
+        for ev in ((resp or {}).get(cal) or {}).get("events") or []:
+            if not any(w in f"{ev.get('summary') or ''} {ev.get('description') or ''}".lower() for w in LEARN_IGNORE_WORDS):
+                continue
+            a, b = dt_util.parse_datetime(str(ev.get("start"))), dt_util.parse_datetime(str(ev.get("end")))
+            if a is None:  # heldags: hele døgnet
+                d = dt_util.parse_date(str(ev.get("start")))
+                a = datetime.combine(d, datetime.min.time(), dt_util.get_default_time_zone()) if d else None
+                b = a + timedelta(days=1) if a else None
+            if a is not None and b is not None:
+                out.append((a.timestamp(), b.timestamp()))
+        return out
+
+    def _air_rooms_meta(self, s: SourceState) -> list[dict[str, Any]]:
+        """Kildens rum med gulv og model til læring fra historikken (afkøling, gratis varme, naborum som entiteter)."""
+        out = []
+        for r in self.rooms_cfg:
+            if self.room_source(r) is not s or not r["in_plan"]:
+                continue
+            t_min = self.room_floor(r)
+            fitd = self.rooms.get(r["key"]) or {}
+            ex = fitd.get("extra") or {}
+            if t_min is None or fitd.get("value") is None:
+                continue
+            nbs = []
+            for nb_name, nb in (ex.get("neighbours") or {}).items():
+                if nb_eid := next((n for n in r.get("neighbours") or [] if self._label(n) == nb_name), None):
+                    nbs.append((float(nb.get("per_h_k") or 0.0), nb_eid))
+            out.append({"navn": r["name"] or r["key"], "e": r["key"], "gulv": t_min, "cool": float(fitd["value"]) / 20,
+                        "free": float(ex.get("free_heat_k_per_day") or 0.0) / 24, "nb": nbs})
+        return out
+
+    def _air_eff_backfill_sync(self, clim: str, peid: str, rooms: list[dict[str, Any]], ref_eid: str | None, stp: float,
+                               out_eid: str | None,
+                               vent: str | None, vent_speed: str | None, df: str | None, start: float, end: float,
+                               skip: list[tuple[float, float]], ctl: str | None = None,
+                               fans: list[str] | None = None) -> tuple[dict[str, list[float]], dict[str, Any]]:
+        """Virkning pr. trin (°C pr. kWh el) fra historikken – samme beregning som den løbende læring: kvarterer, hvor
+        trinnet har kørt mindst EFF_HOLD, rummenes stigning ud over afkøling, gratis varme og naborum pr. kWh el.
+        Stramme filtre, så der ikke læres forkert: varmepumpen varmer (> 100 W), ingen afrimning (fra 10 min. før til
+        15 min. efter), ingen udluftning (et rum falder > AIR_EFF_AIRING_DROP på et kvarter), ventilationen skifter ikke,
+        perioder med »ignorer« i kalenderen springes over, og målinger, der stikker voldsomt ud for samme rum og trin,
+        kasseres (median ± 3 × MAD). Kun kvarterer, hvor stigen selv styrede (``ctl``: »Varmemodel styrer« til) og
+        blæseren stod på et af stigens trin (``fans``; fx ikke »Auto«) – data fra en anden styring er ikke stigens trin.
+        Giver (virkning, oversigt)."""
+        import bisect
+        from statistics import median as _med
+
+        utc = dt_util.utc_from_timestamp
+        ents = list(dict.fromkeys([clim] + [m["e"] for m in rooms] + [n for m in rooms for _, n in m["nb"]]
+                                  + [x for x in (out_eid, vent, vent_speed, df, ctl, ref_eid) if x]))
+        res = history.get_significant_states(self.hass, utc(start), utc(end), ents, include_start_time_state=True,
+                                             significant_changes_only=False)
+        ser = {e: [(z.last_updated.timestamp(), z) for z in res.get(e, [])] for e in ents}
+        tix = {e: [t for t, _ in v] for e, v in ser.items()}
+
+        def at(e: str | None, t: float) -> Any:
+            if not e:
+                return None
+            i = bisect.bisect_right(tix.get(e, []), t) - 1
+            return ser[e][i][1] if i >= 0 else None
+
+        def num(e: str | None, t: float) -> float | None:
+            z = at(e, t)
+            return _num(z.state) if z is not None else None
+
+        # Trinnet (samme navne som stigen: blæser/forudindstilling + setpunktets afstand til føleren ved enheden – et rums
+        # føler, ellers klimaentitetens egen temperatur) og hvornår det skiftede
+        changes: list[tuple[float, str | None]] = []
+        for t, z in ser.get(clim, []):
+            atr = z.attributes or {}
+            sp = _num(atr.get("temperature"))
+            lab = None
+            name = "quiet" if atr.get("preset_mode") == "quiet" else atr.get("fan_mode")
+            rf = num(ref_eid, t) if ref_eid else _num(atr.get("current_temperature"))
+            if (z.state == "heat" and sp is not None and rf is not None
+                    and (fans is None or name == "quiet" or name in fans)):
+                lab = f"{name} +{_lvl(round((sp - rf) / stp) * stp):.1f}"
+            if not changes or changes[-1][1] != lab:
+                changes.append((t, lab))
+        cht = [t for t, _ in changes]
+
+        def step(t: float) -> tuple[str | None, float]:
+            i = bisect.bisect_right(cht, t) - 1
+            return (changes[i][1], changes[i][0]) if i >= 0 else (None, t)
+
+        df_on = [t for t, z in ser.get(df, []) if z.state == "on"] if df else []
+        df_off = [t for t, z in ser.get(df, []) if z.state == "off"] if df else []
+
+        def vent_on(t: float) -> bool | None:
+            z = at(vent, t)
+            if z is None or z.state in ("unknown", "unavailable"):
+                return None
+            on = z.state.lower() not in ("off", "fra", "0", "false", "slukket")
+            if on and vent_speed:
+                v = num(vent_speed, t)
+                on = v is not None and v > 0
+            return on
+
+        st = statistics_during_period(self.hass, utc(start), utc(end), {peid}, "5minute", None, {"mean"})
+        pw = {int(_ts(x["start"])): _num(x.get("mean")) for x in st.get(peid, [])}
+        segs: list[dict[str, Any]] = []
+        stat = {"kvarterer": 0, "afrimning": 0, "udluftning": 0, "ventilation": 0, "ignoreret": 0, "for_kort": 0, "anden_styring": 0}
+        t = float(int(start // 900 * 900) + 3600)
+        while t + 900 <= end:
+            lab, since = step(t)
+            lab2, _ = step(t + 899)
+            if lab is None or lab2 != lab:
+                t += 900
+                continue
+            stat["kvarterer"] += 1
+            c0, c1 = (at(ctl, t), at(ctl, t + 899)) if ctl else (None, None)
+            if ctl and not (c0 is not None and c1 is not None and c0.state == "on" and c1.state == "on"):
+                stat["anden_styring"] += 1
+            elif t - since < EFF_HOLD:
+                stat["for_kort"] += 1
+            elif any(a <= t + 900 and b >= t for a, b in skip):
+                stat["ignoreret"] += 1
+            elif any(t - 600 <= x <= t + 900 for x in df_on) or any(t - 900 <= x <= t for x in df_off):
+                stat["afrimning"] += 1
+            else:
+                w = [pw.get(int(t + k * 300)) for k in range(3)]
+                v0, v1 = vent_on(t), vent_on(t + 899)
+                if v0 != v1:
+                    stat["ventilation"] += 1
+                elif None not in w and min(w) > 100 and (t_out := num(out_eid, t)) is not None:
+                    gains, drops = {}, False
+                    for m in rooms:
+                        a_, b_ = num(m["e"], t), num(m["e"], t + 900)
+                        if a_ is None or b_ is None:
+                            continue
+                        if b_ - a_ < -AIR_EFF_AIRING_DROP:
+                            drops = True
+                            break
+                        nb = [(k, x) for k, e in m["nb"] if (x := num(e, t)) is not None]
+                        gains[m["navn"]] = room_gain(a_, b_, 0.25, t_out, m["cool"], m["free"], nb)
+                    if drops:
+                        stat["udluftning"] += 1
+                    elif gains:
+                        vk = "" if v0 is None else ("|vent til" if v0 else "|vent fra")
+                        segs.append({"t": t, "lab": lab, "vk": vk, "b": band(t_out), "g": gains, "kwh": sum(w) / 3 * 0.25 / 1000})
+            t += 900
+        # Udskud pr. rum og trin: median ± 3 × MAD (mindst 0,02 °C pr. kWh) – fx et rum med lukket dør
+        by: dict[tuple[str, str], list[float]] = {}
+        for x in segs:
+            for r, g in x["g"].items():
+                by.setdefault((r, x["lab"]), []).append(g / x["kwh"])
+        lim: dict[tuple[str, str], tuple[float, float]] = {}
+        for k, v in by.items():
+            if len(v) >= 6:
+                md = _med(v)
+                lim[k] = (md, 3 * max(_med([abs(y - md) for y in v]), 0.02))
+        eff: dict[str, list[float]] = {}
+        kept = outl = 0
+        for x in segs:
+            if any(abs(g / x["kwh"] - lim[(r, x["lab"])][0]) > lim[(r, x["lab"])][1]
+                   for r, g in x["g"].items() if (r, x["lab"]) in lim):
+                outl += 1
+                continue
+            g = sum(x["g"].values()) / len(x["g"])
+            k = x["lab"] + x["vk"]
+            eff = eff_update(eff, k, g, x["kwh"])
+            if x["b"] is not None:
+                eff = eff_update(eff, k + f"@{x['b']}", g, x["kwh"])
+            kept += 1
+        stat.update(brugt=kept, udskud=outl, trin=sorted({x["lab"] for x in segs}))
+        return eff, stat
+
+    async def async_air_relearn(self, s: SourceState | None = None) -> None:
+        """Lær stigens virkning pr. trin forfra fra historikken (de seneste AIR_EFF_BACKFILL_DAYS døgn)."""
+        for src in ([s] if s else [x for x in self.sources.values() if self.air_climate(x)]):
+            clim, peid = self.air_climate(src), src.conf.get(CONF_EL_POWER)
+            if not clim or not peid:
+                continue
+            a = self.air.setdefault(src.sid, {})
+            rooms = self._air_rooms_meta(src)
+            cst = self.hass.states.get(clim)
+            atr = cst.attributes if cst else {}
+            stp = float(atr.get("target_temp_step") or 0.5)
+            ref_eid = self._air_ref(src, atr)[2]
+            now = time.time()
+            start = now - AIR_EFF_BACKFILL_DAYS * 86400
+            skip = await self._learn_skip_windows(start, now)
+            # Kun stigens egne kvarterer: »Varmemodel styrer« for kilden til, og blæseren på et af stigens trin
+            from homeassistant.helpers import entity_registry as er  # noqa: PLC0415
+
+            uid = f"{self.entry.entry_id}_{AIR_SWITCH}" if src.legacy_ids else f"{self.entry.entry_id}_{src.sid}_{AIR_SWITCH}"
+            ctl = er.async_get(self.hass).async_get_entity_id("switch", DOMAIN, uid)
+            fans = fan_options(atr.get("fan_modes")) or None
+            try:
+                eff, stat = await get_instance(self.hass).async_add_executor_job(
+                    self._air_eff_backfill_sync, clim, peid, rooms, ref_eid, stp, self._id(CONF_OUTDOOR), src.conf.get(CONF_ASSIST),
+                    src.conf.get(CONF_ASSIST_SPEED), src.eid(CONF_DEFROST), start, now, skip, ctl, fans)
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception("%s: virkning pr. trin kunne ikke læres fra historikken", src.name)
+                a["bf_eff"] = AIR_EFF_BF_VERSION
+                continue
+            a["eff"] = eff
+            a["bf_eff"] = AIR_EFF_BF_VERSION
+            a["bf_eff_info"] = {**stat, "tid": _ts_local_iso(now), "ignorerede_perioder": len(skip)}
+            _LOGGER.info("%s: virkning pr. trin lært fra historikken: %s", src.name, a["bf_eff_info"])
+        await self._save()
+        self._notify()
+
+    def _air_backfill_sync(self, clim: str, peid: str, ref_eid: str | None, stp: float, start: float, end: float) -> dict[str, list[float]]:
+        """Forbrug pr. trin fra historikken: klimaentitetens blæser/setpunkt/forudindstilling og 5-minutters effekt.
+
+        Trin navngives som stigen: blæser + setpunktets afstand til føleren ved enheden (``ref_eid``: et rums føler eller
+        enhedens egen; uden den klimaentitetens egen temperatur), afrundet til setpunktets trin."""
+        import bisect
+
+        ents = [clim] + ([ref_eid] if ref_eid else [])
+        res = history.get_significant_states(self.hass, dt_util.utc_from_timestamp(start), dt_util.utc_from_timestamp(end), ents,
+                                             include_start_time_state=True, significant_changes_only=False)
+        segs: list[tuple[float, float, str, Any, float | None, Any, float | None]] = []
+        for x in res.get(clim, []):
+            at_ = getattr(x, "attributes", {}) or {}
+            row = (x.state, at_.get("fan_mode"), _num(at_.get("temperature")), at_.get("preset_mode"))
+            ts = x.last_updated.timestamp()
+            # hvornår indstillingen (tilstand, blæser, setpunkt, forudindstilling) sidst skiftede – ikke hver opdatering
+            since = segs[-1][1] if segs and segs[-1][2:6] == row else ts
+            segs.append((ts, since, *row, _num(at_.get("current_temperature"))))
+        if not any(sta == "heat" and sp is not None for _, _, sta, _, sp, _, _ in segs):
+            return {}
+        rs = [(z.last_updated.timestamp(), v) for z in res.get(ref_eid, []) if (v := _num(z.state)) is not None] if ref_eid else []
+        rt = [t for t, _ in rs]
+        st = statistics_during_period(self.hass, dt_util.utc_from_timestamp(start), dt_util.utc_from_timestamp(end), {peid}, "5minute",
+                                      None, {"mean"})
+        out: dict[str, list[float]] = {}
+        k = 0
+        for x in st.get(peid, []):
+            ts, w = _ts(x["start"]), _num(x.get("mean"))
+            while k + 1 < len(segs) and segs[k + 1][0] <= ts:
+                k += 1
+            if w is None or w <= 50 or not segs or segs[k][0] > ts:
+                continue
+            _t0, since, sta, fan, sp, pre, own = segs[k]
+            if sta != "heat" or sp is None or ts < since + W_SETTLE:
+                continue
+            if ref_eid:
+                j = bisect.bisect_right(rt, ts) - 1
+                rf = rs[j][1] if j >= 0 else None
+            else:
+                rf = own
+            if rf is None:
+                continue
+            name = "quiet" if pre == "quiet" else fan
+            out.setdefault(f"{name} +{_lvl(round((sp - rf) / stp) * stp):.1f}", []).append(w)
+        return out
+
+    async def _air_apply(self, s: SourceState, clim: str, d: dict[str, Any]) -> None:
+        """Skriv anbefalingen til klimaentiteten – kun det, der er forskelligt, og højst 60 skrivninger pr. døgn."""
+        if self._stopped:
+            return
+        st = self.hass.states.get(clim)
+        if st is None or st.state in ("unavailable", "unknown"):
+            return
+        a, at_ = self.air.setdefault(s.sid, {}), st.attributes
+        day = dt_util.now().date().isoformat()
+        if a.get("wday") != day:
+            a["wday"], a["writes"] = day, 0
+        calls: list[tuple[str, dict[str, Any]]] = []
+        if not d.get("on") or d.get("setpoint") is None:
+            if st.state != "off":
+                calls.append(("set_hvac_mode", {"hvac_mode": "off"}))
+        else:
+            if st.state != "heat":
+                calls.append(("set_hvac_mode", {"hvac_mode": "heat"}))
+            presets = at_.get("preset_modes") or []
+            want_preset = d.get("preset") or ("none" if "none" in presets else None)
+            if want_preset and want_preset in presets and at_.get("preset_mode") != want_preset:
+                calls.append(("set_preset_mode", {"preset_mode": want_preset}))
+            if d.get("fan_mode") and want_preset != "quiet" and at_.get("fan_mode") != d["fan_mode"]:
+                calls.append(("set_fan_mode", {"fan_mode": d["fan_mode"]}))
+            if _num(at_.get("temperature")) != d["setpoint"]:
+                calls.append(("set_temperature", {"temperature": d["setpoint"]}))
+            for key, attr, svc, field_ in (("air_swing_v", "swing_mode", "set_swing_mode", "swing_mode"),
+                                           ("air_swing_h", "swing_horizontal_mode", "set_swing_horizontal_mode", "swing_horizontal_mode")):
+                want = self.air_setting(s, key)
+                if want and want != UNCHANGED and at_.get(attr) is not None and at_.get(attr) != want:
+                    calls.append((svc, {field_: want}))
+        for svc, data in calls:
+            if a["writes"] >= 60:
+                _LOGGER.warning("%s: over 60 skrivninger i dag – Varmemodel holder pause", s.name)
+                break
+            try:
+                await self.hass.services.async_call("climate", svc, {"entity_id": clim, **data}, blocking=True)
+                a["writes"] += 1
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception("%s: kunne ikke sende %s", s.name, svc)
+                break
+
+    async def _air_plan(self, s: SourceState, hours: list[PlanHour], now: float, h0: int) -> dict[str, Any]:
+        """Plan og anbefalet styring for en luft-luft-kilde: el pr. time, gulv og loft pr. rum, forvarmning før blokeringer."""
+        show: list[PlanRoom] = []
+        skipped: list[str] = []
+        for r in self.rooms_cfg:
+            if self.room_source(r) is not s:
+                continue
+            t_min = self.room_floor(r)
+            pr = self._plan_room(r, s, t_min if (r["in_plan"] and t_min is not None) else -99.0)
+            if pr is None:
+                skipped.append(r["name"] or r["key"])
+                continue
+            show.append(pr)
+        # Laveste og højeste el pr. time, når kilden kører (kvartil og 95 %-fraktil af de sidste timer)
+        vals = sorted(v for h in s.last_hours if (v := self._source_input(s, h)) is not None and v > 0.08)
+        if len(vals) >= 10:
+            e_min = max(0.1, vals[len(vals) // 4])
+            e_max = max(e_min + 0.2, vals[min(len(vals) - 1, int(len(vals) * 0.95))])
+        else:
+            e_min, e_max = 0.3, 1.0
+        # Rolig opstart: planen må højst regne med loft-trinnets lærte forbrug pr. time (så den lægger flere timer med
+        # lavere effekt i stedet for at regne med de øverste trin – og forudsigelserne passer med det, stigen kører)
+        ast = self.air.get(s.sid) or {}
+        curve = [tuple(x) for x in (ast.get("eff_curve") or [])]
+        cap_w = ast.get("soft_cap_w")
+        e_full = e_max
+        capped = self.air_setting(s, AIR_PRIORITY) != "comfort" and bool(cap_w) and len(curve) < 3
+        if capped:
+            # Nødløsning, indtil stigens virkning pr. trin er lært: planen regner med højst midterste trin
+            e_max = max(e_min + 0.05, min(e_max, cap_w / 1000))
+        try:
+            rq, _ = await get_instance(self.hass).async_add_executor_job(self._recent_sync, s, h0 - 12 * 3600, h0)
+        except Exception:  # noqa: BLE001
+            rq = {}
+        past = [rq.get(h0 - k * 3600, 0.0) for k in range(6, 0, -1)]
+        mk = lambda em: partial(make_air_plan, hours, show, e_min, em, past_q=past, label=_clock,  # noqa: E731
+                                comfort=self.setting(CONF_COMFORT_OFFSET), red_allowance=self.setting(CONF_RED_ALLOWANCE),
+                                economy=self.economy_for(s), eff_curve=curve if len(curve) >= 3 else None, red_spans=self.red_spans,
+                                hold_hours=self._hold_hours(s, hours))
+        p = await self.hass.async_add_executor_job(mk(e_max))
+        ast["plan_uncapped"] = False
+        if capped and p.problems and e_full > e_max + 1e-6:
+            # Loftet må aldrig koste gulvet: kan rummene ikke nå gulvet (plus margen) med midterste trin – fx før en lang
+            # blokering – regnes planen med kildens fulde effekt. Den vælger stadig de billigste timer og går ned, når
+            # rummene har overskud; stigen må så også gå over midten
+            p2 = await self.hass.async_add_executor_job(mk(e_full))
+            if len(p2.problems) <= len(p.problems):
+                p, e_max = p2, e_full
+                ast["plan_uncapped"] = True
+        p.reason += wind_note(p.hours)
+        if (eco := self.economy_for(s)) > 0:
+            p.reason += f" – økonomi: rummene må gå {eco:.1f} °C under gulvet"
+        plan = {"kind": "air_air", "hours": p.hours, "rooms": p.rooms, "rooms_planned": [r.name for r in show if r.t_min > -50],
+                "reason": p.reason, "warnings": p.warnings, "problems": p.problems, "el_kwh": p.el_kwh, "heat_kwh": p.heat_kwh, "cost_kr": p.cost_kr,
+                "demand_kwh": None, "target": None, "rooms_skipped": skipped,
+                "rooms_held": sorted({r.name for r in show if r.held and not r.estimated}),
+                "rooms_estimated": {r.name: {"forudsagt": round(r.t_now, 2), "sidste_måling": _ts_local_iso(float(e["since"])),
+                                             "minutter": round((now - float(e["since"])) / 60), "usikkerhed": round(r.margin, 2)}
+                                    for r in show if r.estimated
+                                    for e in [next((x for x in self.estimates.values() if x["name"] == r.name), None)] if e},
+                "rooms_band": {r.name: round(r.margin, 2) for r in show}, "caps": {r.name: r.t_max for r in show if r.t_max is not None},
+                "e_min": round(e_min, 2), "e_max": round(e_max, 2), "preload_window": p.preload,
+                "comfort_offset": self.setting(CONF_COMFORT_OFFSET), "red_allowance": self.setting(CONF_RED_ALLOWANCE),
+                "economy": self.economy_for(s),
+                "vind": self.wind_info, "sol": self.sun_info}
+        # Anbefalet styring: luft-luft reagerer hurtigt – mindst 30 min. tændt, 15 min. slukket, højst én ændring pr. 15 min.
+        cur = p.hours[0] if p.hours and p.hours[0]["ts"] == h0 else None
+        blocked_now = bool(cur and cur["blocked"]) or self.live_blocked()
+        # Balance og komfort: et rum mere end »røde timer«-tallet under gulvet → varm i blokeringen, til rummene er oppe igen
+        hold = self._red_hold(s, [(r.t_now, r.t_min) for r in show if r.t_min > -50 and not r.held], blocked_now, now)
+        blocked_now = blocked_now and not hold
+        cmd = step(Command.load(self.commands.get(s.sid)), now, dt_util.now().date().isoformat(),
+                   bool(cur and cur["heat_kw"] > 0 and not cur["blocked"]) or hold, None, blocked_now, min_on=1800, min_off=900, min_gap=900)
+        d = cmd.dump()
+        d["red_hold"] = hold
+        if hold and cmd.on:
+            d["reason"] = _dk_txt(f"varmer i rød: et rum er mere end {self.setting(CONF_RED_ALLOWANCE):.1f} °C under gulvet")
+        # Setpunkt når styringen står på »tændt« – også når den holder sine 30 min., mens planens time er 0
+        caps = [r.t_max for r in show if r.t_max is not None]
+        sp = cur.get("setpoint") if cur and cur.get("setpoint") is not None else (min(caps) - 0.5 if caps else None)
+        d["setpoint"] = sp if cmd.on else None
+        clim = self.air_climate(s)
+        if clim:
+            try:
+                peid = s.conf.get(CONF_EL_POWER)
+                p_w = await get_instance(self.hass).async_add_executor_job(self._power_mean_sync, peid, now - 900, now) if peid else None
+                a = self.air.setdefault(s.sid, {})
+                self._air_migrate(a)
+                if peid and not a.get("bf"):
+                    # Første gang: forbrug pr. trin fra de seneste døgns historik (det, varmepumpen faktisk har kørt)
+                    cst = self.hass.states.get(clim)
+                    catr = cst.attributes if cst else {}
+                    try:
+                        bf = await get_instance(self.hass).async_add_executor_job(
+                            self._air_backfill_sync, clim, peid, self._air_ref(s, catr)[2], float(catr.get("target_temp_step") or 0.5),
+                            now - AIR_EFF_BACKFILL_DAYS * 86400, now)
+                    except Exception:  # noqa: BLE001 – historikken er kun en hjælp: stigen kører og lærer uden den
+                        _LOGGER.exception("%s: forbrug pr. trin kunne ikke læses fra historikken", s.name)
+                        bf = {}
+                    a["w"] = {**{k: round(median(v)) for k, v in bf.items() if len(v) >= 3}, **(a.get("w") or {})}
+                    a["bf"] = True
+                if peid and a.get("bf_eff") != AIR_EFF_BF_VERSION:
+                    # Første gang (og når metoden ændres): virkning pr. trin fra historikken, så stigen ikke skal vente dage
+                    await self.async_air_relearn(s)
+                if self.air_setting(s, AIR_PRIORITY) != "comfort":
+                    # Økonomi og balance: rummenes målte stigning de seneste 30 min. (prøv trinnet, før der skrues op)
+                    rr = {r["name"] or r["key"]: r["key"] for r in self.rooms_cfg if self.room_source(r) is s}
+                    try:
+                        self._air_rise[s.sid] = await get_instance(self.hass).async_add_executor_job(self._rise_sync, rr, 1800)
+                    except Exception:  # noqa: BLE001
+                        _LOGGER.debug("Rolig opstart: stigning kunne ikke læses", exc_info=True)
+                d.update(self._air_step(s, clim, p, show, cmd.on, blocked_now, now, p_w,
+                                        shift=self.setting(CONF_RED_ALLOWANCE) if hold else 0.0))
+            except Exception:  # noqa: BLE001 – stigen må aldrig vælte planen
+                _LOGGER.exception("Luft-luft-stigen fejlede")
+        self.commands[s.sid] = d
+        if clim and self.air_setting(s, AIR_SWITCH) and self.heating_season():
+            # Uden for fyringssæsonen slipper Varmemodel luft-luft-varmepumpen (en køling må stå) – den slukkes én gang,
+            # når sæsonen slutter (house_control._season_cleanup)
+            await self._air_apply(s, clim, d)
+        if d.get("vent") and self.air_setting(s, AIR_VENT_SWITCH):
+            try:
+                await self._vent_apply(s, d["vent"])
+            except Exception:  # noqa: BLE001 – ventilationen må aldrig vælte planen
+                _LOGGER.exception("%s: ventilationen kunne ikke styres", s.name)
+        return {"plan": plan, "rooms": show, "rq": rq}

@@ -2428,7 +2428,13 @@ async def test_floor_loop_history_sensor(ha: HomeAssistant, monkeypatch) -> None
         stats["sensor.rum_2"].append({"start": ts, "mean": 20.0})
         s.collected[str(ts)] = {"comp": 60.0, "dhw": 0.0, "df": 0.0}
         c.collected[str(ts)] = {"v": {"sensor.rum_1": 60.0, "sensor.rum_2": 0.0 if after else 60.0}}
-    monkeypatch.setattr(co, "statistics_during_period", lambda hass, a, b, ids, period, units, types: {k: v for k, v in stats.items() if k in ids})
+    from custom_components.varmemodel import air_runtime, dhw_control, hydro_control, learning, stats as stats_mod
+
+    def _fake(hass, a, b, ids, period, units, types):
+        return {k: v for k, v in stats.items() if k in ids}
+
+    for mod in (co, stats_mod, learning, hydro_control, dhw_control, air_runtime):  # hver del af koordinatoren har sin egen
+        monkeypatch.setattr(mod, "statistics_during_period", _fake)
     ev = {"summary": "Kontor et hak ned", "start": _dt.fromtimestamp(change, loc).isoformat(), "end": _dt.fromtimestamp(change + 900, loc).isoformat()}
     ha.services.async_register("calendar", "get_events", lambda call: {"calendar.tiltag": {"events": [ev]}}, supports_response=SupportsResponse.ONLY)
     await c.async_history()
@@ -3526,7 +3532,7 @@ async def test_air_history_names_steps_by_distance_to_the_sensor(ha: HomeAssista
     from types import SimpleNamespace
     from unittest.mock import patch
 
-    from custom_components.varmemodel import coordinator as co
+    from custom_components.varmemodel import air_runtime as co  # luft-luft-delen af koordinatoren (0.48.0)
 
     c, s, _air = await _air_ref_entry(ha)
     t0 = float(int(time.time() // 900 * 900) - 6 * 3600)
