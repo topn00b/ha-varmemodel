@@ -191,6 +191,12 @@ Attributten `flow_search` viser `værn` (opstart/stopværn og målet), `startlø
 
 **Varmemodel mod jævn drift (0.30.0):** hvad havde den samme varme kostet, hvis varmepumpen bare havde kørt jævnt? For hvert afsluttet døgn med priser i planloggen gemmes én række: Varmemodels faktiske drift (målt el × timens pris), varmen lagt jævnt over døgnet, og jævnt med varmepumpen slukket kl. 17–21. De to jævne regnes med husets egen COP-model ved timens udetemperatur og det fremløb, effekten kræver – dog mindst varmepumpens laveste effekt (under den kører den i ryk) – og med rimens faktor. Kun rumvarme i timer uden varmt vand, ens for alle tre, og kun døgn med mindst 18 sådanne timer. Som kontrol står også, hvad samme model giver for Varmemodels egne timer. Attributten `sammenligning` på *Planens pris* har i går, de seneste 7 og 30 døgn og døgnene enkeltvis (62 døgn gemmes); anlæg-kortet viser det i boksen *Varmemodel mod jævn drift*. Jævn drift holder rummene varmere om dagen – oversigten sammenligner kun prisen for den samme varme.
 
+**0.54.0:** kortenes tekst gennemgået (31 rettelser) og en funktionsliste, så afsnit ikke forsvinder.
+- Forkerte tekster rettet: »må gå … under gulvet« gælder kun røde timer (ellers holdes gulvet); »kWh varme skåret fra« i stedet for »mindre end husets behov«; »højt« for varmt vand gælder altid ved *Bad nu*; formlen for gulvkredsens flow; »højst … °C på vej mod« i stedet for to slags »loft«.
+- Ens enheder og ord: »kWh varme«/»kWh el« overalt, tændt/slukket som »on«/»off«, datoer som »8/12«.
+- Gentagelser fjernet (W og kWh el/t på stigen, kildens navn i hver række, tom fremløbskolonne, *Jeg fryser off* to gange, planlinjen to gange).
+- `tools/expected_sections.json` + `node tools/render_check.js <hassdump.json> --expect tools/expected_sections.json`: hvert korts afsnit skal stadig være der; et afsnit, der fjernes med vilje, rettes i listen i samme commit.
+
 **0.53.1:** intet forsvinder efter en genstart (brugeren 30/11-2026: »Nu mangler telestater oversigten« – lige efter en genstart).
 - De sidst regnede historiktal (gulvkredsen, kredsenes åbne-andel, nætterne, ændringerne og rummenes varmekald) gemmes og vises straks ved næste start, til de er regnet forfra.
 - *Fremløb ved varmt vand* og *Fremløb over tank* får den seneste varmtvandskørsel fra historikken (de rå følere), indtil Varmemodel selv har set en.

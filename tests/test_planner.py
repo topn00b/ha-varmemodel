@@ -333,7 +333,7 @@ def test_trims_heat_when_rooms_are_warm() -> None:
     cold = PlanRoom(name="Rum A", t_now=19.8, t_min=19.5, heat_now=0.08, heat_delayed=0.05, cool_per_hk=0.006, margin=0.3)
     pw = make_plan(hs, M, [warm], 20.0)
     pc = make_plan(hs, M, [cold], 20.0)
-    assert pw.trimmed_kwh > 0 and pw.heat_kwh < pc.heat_kwh and "mindre end husets behov" in pw.reason
+    assert pw.trimmed_kwh > 0 and pw.heat_kwh < pc.heat_kwh and "skåret fra" in pw.reason
     from custom_components.varmemodel.planner import simulate_rooms
     sim = simulate_rooms([warm], hs, [x["heat_kw"] for x in pw.hours])["Rum A"]
     assert min(sim) >= 19.5 + 0.3 - 0.01

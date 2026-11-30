@@ -123,10 +123,10 @@ def wind_note(hours: list[dict[str, Any]]) -> str:
     mx = max(lw, key=lambda x: x["loss"])
     mn = min(lw, key=lambda x: x["loss"])
     if mx["loss"] - 1 >= WIND_NOTE_MIN:
-        return (f" – vind: op til +{round((mx['loss'] - 1) * 100)} % varmetab {_clock(mx['ts'])} ({mx.get('wind', 0):.0f} m/s) "
-                "– planen regner med det")
+        return (f" – vind: op til +{round((mx['loss'] - 1) * 100)} % varmetab {_clock(mx['ts'])} ({mx.get('wind', 0):.0f} m/s, "
+                "planen regner med det)")
     if 1 - mn["loss"] >= WIND_NOTE_MIN:
-        return f" – stille vejr: ned til −{round((1 - mn['loss']) * 100)} % varmetab – planen regner med det"
+        return f" – stille vejr: ned til −{round((1 - mn['loss']) * 100)} % varmetab (planen regner med det)"
     return ""
 
 
@@ -134,9 +134,9 @@ def sun_note(hours: list[dict[str, Any]]) -> str:
     """Planens begrundelse om solen: husets gratis varme fra solen i planens timer i forhold til normalen (mindst SUN_NOTE_KWH)."""
     tot = sum(x.get("sun_kw") or 0.0 for x in hours)
     if tot >= SUN_NOTE_KWH:
-        return f" – sol: ca. {tot:.1f} kWh varme mere fra solen end normalt – planen regner med det"
+        return f" – sol: ca. {tot:.1f} kWh varme mere fra solen end normalt (planen regner med det)"
     if tot <= -SUN_NOTE_KWH:
-        return f" – overskyet: ca. {-tot:.1f} kWh varme mindre fra solen end normalt – planen regner med det"
+        return f" – overskyet: ca. {-tot:.1f} kWh varme mindre fra solen end normalt (planen regner med det)"
     return ""
 
 

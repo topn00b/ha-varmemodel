@@ -3,7 +3,10 @@
 // hassdump.json: [get_states, entity_registry/list_for_display, device_registry/list, lovelace/config] som WS-svar.
 'use strict';
 const fs = require('fs');
-const [dumpPath, jsPath = __dirname + '/../custom_components/varmemodel/frontend/varmemodel-cards.js'] = process.argv.slice(2);
+// --expect fil.json: funktionslisten – hver korttype skal vise sine afsnit (overskrifter); --write-expect fil.json skriver den
+const argv = process.argv.slice(2); const flag = (n) => { const i = argv.indexOf(n); return i < 0 ? null : argv.splice(i, 2)[1]; };
+const expectPath = flag('--expect'); const writeExpect = flag('--write-expect');
+const [dumpPath, jsPath = __dirname + '/../custom_components/varmemodel/frontend/varmemodel-cards.js'] = argv;
 const dump = JSON.parse(fs.readFileSync(dumpPath, 'utf8')).map((x) => x.result);
 const [states, ereg, dreg, dash] = dump;
 
@@ -41,6 +44,20 @@ const strat = defs['ll-strategy-dashboard-varmemodel'];
 const stratViews = [];
 if (strat) { strat.generate({}, hass).then((d) => stratViews.push(...d.views)); }
 let bad = 0;
+// Afsnittenes overskrifter: .h2, .pvh og fold-ud-titler, uden tal og uden navne fra opsætningen (rum/kilder)
+const seen = {};
+const titles = (type, html, mask) => {
+  const out = seen[type] || (seen[type] = new Set());
+  const re = /<(?:div class="(?:h2|pvh)"[^>]*|summary[^>]*)>([\s\S]*?)<\/(?:div|summary)>/g; let m;
+  while ((m = re.exec(html))) {
+    let t = m[1].replace(/<[^>]*>/g, ' ').replace(/&[a-z#0-9]+;/gi, ' ');
+    for (const n of mask) t = t.split(n).join(' ');
+    t = t.replace(/[·▾◆:]/g, ' ').split(/\s[-–]\s|\(|[0-9]/)[0].replace(/\s+/g, ' ').trim();
+    if (t.length >= 4) out.add(t);
+  }
+};
+const mask = [...new Set(states.flatMap((s) => [s.attributes && s.attributes.friendly_name, ...Object.keys((s.attributes && s.attributes.rooms) || {})]).filter(Boolean)
+  .concat(cards.flatMap(([, c]) => Object.keys(c.sources || {}))))].sort((a, b) => b.length - a.length);
 (async () => {
 await Promise.resolve(); await Promise.resolve();
 for (const v of stratViews) walk(v, `strategy: ${v.title}`);
@@ -55,7 +72,18 @@ for (const W of [1400, 420]) {
       const html = el.shadowRoot ? el.shadowRoot.innerHTML : '';
       const m = html.match(/Fejl i kortet: ([^<]*)/);
       if (m) { console.log(`FEJL [${W}px, k=${k}] ${where} · ${cfg.type}: ${m[1]}`); bad++; }
+      if (W === 1400) titles(cfg.type, html, mask);
     }
+  }
+}
+if (writeExpect) {
+  fs.writeFileSync(writeExpect, JSON.stringify(Object.fromEntries(Object.keys(seen).sort().map((t) => [t, [...seen[t]].sort()])), null, 1) + '\n');
+  console.log(`funktionslisten skrevet: ${writeExpect}`);
+}
+if (expectPath) {
+  const exp = JSON.parse(fs.readFileSync(expectPath, 'utf8'));
+  for (const [t, list] of Object.entries(exp)) for (const x of t.startsWith('_') ? [] : list) {
+    if (![...(seen[t] || [])].some((y) => y.startsWith(x))) { console.log(`MANGLER AFSNIT ${t}: »${x}«`); bad++; }
   }
 }
 console.log(bad ? `${bad} fejl` : `alle ${cards.length} kort tegnet uden fejl (bred og smal, inkl. ${stratViews.length} strategy-faner)`);

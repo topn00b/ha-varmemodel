@@ -1394,7 +1394,7 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
             fz = [x["frost"] for x in p.hours if x.get("heat_kw") and x.get("frost")]
             if fz and min(fz) < 0.995:
                 p.reason += (f" – rim: i de koldeste varmetimer får huset {round((1 - min(fz)) * 100)} % mindre af den målte varme end i "
-                             f"gennemsnit (afrimningerne tager varme fra gulvvandet) – planen regner med det")
+                             f"gennemsnit, fordi afrimningerne tager varme fra gulvvandet (planen regner med det)")
             p.reason += wind_note(p.hours)
             p.reason += sun_note(p.hours)
             p.reason += flow_cap_note(p.hours, p.warnings, model.p_max)

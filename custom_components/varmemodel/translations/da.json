@@ -164,8 +164,8 @@
       "plan_now": {
         "name": "Plan nu",
         "state": {
-          "heat": "Varme",
-          "off": "Slukket",
+          "heat": "on",
+          "off": "off",
           "blocked": "Blokeret",
           "unknown": "Ukendt"
         }
@@ -188,8 +188,8 @@
       "command": {
         "name": "Anbefalet styring",
         "state": {
-          "heat": "Varme",
-          "off": "Slukket"
+          "heat": "on",
+          "off": "off"
         }
       },
       "cop_today": {
@@ -207,7 +207,7 @@
       "hot_water": {
         "name": "Varmt vand",
         "state": {
-          "off": "fra",
+          "off": "off",
           "normal": "normalt",
           "high": "højt"
         }

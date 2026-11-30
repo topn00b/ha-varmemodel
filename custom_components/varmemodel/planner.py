@@ -783,7 +783,7 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
     if pre_txt:
         notes.append(pre_txt)
     if plan.trimmed_kwh >= 0.5:
-        notes.append(f"{plan.trimmed_kwh:.1f} kWh varme mindre end husets behov – rummene forudsiges at holde uden")
+        notes.append(f"{plan.trimmed_kwh:.1f} kWh varme skåret fra, fordi rummene forudsiges at holde uden")
     if held:
         notes.append(f"varmer i {len(held)} blokerede timer, så rummene højst går {allowance(economy, red_allowance, True):.1f} °C "
                      "under gulvet")

@@ -1022,7 +1022,7 @@ async def test_flow_follows_experience(ha: HomeAssistant) -> None:
     hs["under_since"]["Stue"] -= EXP_UP_AFTER_S + 5
     hs["low_t"] -= EXP_UP_AFTER_S
     assert await c._low_flow(s, hs, 35.0) == 33.0 and e["trial"]["v"] == 33.0  # noqa: SLF001
-    assert "opvarmningens rolige trin" in c.flow_search(s)["tekst"]
+    assert "opvarmningen er endnu ikke nået op på prøven" in c.flow_search(s)["tekst"]
     shows(33)  # nu står fremløbet ved prøven
     hs.pop("under_since", None)
     await c._low_flow(s, hs, 35.0)  # noqa: SLF001 – under grænsen: tiden begynder
@@ -2395,7 +2395,7 @@ async def test_wind_in_the_plan(ha: HomeAssistant) -> None:
     assert p["hours"][0]["wind"] == 10.0 and p["hours"][0]["loss"] == round(1.3 / 1.12, 3)
     assert "loss" not in p["hours"][6] and p["hours"][6]["wind"] == 4.0
     assert p["demand_kwh"] > d0 + 0.5
-    assert "vind: op til +16 % varmetab" in p["reason"] and "(10 m/s)" in p["reason"]
+    assert "vind: op til +16 % varmetab" in p["reason"] and "(10 m/s, planen regner med det)" in p["reason"]
     st = next(x for x in ha.states.async_all("sensor") if x.entity_id.endswith("plan_now"))
     assert st.attributes["vind"]["brugt"] is True and st.attributes["plan"][0]["loss"] == p["hours"][0]["loss"]
     assert st.attributes["plan"][0]["wind"] == 10.0

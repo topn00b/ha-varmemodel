@@ -184,13 +184,13 @@ class AirControl:
         warm = g >= coldest + (0.5 if running else 1.0)
         want = need and warm and (not blocked or boost)
         if not need:
-            why = f"rummene har varme nok (koldeste {under:+.1f} °C over gulvet{' + forvarmning' if forvarm else ''})"
+            why = f"rummene har varme nok (koldeste {under:+.1f} °C fra gulvet{' + forvarmning' if forvarm else ''})".replace("-", "−")
         elif not warm:
             why = f"føleren ved enheden ({g:.1f} °C) er ikke varmere end det koldeste rum ({coldest:.1f} °C) + {0.5 if running else 1.0:.1f}"
         elif blocked and not boost:
             why = "blokeret – slukket"
         else:
-            why = f"et rum skal bruge varme ({under:+.1f} °C fra gulvet{' + forvarmning' if forvarm else ''})"
+            why = f"et rum skal bruge varme ({under:+.1f} °C fra gulvet{' + forvarmning' if forvarm else ''})".replace("-", "−")
         if want != running and not (blocked and not want) and now - float(vs.get("t", 0.0)) < AIR_VENT_HOLD:
             want, why = running, f"{why} – venter (skifter højst hvert {AIR_VENT_HOLD // 60}. minut)"
         res.update(til=want, grund=why, under=round(under, 2))

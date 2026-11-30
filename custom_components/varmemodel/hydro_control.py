@@ -1371,8 +1371,8 @@ class HydroControl:
             text = f"{exp_txt}. Kommer et rum under grænsen i en time, mens fremløbet står ved prøven, går målet tilbage."
             if cold and not hs.get("exp_binding", True):
                 x = min(cold, key=lambda r: r["margen"])
-                text += (f" {x['navn']} er {abs(x['margen']):.1f} °C under gulvet, men fremløbet står under prøven (opvarmningens rolige "
-                         f"trin) – det tæller ikke imod prøven.")
+                text += (f" {x['navn']} er {abs(x['margen']):.1f} °C under gulvet, men opvarmningen er endnu ikke nået op på prøven, "
+                         f"så det tæller ikke imod den.")
         elif status == "lært":
             text = f"{hs.get('low_why') or 'Ny erfaring'}."
         elif status == "loft":
@@ -1393,8 +1393,8 @@ class HydroControl:
                     f"under gulvet{f' (i {round((now - t0) / 60)} min.)' if t0 else ''} og ikke på vej op ({x['tendens']:+.2f} °C/t).")
         elif cold and not hs.get("exp_binding", True):
             x = min(cold, key=lambda r: r["margen"])
-            text = (f"Holder {f(low)} °C – {x['navn']} er {abs(x['margen']):.1f} °C under gulvet, men fremløbet står under erfaringen "
-                    f"(opvarmningens rolige trin): det er ikke erfaringen, der holder rummet nede. {exp_txt}.")
+            text = (f"Holder {f(low)} °C – {x['navn']} er {abs(x['margen']):.1f} °C under gulvet, men opvarmningen er endnu ikke "
+                    f"nået op på erfaringen, så det tæller ikke imod den. {exp_txt}.")
         elif cold:
             x = min(cold, key=lambda r: r["margen"])
             text = (f"Holder {f(low)} °C – {x['navn']} er {abs(x['margen']):.1f} °C under gulvet; målet hæves først, når det har stået på i "

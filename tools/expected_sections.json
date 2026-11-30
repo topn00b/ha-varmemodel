@@ -1,0 +1,42 @@
+{
+ "_om": "Funktionslisten: hvert korts afsnit (overskriftens begyndelse). Tjekkes af node tools/render_check.js <hassdump.json> --expect tools/expected_sections.json før hver udgivelse. Fjernes et afsnit med vilje, rettes listen i samme commit.",
+ "custom:varmemodel-anlaeg-card": [
+  "Fremløb",
+  "Indstillinger",
+  "Isvagt",
+  "Opvarmning efter prioritet",
+  "Plan, tank og indstillinger",
+  "Prioritet",
+  "Rim, afrimning og seneste cyklusser",
+  "Rød, gul og grøn",
+  "Stigen",
+  "Sådan er det regnet",
+  "Sådan virker det",
+  "Sådan virker prioriteten",
+  "Sådan virker stigen",
+  "Varmt vand",
+  "Ventilation fordeler varmen",
+  "kWh el pr. time",
+  "mod jævn drift",
+  "planens begrundelse",
+  "°C i rummene pr. kWh el for hver blæser"
+ ],
+ "custom:varmemodel-hus-card": ["Huset", "Plan", "Planens begrundelse", "Planens indstillinger"],
+ "custom:varmemodel-kilde-card": ["Anlæg", "Bygning", "COP pr. døgn", "Effektivitet", "Tegnforklaring"],
+ "custom:varmemodel-plan-card": ["Planens begrundelse", "plan"],
+ "custom:varmemodel-rum-card": ["Tegnforklaring", "luft-luft", "vandbåren"],
+ "custom:varmemodel-tiltag-card": [
+  "Forklaring",
+  "Før og efter tiltag",
+  "Hvem bestemmer fremløbet",
+  "Hvor taber rummene varmen hurtigst?",
+  "Kredsenes åbne-andel",
+  "Sådan er det regnet",
+  "Sådan måles et tiltag",
+  "Tegnforklaring",
+  "Vind",
+  "fordeler og rum",
+  "hvad er en grad eller et tiltag værd?",
+  "rummenes varmekald"
+ ]
+}
