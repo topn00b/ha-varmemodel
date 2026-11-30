@@ -361,6 +361,9 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
         self.measures = data.get("measures", [])
         self.commands = data.get("commands", {})
         self.air = data.get("air", {})
+        # De sidst regnede historiktal (gulvkredsen, kredsenes åbne-andel, nætterne, ændringerne, rummenes varmekald) vises straks
+        # efter en genstart, til de er regnet forfra (0.53.1 – før manglede afsnittene i kortet de første minutter)
+        self.history_view = dict(self.air.get("history_view") or {})
         for k, v in self.air.items():
             if k.startswith("hydro:") and isinstance(v, dict):
                 for old_key in ("starts", "last_soft", "soft", "ramp0", "soft_now"):  # 0.37.0: blød start og dens sammenligning er udgået
@@ -495,6 +498,10 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
     async def _on_history(self, _now: datetime | None = None) -> None:
         """Gulvkredsens flow, nætterne og før/efter for ændringerne i kalenderen – regnes forfra hver time."""
         try:
+            await self.async_dhw_flow_backfill()  # den seneste varmtvandskørsel, til Varmemodel selv har set en (0.53.1)
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("Den seneste varmtvandskørsel kunne ikke læses fra historikken")
+        try:
             await self.async_history()
         except Exception:  # noqa: BLE001 – historikken må aldrig vælte resten
             _LOGGER.exception("Historikken kunne ikke regnes")
@@ -536,6 +543,7 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
             except Exception:  # noqa: BLE001 – en visning må aldrig vælte resten
                 _LOGGER.debug("%s: rummenes varmekald kunne ikke regnes", s.name, exc_info=True)
         self.history_view = view
+        self.air["history_view"] = view  # gemmes, så kortet har tallene med det samme efter næste genstart
         self._notify()
 
     def _history_sync(self, s: SourceState, events: list[dict[str, Any]]) -> dict[str, Any]:

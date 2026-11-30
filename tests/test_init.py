@@ -4239,6 +4239,31 @@ async def test_varmemodel_stands_alone_heat_from_flow_hot_water_flow_and_heat_pr
     assert all(h.get("cop_ref") for h in c.plans[s.sid]["hours"])
 
 
+async def test_history_view_survives_a_restart_and_the_last_hot_water_run_is_read_from_history(ha: HomeAssistant) -> None:
+    """0.53.1 (brugeren 30/11-2026: »Nu mangler telestater oversigten« – lige efter en genstart): de sidst regnede historiktal
+    gemmes og vises straks ved næste start, og »Fremløb ved varmt vand« får den seneste kørsel fra historikken."""
+    from unittest.mock import patch
+
+    ha.states.async_set("sensor.frem", "30.0")
+    ha.states.async_set("binary_sensor.vv", "off")
+    c, s = await _lv_entry(ha, extra_source={"flow_temp": "sensor.frem", "dhw": "binary_sensor.vv"})
+    c.history_view = {s.sid: {"åben": {"døgn": [{"dag": "2026-11-30", "rum": {"Stue": 98}}]}}}
+    c.air["history_view"] = c.history_view
+    data = c._data()  # noqa: SLF001
+    assert data["air"]["history_view"][s.sid]["åben"]["døgn"][0]["rum"]["Stue"] == 98
+    run = {"start": "2026-11-30T06:00:00+01:00", "slut": "2026-11-30T06:40:00+01:00", "højeste": 47.5, "flow": 46.0, "tank": 38.0,
+           "over": 8.0, "fremløb_ved_slut": 46.0, "tank_ved_slut": 38.0, "on": False, "fra_historik": True}
+    with patch.object(type(c), "_dhw_flow_backfill_sync", return_value=run):
+        await c.async_dhw_flow_backfill()
+    st = c.dhw_flow_state(s)
+    assert st["flow"] == 46.0 and st["over"] == 8.0 and st["slut"].startswith("2026-11-30T06:40")
+    # en kørsel, Varmemodel selv har set, overskrives ikke af historikken
+    c.air[f"dhwflow:{s.sid}"]["slut"] = "2026-11-30T21:00:00+01:00"
+    with patch.object(type(c), "_dhw_flow_backfill_sync", return_value={**run, "flow": 1.0}):
+        await c.async_dhw_flow_backfill()
+    assert c.dhw_flow_state(s)["flow"] == 46.0
+
+
 def test_airing_advice_and_humidity() -> None:
     """Udluftningsrådet (0.53.0) – samme regler som husets skabelon: fugtigt inde og tørrere ude → luft ud; i rød vent, når et
     rum er tæt på gulvet; lige luftet → luftet; fugtigt ude → hjælper ikke; ellers ok."""

@@ -13,7 +13,7 @@ regnes nu her af de valgte entiteter (uanset hvordan de kommer ind i Home Assist
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 import math
 import statistics
 import time
@@ -147,6 +147,62 @@ class Derived:
         if was and not on:
             st.update(slut=iso, fremløb_ved_slut=frem, tank_ved_slut=tank)
         st["on"] = on
+
+    def _dhw_flow_backfill_sync(self, s: SourceState, days: int = 7) -> dict[str, Any] | None:
+        """Den seneste afsluttede varmtvandskørsel fra historikken (de rå følere) – så tallene står der med det samme, også før
+        Varmemodel selv har set en kørsel (0.53.1: ellers var »Fremløb ved varmt vand« tom til næste kørsel)."""
+        from homeassistant.components.recorder import history
+
+        ds_e, fl_e, tk_e = s.eid(CONF_DHW), s.eid(CONF_FLOW), s.eid(CONF_DHW_TEMP)
+        if not ds_e or not fl_e:
+            return None
+        end = dt_util.utcnow()
+        res = history.get_significant_states(self.hass, end - timedelta(days=days), end, [e for e in (ds_e, fl_e, tk_e) if e],
+                                             include_start_time_state=True, significant_changes_only=False, no_attributes=True)
+        runs: list[tuple[float, float]] = []
+        cur: float | None = None
+        for x in res.get(ds_e, []):
+            t = x.last_changed.timestamp()
+            if x.state == "on" and cur is None:
+                cur = t
+            elif x.state in ("off",) and cur is not None:
+                runs.append((cur, t))
+                cur = None
+        if not runs:
+            return None
+        a, b = runs[-1]
+
+        def series(e: str | None) -> list[tuple[float, float]]:
+            return [(x.last_changed.timestamp(), v) for x in res.get(e or "", []) if (v := _num(x.state)) is not None]
+
+        def at(ser: list[tuple[float, float]], t: float) -> float | None:
+            v = None
+            for ts, val in ser:
+                if ts > t:
+                    break
+                v = val
+            return v
+
+        fl, tk = series(fl_e), series(tk_e)
+        f_end, t_end = at(fl, b), at(tk, b)
+        inside = [v for ts, v in fl if a <= ts <= b] + ([f_end] if f_end is not None else [])
+        iso = lambda ts: dt_util.as_local(dt_util.utc_from_timestamp(ts)).isoformat()  # noqa: E731
+        return {"start": iso(a), "slut": iso(b), "højeste": round(max(inside), 1) if inside else None,
+                "flow": round(f_end, 1) if f_end is not None else None, "tank": round(t_end, 1) if t_end is not None else None,
+                "over": round(f_end - t_end, 1) if f_end is not None and t_end is not None else None,
+                "fremløb_ved_slut": f_end, "tank_ved_slut": t_end, "on": False, "fra_historik": True}
+
+    async def async_dhw_flow_backfill(self) -> None:
+        """Ved start: kilder uden en kendt varmtvandskørsel får den seneste fra historikken."""
+        from homeassistant.components.recorder import get_instance
+
+        for s in self.sources.values():
+            st = self.air.get(f"dhwflow:{s.sid}") or {}
+            if s.kind != SOURCE_HYDRONIC or st.get("slut") or st.get("on") or not s.eid(CONF_DHW) or not s.eid(CONF_FLOW):
+                continue
+            v = await get_instance(self.hass).async_add_executor_job(self._dhw_flow_backfill_sync, s)
+            if v and not (self.air.get(f"dhwflow:{s.sid}") or {}).get("on"):
+                self.air[f"dhwflow:{s.sid}"] = v
 
     def dhw_flow_state(self, s: SourceState) -> dict[str, Any]:
         st = dict(self.air.get(f"dhwflow:{s.sid}") or {})
