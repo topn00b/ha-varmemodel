@@ -149,6 +149,7 @@ class HouseControl:
         was = self.heating_season()
         self.air["season"] = season_step(self.air.get("season") or {}, mean, self.setting("season_on_below"),
                                          self.setting("season_off_above"), now)
+        self.air["season"]["timer"] = len(temps) if len(temps) >= 12 else 0  # vejrudsigtens timer i snittet (0 = udeføleren nu)
         if was and not self.heating_season():
             self._season_ended = True
             _LOGGER.info("Varmemodel: fyringssæsonen er slut (døgnets middel %.1f °C) – varmen slukkes", mean if mean is not None else float("nan"))

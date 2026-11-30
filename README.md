@@ -191,6 +191,10 @@ Attributten `flow_search` viser `værn` (opstart/stopværn og målet), `startlø
 
 **Varmemodel mod jævn drift (0.30.0):** hvad havde den samme varme kostet, hvis varmepumpen bare havde kørt jævnt? For hvert afsluttet døgn med priser i planloggen gemmes én række: Varmemodels faktiske drift (målt el × timens pris), varmen lagt jævnt over døgnet, og jævnt med varmepumpen slukket kl. 17–21. De to jævne regnes med husets egen COP-model ved timens udetemperatur og det fremløb, effekten kræver – dog mindst varmepumpens laveste effekt (under den kører den i ryk) – og med rimens faktor. Kun rumvarme i timer uden varmt vand, ens for alle tre, og kun døgn med mindst 18 sådanne timer. Som kontrol står også, hvad samme model giver for Varmemodels egne timer. Attributten `sammenligning` på *Planens pris* har i går, de seneste 7 og 30 døgn og døgnene enkeltvis (62 døgn gemmes); anlæg-kortet viser det i boksen *Varmemodel mod jævn drift*. Jævn drift holder rummene varmere om dagen – oversigten sammenligner kun prisen for den samme varme.
 
+**0.50.2:** ude, snit de næste 24 timer, som egen sensor (brugeren 30/11-2026: »Jeg mangler 24h ude gennemsnit«).
+- **Sensoren** *Ude, snit næste 24 t* (`outdoor_24h`): middel af vejrudsigtens næste 24 timer – samme tal, som fyringssæsonen vurderes på (attributten `døgnets_middel`). Har vejrudsigten under 12 timer, er det udeføleren nu (`vejrudsigtens_timer` = 0). Den har historik og kan vises i grafer.
+- **Anlæg-kortet** viser den i ude-boksen som »snit 24 t« ved siden af »ude nu« uden opsætning. Boksen viser højst tre tal, så der er plads til én ekstra føler fra `extra`.
+
 **0.50.1:** stigen efter data bygger kun på fakta (brugeren 30/11-2026: »Det er noget et større datagrundlag er nødt til at beslutte, baseret på fakta og ikke noget vi tror, eller har set i en kortere usammenlignelig periode«).
 - **Større datagrundlag:** rummenes varme pr. blæser læses fra de seneste 14 døgns historik. Det sker med de samme stramme filtre som virkningen pr. trin: ingen afrimning, udluftning, skift i ventilationen eller anden styring, og udskud kasseres. Bagefter lærer stigen videre løbende.
 - **Sikkert:** en blæser tæller først i et rum, når den er målt i mindst 8 kvarterer på mindst 3 døgn.
@@ -457,7 +461,7 @@ bypass: true          # kortslutning (T-stykke) mellem fremløb og retur
 dry_run: true         # planen styrer ikke endnu
 zone: sensor.price_level        # prisniveau (rød/gul/grøn)
 price: sensor.electricity_price # elpris nu
-extra:                # op til to ekstra temperaturer i ude-boksen
+extra:                # ekstra temperaturer i ude-boksen (boksen viser højst tre tal: ude nu, snit 24 t og én ekstra)
   - name: Kælder
     entity: sensor.basement_temperature
 notes:                # tekst fra en entitet, fx et udluftningsråd

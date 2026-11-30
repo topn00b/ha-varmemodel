@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.50.1';
+  const VERSION = '0.50.2';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -1168,7 +1168,7 @@
       return this.band(h, vm, main, D) + this.svg(h, vm, main, air, D) + this.flowPanel(h, main, vm);
     }
     data(h, vm, main) {
-      const D = { outdoor: (at(h, vm.status)['følere'] || {}).ude || null, f: {}, cfg: {}, pa: {}, pst: 'unknown' };
+      const D = { outdoor: (at(h, vm.status)['følere'] || {}).ude || null, out24: vm.e ? vm.e('outdoor_24h') || null : null, f: {}, cfg: {}, pa: {}, pst: 'unknown' };
       if (!main) return D;
       const f = sensorsOf(h, main), cfg = this.sc(main.name), pa = at(h, main.plan);
       const pst = (st(h, main.plan) || {}).state || 'unknown';
@@ -1468,8 +1468,10 @@
     wideSvg(h, vm, main, air, D) {
       const c = this._c, p = this.pills(h, D, main); let g = '';
       const P = (x, y, w, v, ht = 36) => (v ? PILL(x, y, w, ht, v[0], v[1], v[2] || {}) : '');
-      const cols = [{ n: 'ude nu', e: D.outdoor }, ...(c.extra || []).slice(0, 2).map((x) => ({ n: x.name, e: x.entity }))];
-      g += BOX(20, 20, 260, 116, cols.length > 1 ? 'Ude og andre steder' : 'Ude');
+      // Ude nu, snit de næste 24 timer (Varmemodels egen sensor, 0.50.2) og kortets ekstra følere – højst tre tal
+      const ex = (c.extra || []).map((x) => ({ n: x.name, e: x.entity }));
+      const cols = [{ n: 'ude nu', e: D.outdoor }, ...(D.out24 ? [{ n: 'snit 24 t', e: D.out24 }] : []), ...ex].slice(0, 3);
+      g += BOX(20, 20, 260, 116, ex.length ? 'Ude og andre steder' : 'Ude');
       cols.forEach((x, i) => { const cx = Math.round(20 + (260 * (i + 0.5)) / cols.length); g += TX(cx, 64, x.n, 'm c') + PILL(cx, 92, 230 / cols.length, 32, `${fmt(sv(h, x.e))} °C`, x.e); });
       if (main) {
         const sc = this.sc(main.name);
@@ -1931,9 +1933,10 @@
     tallSvg(h, vm, main, air, D) {
       const c = this._c, p = this.pills(h, D, main); let g = '';
       const P = (x, y, w, v, ht = 34) => (v ? PILL(x, y, w, ht, v[0], v[1], v[2] || {}) : '');
-      const cols = [{ n: 'ude nu', e: D.outdoor }, ...(c.extra || []).slice(0, 2).map((x) => ({ n: x.name, e: x.entity }))];
+      const ex = (c.extra || []).map((x) => ({ n: x.name, e: x.entity }));
+      const cols = [{ n: 'ude nu', e: D.outdoor }, ...(D.out24 ? [{ n: 'snit 24 t', e: D.out24 }] : []), ...ex].slice(0, 3);
       const vv = main && (D.f.dhw || p.tank); const uw = vv ? 245 : 500;
-      g += BOX(10, 10, uw, 100, cols.length > 1 ? 'Ude og andre' : 'Ude');
+      g += BOX(10, 10, uw, 100, ex.length ? 'Ude og andre' : 'Ude');
       cols.forEach((x, i) => { const cx = Math.round(10 + (uw * (i + 0.5)) / cols.length); g += TX(cx, 56, x.n, 'm c') + PILL(cx, 84, Math.min(110, uw / cols.length - 8), 32, `${fmt(sv(h, x.e))} °C`, x.e); });
       let y = 125;
       if (main) {

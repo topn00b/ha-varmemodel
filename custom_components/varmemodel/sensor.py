@@ -44,7 +44,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: VarmemodelConfigEntry, a
     async_add_entities([StatusSensor(c), MeasuresSensor(c)])
     if c.conf.get(CONF_PRICE_ENTITY):
         async_add_entities([PriceZoneSensor(c)])
-    async_add_entities([SeasonSensor(c)])
+    async_add_entities([SeasonSensor(c), OutdoorMeanSensor(c)])
     for sid, s in c.sources.items():
         ents: list[SensorEntity] = []
         if s.kind == SOURCE_HYDRONIC:
@@ -780,6 +780,28 @@ class SeasonSensor(VarmemodelEntity, SensorEntity):
                 "skifter": ({"til": st.get("raw"), "kl": _ts_local(float(st["raw_since"]) + 86400)} if pending else None),
                 "under": c.setting("season_on_below"), "over": c.setting("season_off_above"),
                 "drift": c.operating_mode(), "varmer": c.heating_season()}
+
+
+class OutdoorMeanSensor(VarmemodelEntity, SensorEntity):
+    """Ude, snit de næste 24 timer efter vejrudsigten (0.50.2) – det tal, fyringssæsonen vurderes på (attributten
+    ``døgnets_middel``). Har vejrudsigten under 12 timer, er det udeføleren nu. Egen sensor, så tallet har historik og kan
+    vises i kort og grafer."""
+
+    _attr_device_class = SensorDeviceClass.TEMPERATURE
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = "°C"
+    _attr_suggested_display_precision = 1
+
+    def __init__(self, coordinator: VarmemodelCoordinator) -> None:
+        super().__init__(coordinator, "outdoor_24h")
+
+    @property
+    def native_value(self) -> float | None:
+        return self.coordinator.season().get("mean")
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        return {"vejrudsigtens_timer": self.coordinator.season().get("timer")}
 
 
 class MeasuresSensor(VarmemodelEntity, SensorEntity):

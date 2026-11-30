@@ -238,6 +238,9 @@
           "heating": "heating",
           "neutral": "neutral"
         }
+      },
+      "outdoor_24h": {
+        "name": "Outdoor mean next 24 h"
       }
     },
     "button": {

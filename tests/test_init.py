@@ -3886,8 +3886,13 @@ async def test_minimal_installation_without_local_things(ha: HomeAssistant) -> N
     await c._house_tick()
     await ha.async_block_till_done()
     names = {x.entity_id for x in ha.states.async_all() if x.entity_id.split(".")[1].startswith("hus_")}
-    for suffix in ("operation", "heating_season", "vacation", "red_hours_no_heating", "price_cap", "vacation_lowers_the_floors_by"):
+    for suffix in ("operation", "heating_season", "vacation", "red_hours_no_heating", "price_cap", "vacation_lowers_the_floors_by",
+                   "outdoor_mean_next_24_h"):
         assert any(n.endswith(suffix) for n in names), suffix
+    # Ude, snit næste 24 t (0.50.2): uden vejrudsigt er det udeføleren nu – samme tal som fyringssæsonens døgnets middel
+    out = next(x for x in ha.states.async_all() if x.entity_id.endswith("outdoor_mean_next_24_h"))
+    assert float(out.state) == 3.0 and out.attributes.get("vejrudsigtens_timer") == 0
+    assert out.attributes.get("unit_of_measurement") == "°C" and out.attributes.get("state_class") == "measurement"
     logging.getLogger("custom_components.varmemodel").removeHandler(h)
     assert not records, [r.getMessage() for r in records]
     assert c.heating_season() and c.zone_now() is None and not c.helpers_to_take_over()

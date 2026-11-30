@@ -238,6 +238,9 @@
           "heating": "fyring",
           "neutral": "neutral"
         }
+      },
+      "outdoor_24h": {
+        "name": "Ude, snit næste 24 t"
       }
     },
     "button": {
