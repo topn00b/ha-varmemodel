@@ -154,7 +154,7 @@ HISTORY_DAYS = 21
 PARTIAL_FREE_MIN = 2
 LEARN_IGNORE_WORDS = ("ignorer", "ignore")  # kalender-begivenheder med disse ord springes over i læringen (og er ikke tiltag)
 AIR_EFF_BACKFILL_DAYS = 14  # stigens virkning pr. trin læres også fra så mange dages historik
-AIR_EFF_BF_VERSION = 3  # tilbagefyldningen køres igen automatisk, når metoden ændres
+AIR_EFF_BF_VERSION = 4  # tilbagefyldningen køres igen automatisk, når metoden ændres (4: powerful for sig, rummenes varme pr. blæser)
 AIR_EFF_AIRING_DROP = 0.3  # et rum, der falder mere end så mange °C på et kvarter, er luftet ud – kvarteret bruges ikke  # en time med så mange blokerede kvarterer planlægges som blokeret (ellers klippes kørslen over)
 # Søg laveste fremløb (»lavest«): hold målet lavt og ændr det stille og roligt efter rummenes margen og tendens
 LOW_URGENT_HOLD = 1800  # et rum under gulvet og ikke på vej op: +2 K højst hver halve time

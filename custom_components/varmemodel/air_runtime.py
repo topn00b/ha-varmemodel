@@ -22,6 +22,8 @@ from homeassistant.util import dt as dt_util
 from . import aggregate as agg
 
 from .air_control import (
+    AIR_WARMUP_S,
+    FACT_DAYS,
     EFF_HOLD,
     LEARN_HOLD,
     POWERFUL,
@@ -36,15 +38,18 @@ from .air_control import (
     eff_update,
     efficient_step,
     fan_options,
-    fan_room_eff,
+    fan_facts,
     is_night,
     learn_w,
     locate,
+    monotone,
     need_weights,
     power_defrosts,
     preload_per_room,
     room_gain,
     split_label,
+    stat_mean_se,
+    stat_update,
     steepest_up,
     target_step,
     top_of,
@@ -355,8 +360,8 @@ class AirControl:
         forbrug, virkning, starttrin – samles forfra (historikken læses igen), og stigen starter fra en frisk tilstand."""
         if a.get("lad_v") == AIR_LADDER_VERSION:
             return
-        for k in ("w", "eff", "start", "room_eff", "eff_curve", "soft_cap_w", "soft_tested", "step", "rung", "anchor", "cmd",
-                  "not_enough", "bf", "bf_eff", "bf_eff_info", "act", "e", "tp"):
+        for k in ("w", "eff", "start", "room_eff", "room_stats", "eff_curve", "soft_cap_w", "soft_tested", "step", "rung", "anchor",
+                  "cmd", "not_enough", "bf", "bf_eff", "bf_eff_info", "act", "e", "tp", "run_since"):
             a.pop(k, None)
         a["lad_v"] = AIR_LADDER_VERSION
 
@@ -517,22 +522,42 @@ class AirControl:
         # el). Trin, et andet slår på både forbrug og varme, udgår. Så går stigen op og ned i den rækkefølge, og planens trin er
         # det billigste, der giver planens varme – også powerful, når data siger, at det når et fjernt rum bedst. Ellers den
         # faste stige: blæseren op før temperaturen, powerful kun på vej op
-        room_eff = a.get("room_eff") or {}
+        # 0.50.1: kun fakta – en blæsers varme i et rum tæller først, når den er målt på flere døgn, og kun den del af forskellen
+        # mellem blæserne, der er større end usikkerheden (``fan_facts``). Forbruget på samme blæser regnes stigende med
+        # temperaturen (målinger, der siger andet – fx fra opvarmningen efter et stop – puljes)
+        room_stats = a.get("room_stats") or {}
         weights = need_weights(margins)
         fan_of = [x.preset or x.fan or "" for x in ladder]
-        heat = [useful_heat(lw[k], le[k], fan_of[k], room_eff, weights) for k in range(len(ladder))]
-        fans_known = {f for f in set(fan_of) if weights and all(fan_room_eff(room_eff, f, r) is not None for r in weights)}
-        by_data = (len(fans_known) >= 2 and all(h is not None for h in heat)
-                   and all(wl[k][1] in ("trin", "delt") for k in range(len(ladder))))
+        fans_l = list(dict.fromkeys(fan_of))
+        facts = {r: fan_facts(room_stats, fans_l, r) for r in weights}
+        mw: list[float | None] = list(lw)
+        for f_ in fans_l:
+            ks = sorted((k for k in range(len(ladder)) if fan_of[k] == f_ and lw[k] is not None), key=lambda k: ladder[k].setpoint)
+            for k, v_ in zip(ks, monotone([float(lw[k] or 0.0) for k in ks])):
+                mw[k] = round(v_)
+        heat = [useful_heat(mw[k], le[k], fan_of[k], facts, weights) for k in range(len(ladder))]
+        spread = {r: round(max(f_.values()) - min(f_.values()), 3) for r, f_ in facts.items() if f_}
+        w_ok = all(wl[k][1] in ("trin", "delt") for k in range(len(ladder)))
+        by_data = any(v > 1e-9 for v in spread.values()) and all(h is not None for h in heat) and w_ok
+        if not weights:
+            data_wait = None
+        elif not any(facts.values()):
+            data_wait = (f"venter på data: mindst to blæsere målt i {FACT_DAYS} døgn i " + " og ".join(sorted(weights)))
+        elif not any(v > 1e-9 for v in spread.values()):
+            data_wait = "ingen forskel mellem blæserne ud over usikkerheden i " + " og ".join(sorted(weights))
+        elif not w_ok:
+            data_wait = "forbruget er ikke lært på alle trin"
+        else:
+            data_wait = None
         n_all = len(ladder)
         if by_data:
-            keep = useful_ladder([float(lw[k] or 0.0) for k in range(n_all)], [float(heat[k] or 0.0) for k in range(n_all)])
-            ladder, wl, lw = [ladder[k] for k in keep], [wl[k] for k in keep], [lw[k] for k in keep]
+            keep = useful_ladder([float(mw[k] or 0.0) for k in range(n_all)], [float(heat[k] or 0.0) for k in range(n_all)])
+            ladder, wl, lw, mw = [ladder[k] for k in keep], [wl[k] for k in keep], [lw[k] for k in keep], [mw[k] for k in keep]
             el_, le, heat = [el_[k] for k in keep], [le[k] for k in keep], [heat[k] for k in keep]
             names = [label(x) for x in ladder]
             idx_of = {n_: k for k, n_ in enumerate(names)}
             rungs = [(x.preset or x.fan or "", level(x.setpoint)) for x in ladder]
-            hw, hh = [float(v or 0.0) for v in lw], [float(v or 0.0) for v in heat]
+            hw, hh = [float(v or 0.0) for v in mw], [float(v or 0.0) for v in heat]
             tgt = useful_target(hw, hh, el_now * 1000 if el_now else None)
             top_at = lambda k: k  # noqa: E731 – rækkefølgen er data: ingen »højeste blæser på temperaturen«
         else:
@@ -690,6 +715,13 @@ class AirControl:
                 act = rel(nm, sp_a if sp_a is not None else sp_min)
         if act != (a.get("act") or [None])[0]:
             a["act"] = [act, now]
+        # Hvor længe varmepumpen har kørt (0.50.1): den første time efter en start læres der ikke – opvarmningen efter et
+        # stop er ikke sammenlignelig med drift (fx powerful på laveste temperatur målt til 810 W ved starterne efter rødt)
+        if act is None:
+            a["run_since"] = None
+        elif not a.get("run_since"):
+            a["run_since"] = now
+        warm = bool(a.get("run_since")) and now - float(a["run_since"]) >= AIR_WARMUP_S
         e_eid = s.eid(CONF_ELECTRICITY)
         e_now = self._state_num(e_eid)
         unit = str((self.hass.states.get(e_eid).attributes if e_eid and self.hass.states.get(e_eid) else {}).get("unit_of_measurement") or "kWh")
@@ -705,11 +737,11 @@ class AirControl:
             else:
                 kwh = (e_now - prev_e[0]) / (1000.0 if unit.lower() == "wh" else 1.0)
                 w_meas = kwh * 3600 / (now - prev_e[1]) * 1000
-            if w_meas > 50:
+            if w_meas > 50 and warm:
                 a["w"] = learn_w(learn_w(a.get("w", {}), act, w_meas), act + bkey, w_meas) if bkey else learn_w(a.get("w", {}), act, w_meas)  # type: ignore[arg-type]
             # Virkning: rummenes temperaturændring ud over afkøling og opdrift, pr. kWh el (kun når trinnet har kørt længe)
             tp = a.get("tp") or {}
-            if (kwh > 0.02 and now - a["act"][1] >= EFF_HOLD + (now - prev_e[1]) and t_out is not None
+            if (kwh > 0.02 and warm and now - a["act"][1] >= EFF_HOLD + (now - prev_e[1]) and t_out is not None
                     and (len(prev_e) < 4 or prev_e[3] == vkey)):
                 gains = [room_gain(tp[r.name], r.t_now, (now - prev_e[1]) / 3600, t_out, r.cool_per_hk, r.free_per_h, r.neighbours)
                          for r in meas if r.name in tp]
@@ -721,8 +753,12 @@ class AirControl:
                     # Pr. rum og blæser: grundlaget for at lære, hvilken blæser et fjernt rum har brug for
                     if (sl := split_label(act)) is not None:
                         re_ = a.setdefault("room_eff", {})
+                        rs_ = a.setdefault("room_stats", {})
+                        day = dt_util.as_local(dt_util.utc_from_timestamp(now)).date().toordinal()
                         for r_, gr in zip([r for r in meas if r.name in tp], gains):
                             re_[sl[0]] = eff_update(re_.get(sl[0], {}), r_.name, gr, kwh)
+                            # med usikkerhed og døgn: det, stigen efter data må bygge på (``fan_facts``)
+                            rs_[sl[0]] = stat_update(rs_.get(sl[0], {}), r_.name, gr, kwh, day)
         a["e"] = [e_now, now, act, vkey] if (e_now is not None or p_w is not None) else None
         a["tp"] = {r.name: r.t_now for r in meas}
         w = a.get("w", {})
@@ -754,8 +790,11 @@ class AirControl:
                                     for k, x in enumerate(ladder)],
                      # stigen efter data (0.50.0): de rum, trinene er sorteret efter (vægt), og hvor mange trin der er fravalgt
                      "efter_data": ({"rum": {r: round(v, 2) for r, v in weights.items()}, "trin_i_alt": n_all,
-                                     "fravalgt": n_all - len(ladder)} if by_data else None),
-                     "rum_pr_blæser": self._room_fan_view(a.get("room_eff") or {}),
+                                     "fravalgt": n_all - len(ladder),
+                                     # den sikre forskel mellem bedste og dårligste blæser pr. rum (°C pr. kWh el, ud over usikkerheden)
+                                     "forskel": {r: v for r, v in spread.items() if v > 1e-9}} if by_data else None),
+                     "venter_på_data": data_wait,
+                     "rum_pr_blæser": self._room_fan_view(a.get("room_eff") or {}, room_stats),
                      "ventilation": None if vent is None else ("til" if vent else "fra"),
                      "ventilation_entitet": s.conf.get(CONF_ASSIST), "ventilation_hastighed_entitet": s.conf.get(CONF_ASSIST_SPEED),
                      "ventilation_virkning_pct": self._vent_effect(a.get("eff", {})),
@@ -793,9 +832,19 @@ class AirControl:
         return out
 
     @staticmethod
-    def _room_fan_view(room_eff: dict[str, dict[str, list[float]]]) -> dict[str, dict[str, Any]] | None:
-        """Rummenes varme pr. kWh el for hver blæser (°C pr. kWh el og antal kvarterer) – så det kan ses, om et fjernt rum
-        får del i varmen ved lav blæser. Vises fra første måling; fra ``EFF_MIN_N`` kvarterer sorterer det stigen (0.50.0)."""
+    def _room_fan_view(room_eff: dict[str, dict[str, list[float]]],
+                       stats: dict[str, dict[str, list[float]]] | None = None) -> dict[str, dict[str, Any]] | None:
+        """Rummenes varme pr. kWh el for hver blæser – så det kan ses, om et fjernt rum får del i varmen. Med statistikken
+        (0.50.1): middel, usikkerhed (± 2 standardfejl), kvarterer og døgn – det, stigen må bygge på (se ``fan_facts``).
+        Ellers de løbende tal (°C pr. kWh el og antal kvarterer)."""
+        if stats:
+            out: dict[str, dict[str, Any]] = {}
+            for fan, rooms in stats.items():
+                for room, v in rooms.items():
+                    if (r := stat_mean_se(v)) is not None:
+                        out.setdefault(fan, {})[room] = {"grader_pr_kwh_el": round(r[0], 3), "usikkerhed": round(2 * r[1], 3),
+                                                          "målinger": r[2], "døgn": r[3]}
+            return out or None
         out = {fan: {room: {"grader_pr_kwh_el": round(v[0] / v[1], 3), "målinger": int(v[2])} for room, v in rooms.items() if v[1] > 0}
                for fan, rooms in room_eff.items()}
         return {k: v for k, v in out.items() if v} or None
@@ -866,7 +915,7 @@ class AirControl:
                                out_eid: str | None,
                                vent: str | None, vent_speed: str | None, df: str | None, start: float, end: float,
                                skip: list[tuple[float, float]], ctl: str | None = None,
-                               fans: list[str] | None = None) -> tuple[dict[str, list[float]], dict[str, Any]]:
+                               fans: list[str] | None = None) -> tuple[dict[str, list[float]], dict[str, Any], dict[str, dict[str, list[float]]]]:
         """Virkning pr. trin (°C pr. kWh el) fra historikken – samme beregning som den løbende læring: kvarterer, hvor
         trinnet har kørt mindst EFF_HOLD, rummenes stigning ud over afkøling, gratis varme og naborum pr. kWh el.
         Stramme filtre, så der ikke læres forkert: varmepumpen varmer (> 100 W), ingen afrimning (fra 10 min. før til
@@ -874,7 +923,9 @@ class AirControl:
         perioder med »ignorer« i kalenderen springes over, og målinger, der stikker voldsomt ud for samme rum og trin,
         kasseres (median ± 3 × MAD). Kun kvarterer, hvor stigen selv styrede (``ctl``: »Varmemodel styrer« til) og
         blæseren stod på et af stigens trin (``fans``; fx ikke »Auto«) – data fra en anden styring er ikke stigens trin.
-        Giver (virkning, oversigt)."""
+        0.50.1: powerful er sit eget trin (før talt som blæseren under den), den første time efter en start bruges ikke
+        (opvarmningen er ikke sammenlignelig), og rummenes varme pr. blæser samles med usikkerhed og døgn (``stat_update``).
+        Giver (virkning, oversigt, rummenes varme pr. blæser)."""
         import bisect
         from statistics import median as _med
 
@@ -903,14 +954,17 @@ class AirControl:
             atr = z.attributes or {}
             sp = _num(atr.get("temperature"))
             lab = None
-            name = "quiet" if atr.get("preset_mode") == "quiet" else atr.get("fan_mode")
+            pm = atr.get("preset_mode")
+            name = "quiet" if pm == "quiet" else POWERFUL if pm == POWERFUL else atr.get("fan_mode")
             rf = num(ref_eid, t) if ref_eid else _num(atr.get("current_temperature"))
             if (z.state == "heat" and sp is not None and rf is not None
-                    and (fans is None or name == "quiet" or name in fans)):
+                    and (fans is None or name in ("quiet", POWERFUL) or name in fans)):
                 lab = f"{name} +{_lvl(round((sp - rf) / stp) * stp):.1f}"
             if not changes or changes[-1][1] != lab:
                 changes.append((t, lab))
         cht = [t for t, _ in changes]
+        # starterne: fra slukket (intet trin) til et trin – den første time efter bruges ikke
+        run_starts = [t for (t, lab), (_t0, lab0) in zip(changes[1:], changes) if lab0 is None and lab is not None]
 
         def step(t: float) -> tuple[str | None, float]:
             i = bisect.bisect_right(cht, t) - 1
@@ -932,7 +986,8 @@ class AirControl:
         st = statistics_during_period(self.hass, utc(start), utc(end), {peid}, "5minute", None, {"mean"})
         pw = {int(_ts(x["start"])): _num(x.get("mean")) for x in st.get(peid, [])}
         segs: list[dict[str, Any]] = []
-        stat = {"kvarterer": 0, "afrimning": 0, "udluftning": 0, "ventilation": 0, "ignoreret": 0, "for_kort": 0, "anden_styring": 0}
+        stat = {"kvarterer": 0, "afrimning": 0, "udluftning": 0, "ventilation": 0, "ignoreret": 0, "for_kort": 0, "anden_styring": 0,
+                "opvarmning": 0}
         t = float(int(start // 900 * 900) + 3600)
         while t + 900 <= end:
             lab, since = step(t)
@@ -946,6 +1001,8 @@ class AirControl:
                 stat["anden_styring"] += 1
             elif t - since < EFF_HOLD:
                 stat["for_kort"] += 1
+            elif (k_ := bisect.bisect_right(run_starts, t) - 1) >= 0 and t - run_starts[k_] < AIR_WARMUP_S:
+                stat["opvarmning"] += 1
             elif any(a <= t + 900 and b >= t for a, b in skip):
                 stat["ignoreret"] += 1
             elif any(t - 600 <= x <= t + 900 for x in df_on) or any(t - 900 <= x <= t for x in df_off):
@@ -983,6 +1040,7 @@ class AirControl:
                 md = _med(v)
                 lim[k] = (md, 3 * max(_med([abs(y - md) for y in v]), 0.02))
         eff: dict[str, list[float]] = {}
+        rstats: dict[str, dict[str, list[float]]] = {}
         kept = outl = 0
         for x in segs:
             if any(abs(g / x["kwh"] - lim[(r, x["lab"])][0]) > lim[(r, x["lab"])][1]
@@ -994,9 +1052,13 @@ class AirControl:
             eff = eff_update(eff, k, g, x["kwh"])
             if x["b"] is not None:
                 eff = eff_update(eff, k + f"@{x['b']}", g, x["kwh"])
+            if (sl := split_label(x["lab"])) is not None:
+                day = dt_util.as_local(utc(x["t"])).date().toordinal()
+                for r, gr in x["g"].items():
+                    rstats[sl[0]] = stat_update(rstats.get(sl[0], {}), r, gr, x["kwh"], day)
             kept += 1
         stat.update(brugt=kept, udskud=outl, trin=sorted({x["lab"] for x in segs}))
-        return eff, stat
+        return eff, stat, rstats
 
     async def async_air_relearn(self, s: SourceState | None = None) -> None:
         """Lær stigens virkning pr. trin forfra fra historikken (de seneste AIR_EFF_BACKFILL_DAYS døgn)."""
@@ -1020,7 +1082,7 @@ class AirControl:
             ctl = er.async_get(self.hass).async_get_entity_id("switch", DOMAIN, uid)
             fans = fan_options(atr.get("fan_modes")) or None
             try:
-                eff, stat = await get_instance(self.hass).async_add_executor_job(
+                eff, stat, rstats = await get_instance(self.hass).async_add_executor_job(
                     self._air_eff_backfill_sync, clim, peid, rooms, ref_eid, stp, self._id(CONF_OUTDOOR), src.conf.get(CONF_ASSIST),
                     src.conf.get(CONF_ASSIST_SPEED), src.eid(CONF_DEFROST), start, now, skip, ctl, fans)
             except Exception:  # noqa: BLE001
@@ -1028,6 +1090,7 @@ class AirControl:
                 a["bf_eff"] = AIR_EFF_BF_VERSION
                 continue
             a["eff"] = eff
+            a["room_stats"] = rstats  # rummenes varme pr. blæser fra de seneste døgns historik (det store datagrundlag)
             a["bf_eff"] = AIR_EFF_BF_VERSION
             a["bf_eff_info"] = {**stat, "tid": _ts_local_iso(now), "ignorerede_perioder": len(skip)}
             _LOGGER.info("%s: virkning pr. trin lært fra historikken: %s", src.name, a["bf_eff_info"])

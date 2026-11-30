@@ -3639,9 +3639,44 @@ async def test_air_history_names_steps_by_distance_to_the_sensor(ha: HomeAssista
     # virkningen: samme navne (her uden rum med model – så ingen målinger, men trinene findes)
     with patch.object(co.history, "get_significant_states", return_value={"climate.ll": clim, "sensor.rum_3": room}), \
             patch.object(co, "statistics_during_period", return_value=stats):
-        eff, stat = c._air_eff_backfill_sync("climate.ll", "sensor.ll_w", [], "sensor.rum_3", 0.5, "sensor.ude", None, None, None,  # noqa: SLF001
-                                             t0, t0 + 14400, [], None, ["Mid", "HighMid", "High"])
-    assert eff == {} and stat["kvarterer"] > 0 and stat["for_kort"] > 0
+        eff, stat, rstats = c._air_eff_backfill_sync("climate.ll", "sensor.ll_w", [], "sensor.rum_3", 0.5, "sensor.ude", None, None,  # noqa: SLF001
+                                                     None, t0, t0 + 14400, [], None, ["Mid", "HighMid", "High"])
+    assert eff == {} and rstats == {} and stat["kvarterer"] > 0 and stat["for_kort"] > 0
+
+
+async def test_air_history_counts_powerful_by_itself_and_skips_the_warm_up(ha: HomeAssistant) -> None:
+    """0.50.1: historikken tæller powerful som sit eget trin (før som blæseren under), springer den første time efter en
+    start over (opvarmningen efter et stop er ikke sammenlignelig) og samler rummenes varme pr. blæser med usikkerhed og døgn
+    – det større datagrundlag, stigen efter data bygger på."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from custom_components.varmemodel import air_runtime as co
+    from custom_components.varmemodel.air_control import stat_mean_se
+
+    c, _s, _air = await _air_ref_entry(ha)
+    t0 = float(int(time.time() // 900 * 900) - 5 * 3600)
+    utc = dt_util.utc_from_timestamp
+
+    def row(ts: float, state: str, **attrs) -> SimpleNamespace:  # noqa: ANN003
+        return SimpleNamespace(last_updated=utc(ts), state=state, attributes=attrs)
+
+    clim = [row(t0 - 3600, "off", fan_mode="High", temperature=21.0, preset_mode="none", current_temperature=21.0),
+            row(t0, "heat", fan_mode="High", temperature=21.0, preset_mode="powerful", current_temperature=21.0),
+            row(t0 + 4 * 3600, "off", fan_mode="High", temperature=21.0, preset_mode="none", current_temperature=21.0)]
+    room = [row(t0 - 3600 + k * 900, f"{19.0 + 0.1 * k:.1f}") for k in range(24)]
+    out = [row(t0 - 7200, "2.0")]
+    stats = {"sensor.ll_w": [{"start": t0 - 3600 + k * 300, "mean": 600.0} for k in range(70)]}
+    rooms = [{"e": "sensor.rum_3", "navn": "Rum", "cool": 0.0, "free": 0.0, "nb": []}]
+    with patch.object(co.history, "get_significant_states", return_value={"climate.ll": clim, "sensor.rum_3": room, "sensor.ude": out}), \
+            patch.object(co, "statistics_during_period", return_value=stats):
+        eff, stat, rstats = c._air_eff_backfill_sync("climate.ll", "sensor.ll_w", rooms, None, 0.5, "sensor.ude", None, None,  # noqa: SLF001
+                                                     None, t0 - 3600, t0 + 4 * 3600, [], None, ["Mid", "HighMid", "High"])
+    assert "powerful +0.0" in eff and not any(k.startswith("High ") for k in eff)
+    # 45 min. på trinnet og 60 min. efter starten: kvarteret kl. t0 + 45 min. er opvarmning, de næste 12 bruges
+    assert stat["opvarmning"] == 1 and stat["brugt"] == 12
+    m, _se, n, d = stat_mean_se(rstats["powerful"]["Rum"])
+    assert n == 12 and d >= 1 and abs(m - 0.1 / 0.15) < 1e-6
 
 
 async def test_calibration_after_an_update_survives_a_reload(ha: HomeAssistant) -> None:
@@ -4076,18 +4111,36 @@ async def test_air_ladder_by_data_chooses_powerful_on_a_lower_setpoint(ha: HomeA
     p = SimpleNamespace(hours=[{"blocked": False, "t_out": 2.0, "el_kw": None} for _ in range(6)], rooms={"Loft": [19.0] * 6})
     cold = [PlanRoom("Loft", 19.0, 19.5, 0.7, 0.0, 0.02, margin=0.3, t_max=22.5)]
     t = time.time()
+    from custom_components.varmemodel.air_control import stat_update
+
     c._air_step(s, "climate.ll", p, cold, True, False, t)  # noqa: SLF001
     a = c.air[air]
-    assert a["view"]["efter_data"] is None and len(a["view"]["trin_liste"]) == 12  # uden målinger: den faste stige
+    # uden målinger: den faste stige – og kortet siger, hvad der mangles
+    assert a["view"]["efter_data"] is None and len(a["view"]["trin_liste"]) == 12 and "venter på data" in a["view"]["venter_på_data"]
     ws = {"Mid": (300, 350, 400, 450), "High": (320, 380, 430, 480), "powerful": (600, 620, 650, 700)}
     a["w"] = {f"{f} +{lv:.1f}": w for f, row in ws.items() for lv, w in zip((-1.5, -0.5, 0.5, 1.5), row)}
     a["eff"] = {k: [3.0, 10.0, 10] for k in a["w"]}
-    a["room_eff"] = {"Mid": {"Loft": [0.5, 10.0, 10]}, "High": {"Loft": [0.6, 10.0, 10]}, "powerful": {"Loft": [7.0, 10.0, 10]}}
+
+    def stats(days: int) -> dict:
+        st: dict = {}
+        for fan, x in (("Mid", 0.05), ("High", 0.06), ("powerful", 0.7)):
+            for k in range(12):
+                st[fan] = stat_update(st.get(fan, {}), "Loft", x * 0.15, 0.15, 1000 + k * days // 12)
+        return st
+
+    # målt på ét døgn: ikke et større datagrundlag – den faste stige
+    a["room_stats"] = stats(1)
+    a.update(rung="High +-0.5", changed=t, on=True)
+    c._air_step(s, "climate.ll", p, cold, True, False, t + 1)  # noqa: SLF001
+    assert a["view"]["efter_data"] is None and len(a["view"]["trin_liste"]) == 12
+    # målt på fire døgn: stigen efter data
+    a["room_stats"] = stats(4)
     a.update(rung="High +-0.5", changed=t, on=True)
     d = c._air_step(s, "climate.ll", p, cold, True, False, t + UP_EVERY)  # noqa: SLF001
     v = a["view"]
     assert (d["preset"], d["setpoint"]) == ("powerful", 19.5) and a["rung"] == "powerful +-1.5"
-    assert v["efter_data"] == {"rum": {"Loft": 1.0}, "trin_i_alt": 12, "fravalgt": 3}
+    assert v["efter_data"]["rum"] == {"Loft": 1.0} and v["efter_data"]["fravalgt"] == 3 and v["efter_data"]["forskel"]["Loft"] > 0.6
+    assert v["venter_på_data"] is None and v["rum_pr_blæser"]["powerful"]["Loft"]["døgn"] == 4
     assert [(x["blæser"], x["setpunkt"]) for x in v["trin_liste"]][:5] == [("Mid", 19.5), ("High", 19.5), ("High", 20.5), ("High", 21.5),
                                                                           ("High", 22.5)]
     assert "powerful på 19,5 °C" in v["grund"] and all("varme_c_t" in x for x in v["trin_liste"])

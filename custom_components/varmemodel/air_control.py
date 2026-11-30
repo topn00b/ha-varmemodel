@@ -272,9 +272,16 @@ def efficient_step(ladder_w: list[float | None], ladder_eff: list[float | None],
 
 
 # Stigen efter data (0.50.0 – brugeren 30/11-2026: »modellen må gennemskue om powerful og lavere setpunkt er bedre end
-# højere setpunkt og high«): trinene sorteres efter den varme, de giver de rum, der mangler den. Blæsernes lærte varme pr.
-# rum (``room_eff``) viser, hvilken blæser der når et fjernt rum; trinets lærte forbrug viser, hvad det koster.
+# højere setpunkt og high«): trinene sorteres efter den varme, de giver de rum, der mangler den. Blæsernes målte varme pr.
+# rum viser, hvilken blæser der når et fjernt rum; trinets lærte forbrug viser, hvad det koster.
+# 0.50.1 (brugeren samme dag: »Det er noget et større datagrundlag er nødt til at beslutte, baseret på fakta og ikke noget vi
+# tror, eller har set i en kortere usammenlignelig periode«): kun det, data viser sikkert, flytter stigen – en blæser skal være
+# målt på flere døgn, og kun den del af en forskel, der er større end målingernes usikkerhed, tæller.
 NEED_TIE_K = 0.1  # er intet rum under målet, deler rummene inden for følernes opløsning af det koldeste vægten
+FACT_DAYS = 3  # en blæsers varme i et rum tæller først, når den er målt på så mange forskellige døgn …
+FACT_SE = 2.0  # … og kun den del af forskellen fra rummets fælles middel, der er større end så mange standardfejl (ca. 95 %)
+FACT_DECAY = 0.995  # ældre kvarterer vægter langsomt mindre (hukommelse ca. 200 kvarterers drift)
+AIR_WARMUP_S = 3600  # den første time efter en start lærer stigen ikke af: opvarmningen efter et stop er ikke sammenlignelig
 
 
 def need_weights(margins: dict[str, float]) -> dict[str, float]:
@@ -291,22 +298,80 @@ def need_weights(margins: dict[str, float]) -> dict[str, float]:
     return {r: 1 / len(near) for r in near}
 
 
-def fan_room_eff(room_eff: dict[str, dict[str, list[float]]], fan: str, room: str) -> float | None:
-    """Blæserens lærte varme i rummet (°C pr. kWh el) – None før ``EFF_MIN_N`` kvarterer."""
-    v = (room_eff.get(fan) or {}).get(room)
-    return v[0] / v[1] if v and v[2] >= EFF_MIN_N and v[1] > 0 else None
+def stat_update(st: dict[str, list[float]], key: str, gain: float, kwh: float, day: int) -> dict[str, list[float]]:
+    """Læg et kvarters varme i rummet (°C) og el (kWh) til statistikken for ``key``: [Σ varme, Σ el, kvarterer, Σ varme²/el,
+    døgn, sidste døgn] – vægtet med ``FACT_DECAY``. ``day`` er døgnets nummer; døgn tæller forskellige døgn med målinger."""
+    new = {k: list(v) for k, v in st.items()}
+    v = new.get(key)
+    g, e, n, q, d, last = v[:6] if v and len(v) >= 6 else [0.0, 0.0, 0, 0.0, 0, -1]
+    new[key] = [round(g * FACT_DECAY + gain, 5), round(e * FACT_DECAY + kwh, 5), int(n) + 1,
+                round(q * FACT_DECAY + (gain * gain / kwh if kwh > 0 else 0.0), 6), int(d) + (1 if int(day) != int(last) else 0), int(day)]
+    return new
 
 
-def useful_heat(w: float | None, eff: float | None, fan: str, room_eff: dict[str, dict[str, list[float]]],
+def stat_mean_se(v: list[float] | None) -> tuple[float, float, int, int] | None:
+    """(middel °C pr. kWh el, standardfejl, kvarterer, døgn) for en statistik fra ``stat_update`` – None uden el."""
+    if not v or len(v) < 6 or v[1] <= 0:
+        return None
+    m = v[0] / v[1]
+    var = max(0.0, v[3] / v[1] - m * m)
+    n_eff = max(1.0, min(float(v[2]), 2.0 / (1.0 - FACT_DECAY)))
+    return m, (var / n_eff) ** 0.5, int(v[2]), int(v[4])
+
+
+def fan_facts(stats: dict[str, dict[str, list[float]]], fans: list[str], room: str) -> dict[str, float] | None:
+    """Blæsernes varme i rummet (°C pr. kWh el) – kun det, data viser sikkert. Blæsere med mindst ``EFF_MIN_N`` kvarterer på
+    mindst ``FACT_DAYS`` døgn sammenlignes med rummets fælles middel over dem: kun den del af en blæsers forskel, der er
+    større end ``FACT_SE`` standardfejl, tæller. En blæser uden det grundlag regnes højst så god som den dårligste målte –
+    den er ikke bevist bedre. None, når færre end to blæsere har grundlaget – så er der intet at vælge imellem på fakta."""
+    q: dict[str, tuple[float, float, int, int]] = {}
+    for f in fans:
+        r = stat_mean_se((stats.get(f) or {}).get(room))
+        if r and r[2] >= EFF_MIN_N and r[3] >= FACT_DAYS:
+            q[f] = r
+    if len(q) < 2:
+        return None
+    g_ = sum(stats[f][room][0] for f in q)
+    e_ = sum(stats[f][room][1] for f in q)
+    pooled = g_ / e_ if e_ > 0 else sum(v[0] for v in q.values()) / len(q)
+    out: dict[str, float] = {}
+    for f in q:
+        d, lim = q[f][0] - pooled, FACT_SE * q[f][1]
+        out[f] = pooled + (d - lim if d > lim else d + lim if d < -lim else 0.0)
+    worst = min(out.values())
+    for f in fans:
+        out.setdefault(f, worst)
+    return out
+
+
+def monotone(ys: list[float]) -> list[float]:
+    """Den nærmeste ikke-faldende række (nabotal, der bryder rækkefølgen, puljes): forbruget på samme blæser stiger med
+    temperaturen – en højere temperatur får aldrig varmepumpen til at bruge mindre, så målinger, der siger andet, er taget
+    under forskellige forhold."""
+    blocks: list[list[float]] = []
+    for y in ys:
+        blocks.append([float(y), 1.0])
+        while len(blocks) > 1 and blocks[-2][0] / blocks[-2][1] > blocks[-1][0] / blocks[-1][1]:
+            s_, c_ = blocks.pop()
+            blocks[-1][0] += s_
+            blocks[-1][1] += c_
+    out: list[float] = []
+    for s_, c_ in blocks:
+        out += [s_ / c_] * int(c_)
+    return out
+
+
+def useful_heat(w: float | None, eff: float | None, fan: str, facts: dict[str, dict[str, float] | None],
                 weights: dict[str, float]) -> float | None:
     """Den varme (°C pr. time), trinnet giver de rum, der mangler den: trinnets el (kWh el/t) × varmen i hvert rum pr. kWh el.
-    For et rum, blæseren er målt i, bruges blæserens egen varme dér; ellers trinnets virkning (snit af rummene). Et rum, der
-    blev koldere end ventet (negativ virkning), får 0. None uden lært forbrug eller virkning."""
+    For et rum med fakta om blæserne (``fan_facts``) bruges blæserens tal dér; ellers trinnets virkning (snit af rummene). Et
+    rum, der blev koldere end ventet (negativ virkning), får 0. None uden lært forbrug eller virkning."""
     if w is None or w <= 0 or not weights:
         return None
     tot = 0.0
     for r, wt in weights.items():
-        e = fan_room_eff(room_eff, fan, r)
+        fr = facts.get(r)
+        e = fr.get(fan) if fr else None
         if e is None:
             e = eff
         if e is None:
@@ -353,9 +418,9 @@ def steepest_up(ws: list[float], heat: list[float], cur: int) -> int | None:
 
 
 def best_ratio(ws: list[float], heat: list[float]) -> int | None:
-    """Trinnet med mest varme til de rum, der mangler den, pr. kWh el (ved lige: lavest forbrug)."""
-    cand = [(round(heat[k] / (ws[k] / 1000), 4), -ws[k], k) for k in range(len(heat)) if ws[k] > 0]
-    return max(cand)[2] if cand else None
+    """Trinnet med mest varme til de rum, der mangler den, pr. kWh el (ved lige: lavest forbrug, så det tidligste på stigen)."""
+    cand = [(round(heat[k] / (ws[k] / 1000), 4), -ws[k], -k) for k in range(len(heat)) if ws[k] > 0]
+    return -max(cand)[2] if cand else None
 
 
 def power_defrosts(points: list[tuple[float, float]], run_w: float, off_w: float | None = None) -> list[tuple[float, float, float]]:
