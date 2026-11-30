@@ -140,7 +140,9 @@ class DhwControl:
         day = dt_util.now().date().isoformat()
         t, p = _num(st.get("t")), _num(st.get("kw"))
         if t is not None and p is not None and 0 < now - t < 3 * 3600:
-            st["kwh"] = round(float(st.get("kwh") or 0.0) + p * (now - t) / 3600, 3)
+            inc = p * (now - t) / 3600
+            st["kwh"] = round(float(st.get("kwh") or 0.0) + inc, 3)
+            st["total"] = round(float(st.get("total") or 0.0) + inc, 4)  # tælleren »Elpatron el« (0.51.0) nulstilles aldrig
         if st.get("day") != day:
             st.update(day=day, kwh=0.0, runs=0)
         if on and not st.get("on"):
@@ -150,6 +152,27 @@ class DhwControl:
         st.update(t=round(now, 1), kw=round(kw, 3), on=on)
         return {"on": on, "kw": round(kw, 2), "kwh_today": round(float(st.get("kwh") or 0.0), 2), "runs_today": int(st.get("runs") or 0),
                 "since": st.get("since") if on else None, "measured": bool(s.eid(CONF_DHW_HEATER_POWER))}
+
+    def dhw_energy_tick(self, s: SourceState, now: float | None = None) -> None:
+        """Varmt vands el som tæller (0.51.0): elmålerens stigning, mens varmepumpen laver varmt vand, lægges til. Regnes ved
+        hvert skift af elmåleren, varmt vand og elpatronen, så hvert stykke tid hører til den tilstand, det begyndte i – som
+        en HA-skabelon med effekten, mens varmt vand er on. Elpatronen tælles for sig (den sidder ikke på varmepumpens måler)."""
+        now = time.time() if now is None else now
+        st = self.air.setdefault(f"dhwe:{s.sid}", {})
+        v = self._state_num(s.eid(CONF_ELECTRICITY) or "")
+        ds = self.hass.states.get(s.eid(CONF_DHW) or "")
+        if v is not None:
+            last = _num(st.get("m"))
+            if last is not None and st.get("on") and 0.0 <= v - last < 5.0:
+                st["vp"] = round(float(st.get("vp") or 0.0) + v - last, 4)
+            st["m"], st["on"] = v, ds is not None and ds.state == "on"
+        if s.eid(CONF_DHW_HEATER):
+            self._dhw_heater_tick(s, now, self._dhw_heater_on(s))
+
+    def dhw_energy(self, s: SourceState) -> dict[str, float]:
+        """Tællerne (kWh el): varmepumpens el til varmt vand og elpatronens el."""
+        st = self.air.get(f"dhwe:{s.sid}") or {}
+        return {"vp": float(st.get("vp") or 0.0), "heater": float((self.air.get(f"heater:{s.sid}") or {}).get("total") or 0.0)}
 
     def dhw_priority(self) -> str:
         """Varmt vands egen prioritet (økonomi – balance – komfort)."""

@@ -738,3 +738,19 @@ def test_share_ready_at_for_sun_in_the_rooms() -> None:
     assert share_ready_at(100, 300, 1440, now) == now + 101 * 3600  # voksende vindue: (100 + x) / (300 + x) > 0,5
     assert share_ready_at(800, 1440, 1440, now) == now
     assert share_ready_at(0, 0, 1440, now) is None
+
+
+def test_a_drop_right_after_the_air_unit_stops_is_not_airing() -> None:
+    """Punkt (f), 0.51.0: rummet ved luft-luft-enheden falder hurtigt, når enheden stopper. Det er enheden, ikke en
+    udluftning – ellers udelades netop afkølingen efter et stop af rummets model."""
+    from custom_components.varmemodel.calibration import detect_airing, unit_stops
+    pw = [(i * 300, 800.0 if i * 300 < 3600 else 20.0) for i in range(24)]  # kører 800 W til t = 3600, så 20 W
+    st = unit_stops(pw)
+    assert st == [3600]
+    pts = [(i * 300, 21.0 if i * 300 < 3900 else 20.6) for i in range(24)]  # falder 0,4 °C lige efter stoppet
+    assert detect_airing(pts) and not detect_airing(pts, excuse=st)
+    pts2 = [(i * 300, 21.0 if i * 300 < 3600 + 7200 else 20.6) for i in range(48)]  # to timer efter: stadig udluftning
+    assert detect_airing(pts2, excuse=st)
+    assert unit_stops([(0, 900.0), (300, 300.0)]) == [300]  # kraftig nedskruning tæller
+    assert unit_stops([(0, 900.0), (300, 500.0)]) == []  # en mindre gør ikke
+    assert unit_stops([(0, 120.0), (300, 10.0)]) == []  # under 150 W kørte den ikke rigtigt

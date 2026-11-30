@@ -241,6 +241,36 @@
       },
       "outdoor_24h": {
         "name": "Ude, snit næste 24 t"
+      },
+      "pipe_hp_out": {
+        "name": "Rør: VP ud"
+      },
+      "pipe_loop_supply": {
+        "name": "Rør: fordeler ind"
+      },
+      "pipe_loop_return": {
+        "name": "Rør: fordeler retur"
+      },
+      "pipe_hp_in": {
+        "name": "Rør: VP ind"
+      },
+      "dt_loop": {
+        "name": "ΔT fordeler (ind − retur)"
+      },
+      "dt_hp_pipes": {
+        "name": "ΔT varmepumpe (ud − ind)"
+      },
+      "mix_supply": {
+        "name": "Fremløbsblanding (VP ud − fordeler ind)"
+      },
+      "mix_return": {
+        "name": "Returblanding (VP ind − fordeler retur)"
+      },
+      "dhw_energy": {
+        "name": "Varmt vand el"
+      },
+      "dhw_heater_energy": {
+        "name": "Elpatron el"
       }
     },
     "button": {
@@ -501,6 +531,8 @@
             "loop_supply_temp": "Gulvkredsens fremløb (fordeler ind)",
             "loop_return_temp": "Gulvkredsens retur (fordeler retur)",
             "loop_pump": "Gulvkredsens pumpe kører",
+            "pipe_hp_out": "Rørføler: varmepumpen ud (valgfri)",
+            "pipe_hp_in": "Rørføler: varmepumpen ind (valgfri)",
             "dhw_heater": "Elpatronen kører (valgfri)",
             "dhw_heater_power": "Elpatronens effekt (valgfri)"
           },
@@ -520,6 +552,8 @@
             "loop_supply_temp": "Valgfri. Vandets temperatur ind i gulvkredsen ved fordeleren. Med fremløb og retur lærer Varmemodel gulvenes neutrale retur – returen, når kredsen ikke får varme – og lader aldrig fremløbsmålet gå under den plus det løft, der giver varme.",
             "loop_return_temp": "Valgfri. Vandet, der kommer tilbage fra gulvene. Målt inde i huset bliver det ikke kølet af vand, der har stået stille i udedelen.",
             "loop_pump": "Valgfri. Tændt, mens gulvkredsen cirkulerer (fx en ekstra cirkulationspumpe). Den neutrale retur aflæses først, når den har kørt i 10 minutter.",
+            "pipe_hp_out": "Valgfri. En rørføler på vandet ud af varmepumpen, før et T-stykke eller en buffer. Varmemodel holder den over korte udfald, viser den sammen med fordelerens følere og giver varmepumpens ΔT og hvor meget fremløbet blandes ned.",
+            "pipe_hp_in": "Valgfri. En rørføler på vandet tilbage ind i varmepumpen. Giver varmepumpens ΔT og hvor meget returen blandes.",
             "dhw_heater": "En binær føler, der er on, mens elpatronen i tanken kører. Så kører en opvarmning med elpatronen alene færdig til målet, og dens el tæller med i prisen pr. grad.",
             "dhw_heater_power": "Dens effekt i W eller kW. Uden den regnes med tallet »Elpatronens effekt«, mens den kører."
           }

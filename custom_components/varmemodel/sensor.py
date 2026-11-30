@@ -13,9 +13,14 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.util import dt as dt_util
 
 from . import VarmemodelConfigEntry
-from homeassistant.helpers.event import async_track_time_change
+from homeassistant.helpers.event import async_track_state_change_event, async_track_time_change
 
 from .const import (
+    CONF_DHW,
+    CONF_DHW_HEATER,
+    CONF_ELECTRICITY,
+    CONF_PIPE_HP_IN,
+    CONF_PIPE_HP_OUT,
     CONF_BLOCK_ENTITY,
     CONF_COMPRESSOR,
     CONF_DEFROST,
@@ -54,6 +59,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: VarmemodelConfigEntry, a
                 ents.append(IceWatchSensor(c, s))
             if s.eid(CONF_DHW_TEMP):
                 ents.append(HotWaterSensor(c, s))
+            # Rørfølerne, som Varmemodel læser dem (holdt over korte udfald), og forskellene mellem dem (0.51.0)
+            ents += [PipeSensor(c, s, key, conf) for key, conf in PIPES if s.eid(conf)]
+            ents += [PipeSensor(c, s, key, a, b) for key, a, b in PIPE_DIFFS if s.eid(a) and s.eid(b)]
+            if s.eid(CONF_DHW) and s.eid(CONF_ELECTRICITY):
+                ents.append(DhwEnergySensor(c, s, "dhw_energy"))
+            if s.eid(CONF_DHW_HEATER):
+                ents.append(DhwEnergySensor(c, s, "dhw_heater_energy"))
             if s.eid(CONF_LOOP_SUPPLY) and s.eid(CONF_LOOP_RETURN):
                 ents.append(NeutralReturnSensor(c, s))
                 if s.eid(CONF_HEAT):
@@ -241,6 +253,89 @@ class IceWatchSensor(SourceEntity, SensorEntity):
                       "tidligere cyklusser",
             "opdateret": _ts_local(w.get("updated")),
         }
+
+
+PIPES = (("pipe_hp_out", CONF_PIPE_HP_OUT), ("pipe_loop_supply", CONF_LOOP_SUPPLY), ("pipe_loop_return", CONF_LOOP_RETURN),
+         ("pipe_hp_in", CONF_PIPE_HP_IN))
+PIPE_DIFFS = (("dt_loop", CONF_LOOP_SUPPLY, CONF_LOOP_RETURN), ("dt_hp_pipes", CONF_PIPE_HP_OUT, CONF_PIPE_HP_IN),
+              ("mix_supply", CONF_PIPE_HP_OUT, CONF_LOOP_SUPPLY), ("mix_return", CONF_PIPE_HP_IN, CONF_LOOP_RETURN))
+
+
+class PipeSensor(SourceEntity, SensorEntity):
+    """En rørføler, som Varmemodel læser den (0.51.0): den rå føler, hvor et kort udfald og urimelige værdier (under 1 °C,
+    fra 85 °C) holdes med den sidst gyldige værdi i højst 30 min. – eller forskellen mellem to af dem (ΔT og blandinger, i K).
+    Kort og grafer kan bruge dem i stedet for egne skabeloner."""
+
+    _attr_state_class = SensorStateClass.MEASUREMENT
+
+    def __init__(self, coordinator: VarmemodelCoordinator, s: SourceState, key: str, plus: str, minus: str | None = None) -> None:
+        super().__init__(coordinator, s, key)
+        self._plus, self._minus = plus, minus
+        if minus is None:
+            self._attr_device_class = SensorDeviceClass.TEMPERATURE
+            self._attr_native_unit_of_measurement = "°C"
+            self._attr_suggested_display_precision = 1
+        else:
+            self._attr_native_unit_of_measurement = "K"  # en forskel – ikke en temperatur, der må regnes om
+            self._attr_suggested_display_precision = 1
+
+    def _eids(self) -> list[str]:
+        return [e for e in (self.src.eid(self._plus), self.src.eid(self._minus) if self._minus else None) if e]
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+
+        @callback
+        def _changed(_ev: Any) -> None:
+            self.async_write_ha_state()
+
+        self.async_on_remove(async_track_state_change_event(self.hass, self._eids(), _changed))
+
+    @property
+    def native_value(self) -> float | None:
+        c = self.coordinator
+        a = c._loop_num(self.src.eid(self._plus))  # noqa: SLF001
+        if self._minus is None:
+            return None if a is None else round(a, 2)
+        b = c._loop_num(self.src.eid(self._minus))  # noqa: SLF001
+        return None if a is None or b is None else round(a - b, 2)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        c = self.coordinator
+        held = [e for e in self._eids() if not (1.0 < (c._state_num(e) or 0.0) < 85.0)]  # noqa: SLF001
+        return {"holdt": bool(held), "kilde": self._eids()}
+
+
+class DhwEnergySensor(SourceEntity, SensorEntity):
+    """Varmt vands el som tæller (0.51.0): »Varmt vand el« er varmepumpens el, mens den laver varmt vand, plus elpatronen;
+    »Elpatron el« er elpatronen alene. Til statistik pr. døgn, uden egne skabeloner."""
+
+    _attr_device_class = SensorDeviceClass.ENERGY
+    _attr_state_class = SensorStateClass.TOTAL_INCREASING
+    _attr_native_unit_of_measurement = "kWh"
+    _attr_suggested_display_precision = 2
+
+    def __init__(self, coordinator: VarmemodelCoordinator, s: SourceState, key: str) -> None:
+        super().__init__(coordinator, s, key)
+        self._heater_only = key == "dhw_heater_energy"
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        keys = (CONF_DHW_HEATER,) if self._heater_only else (CONF_ELECTRICITY, CONF_DHW, CONF_DHW_HEATER)
+
+        @callback
+        def _changed(_ev: Any) -> None:
+            self.coordinator.dhw_energy_tick(self.src)
+            self.async_write_ha_state()
+
+        self.async_on_remove(async_track_state_change_event(self.hass, [e for k in keys if (e := self.src.eid(k))], _changed))
+        self.coordinator.dhw_energy_tick(self.src)
+
+    @property
+    def native_value(self) -> float:
+        e = self.coordinator.dhw_energy(self.src)
+        return round(e["heater"] if self._heater_only else e["vp"] + e["heater"], 3)
 
 
 class NeutralReturnSensor(SourceEntity, SensorEntity):

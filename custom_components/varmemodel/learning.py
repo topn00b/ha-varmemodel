@@ -29,6 +29,7 @@ from .calibration import (
     daily_cop,
     daily_el,
     detect_airing,
+    unit_stops,
     fit_cop_loss,
     fit_cop_steady,
     fit_lift,
@@ -50,6 +51,7 @@ from .const import (
     CONF_COMPRESSOR,
     CONF_DEFROST,
     CONF_DHW,
+    CONF_EL_POWER,
     CONF_ELECTRICITY,
     CONF_ELECTRICITY_BACKUP,
     CONF_FLOW,
@@ -68,6 +70,7 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+AIRING_REDO_DAYS = 9  # så mange døgn regnes udluftningen igen med reglen fra 0.51.0 (5-minutters statistik gemmes ca. 10)
 
 
 class Learning:
@@ -80,6 +83,15 @@ class Learning:
         now = time.time()
         end = agg.hour_start(now)
         earliest = end - BACKFILL_DAYS * 86400
+        if self._room_temps():
+            # 0.51.0: udluftningen regnes igen for de seneste døgn med den nye regel (et fald lige efter, at luft-luft-enheden
+            # stoppede, er ikke en udluftning) – kun den; timernes andre tal røres ikke
+            redo = sorted(int(k) for k, v in self.collected.items() if "airchk2" not in v and end - AIRING_REDO_DAYS * 86400 <= int(k) < end)
+            if redo:
+                res = await get_instance(self.hass).async_add_executor_job(
+                    self._airing_sync, dt_util.utc_from_timestamp(redo[0]), dt_util.utc_from_timestamp(redo[-1] + agg.HOUR), redo)
+                for k, v in res.items():
+                    self.collected.setdefault(str(k), {}).update(v)
         starts = []
         for s in self.sources.values():
             done = [int(k) for k in s.collected]
@@ -104,6 +116,27 @@ class Learning:
         self.collected = {k: v for k, v in self.collected.items() if int(k) >= cutoff}
         for s in self.sources.values():
             s.collected = {k: v for k, v in s.collected.items() if int(k) >= cutoff}
+
+    def _airing_sync(self, a: datetime, b: datetime, hours: list[int]) -> dict[int, dict[str, Any]]:
+        """Udluftning pr. time: de rum, der faldt mindst 0,3 °C på et kvarter – undtagen lige efter, at rummets
+        luft-luft-enhed stoppede eller skruede ned (0.51.0: ved enheden blev ellers halvdelen af timerne udeladt af rummets
+        model – netop afkølingen efter et stop, som planen skal kende i røde perioder)."""
+        out: dict[int, dict[str, Any]] = {h: {"airchk": 1, "airchk2": 1, "air": []} for h in hours}
+        indoor = self._room_temps()
+        five = statistics_during_period(self.hass, a - timedelta(hours=1), b, set(indoor), "5minute", {"temperature": "°C"}, {"mean"})
+        pw = {sid: pe for sid, src in self.sources.items() if src.kind != SOURCE_HYDRONIC and (pe := src.eid(CONF_EL_POWER))}
+        stops: dict[str, list[float]] = {}
+        if pw:
+            ps = statistics_during_period(self.hass, a - timedelta(hours=1), b, set(pw.values()), "5minute", {"power": "W"}, {"mean"})
+            stops = {sid: unit_stops([(_ts(x["start"]), _num(x.get("mean"))) for x in ps.get(pe, [])]) for sid, pe in pw.items()}
+        excuse = {r["key"]: sorted(t for sid in {r.get("source"), *(r.get("extra_sources") or [])} for t in stops.get(sid, []))
+                  for r in self.rooms_cfg}
+        for eid in indoor:
+            pts = [(int(_ts(x["start"])), _num(x.get("mean"))) for x in five.get(eid, [])]
+            for h in detect_airing([(t, v) for t, v in pts if v is not None], excuse=excuse.get(eid)):
+                if h in out and eid not in out[h]["air"]:
+                    out[h]["air"].append(eid)
+        return out
 
     def _collect_sync(self, start: float, end: float) -> tuple[dict[int, dict[str, Any]], dict[str, dict[int, dict[str, Any]]]]:
         a, b = dt_util.utc_from_timestamp(start), dt_util.utc_from_timestamp(end)
@@ -167,18 +200,9 @@ class Learning:
                         house[h][key] = v
 
         # ---- udluftning: et rum faldt mindst 0,3 °C på et kvarter (5-minutters statistik, ca. 10 dage tilbage)
-        indoor = self._room_temps()
-        if indoor:
-            five = statistics_during_period(self.hass, a - timedelta(hours=1), b, set(indoor), "5minute", {"temperature": "°C"}, {"mean"})
-            for h in house:
-                house[h]["airchk"] = 1
-            for eid in indoor:
-                pts = [(int(_ts(x["start"])), _num(x.get("mean"))) for x in five.get(eid, [])]
-                for h in detect_airing([(t, v) for t, v in pts if v is not None]):
-                    if h in house:
-                        house[h].setdefault("air", [])
-                        if eid not in house[h]["air"]:
-                            house[h]["air"].append(eid)
+        if self._room_temps():
+            for h, v in self._airing_sync(a, b, list(hours)).items():
+                house[h].update(v)
 
         # ---- telestater: minutter åben mens den vandbårne varmepumpes kompressor kørte
         valves = [r for r in self.rooms_cfg if r["valve"]]

@@ -18,6 +18,7 @@ from homeassistant.config_entries import (
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import selector
 
+from .const import CONF_PIPE_HP_IN, CONF_PIPE_HP_OUT
 from .const import (
     CONF_ASSIST,
     CONF_EL_POWER,
@@ -147,6 +148,8 @@ HYDRONIC_SCHEMA = vol.Schema({
     vol.Optional(CONF_LOOP_SUPPLY): TEMP,
     vol.Optional(CONF_LOOP_RETURN): TEMP,
     vol.Optional(CONF_LOOP_PUMP): BINARY,
+    vol.Optional(CONF_PIPE_HP_OUT): TEMP,
+    vol.Optional(CONF_PIPE_HP_IN): TEMP,
     vol.Optional(CONF_COMPRESSOR): BINARY,
     vol.Optional(CONF_DEFROST): BINARY,
     vol.Optional(CONF_DHW): BINARY,

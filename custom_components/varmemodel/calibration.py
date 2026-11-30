@@ -21,6 +21,8 @@ sidste gode værdi eller en standard.
 
 from __future__ import annotations
 
+from bisect import bisect_left
+from collections import deque
 from dataclasses import dataclass, field
 from math import floor, sqrt
 from statistics import median
@@ -1321,21 +1323,47 @@ def fit_room(hours: list[RoomHour], block: int = 6, step: int = 3, min_blocks: i
     )
 
 
-def detect_airing(five_min: list[tuple[int, float]], drop: float = 0.3, window: int = 900, after: int = 3 * 3600) -> set[int]:
+AIRING_EXCUSE_S = 1800  # et fald fra 30 min. før til 30 min. efter, at rummets luft-luft-enhed stoppede, er enheden (0.51.0)
+
+
+def detect_airing(five_min: list[tuple[int, float]], drop: float = 0.3, window: int = 900, after: int = 3 * 3600,
+                  excuse: list[float] | None = None) -> set[int]:
     """Timer (start) der skal udelades pga. udluftning: rummet faldt mindst ``drop``
-    grader inden for ``window`` sekunder. Timerne indtil ``after`` sekunder efter markeres."""
+    grader inden for ``window`` sekunder. Timerne indtil ``after`` sekunder efter markeres. Et fald, der begynder højst
+    AIRING_EXCUSE_S fra et af tidspunkterne i ``excuse`` (rummets luft-luft-enhed stoppede eller skruede ned, 0.51.0), er
+    enheden og ikke en udluftning."""
     pts = sorted(five_min)
+    ex = sorted(excuse or [])
     hours: set[int] = set()
     for i, (t, v) in enumerate(pts):
         for t2, v2 in pts[i + 1:]:
             if t2 - t > window:
                 break
             if v - v2 >= drop:
-                h = t // 3600 * 3600
-                for k in range(0, after + 3600, 3600):
-                    hours.add(h + k)
+                j = bisect_left(ex, t - AIRING_EXCUSE_S)
+                if not (j < len(ex) and ex[j] <= t + AIRING_EXCUSE_S):
+                    h = t // 3600 * 3600
+                    for k in range(0, after + 3600, 3600):
+                        hours.add(h + k)
                 break
     return hours
+
+
+def unit_stops(power: list[tuple[float, float | None]], hi: float = 150.0, frac: float = 0.4, look: int = 1200) -> list[float]:
+    """Tidspunkter, hvor en luft-luft-enhed stoppede eller skruede kraftigt ned (0.51.0): effekten (fx 5-minutters middel,
+    W) faldt til højst ``frac`` af det højeste i de foregående ``look`` sekunder, og det højeste var mindst ``hi`` W.
+    Ét tidspunkt pr. fald."""
+    out: list[float] = []
+    win: deque[tuple[float, float]] = deque()  # (t, v) med faldende v: det højeste i vinduet står først
+    for t, v in sorted((t, v) for t, v in power if v is not None):
+        while win and win[0][0] < t - look:
+            win.popleft()
+        if win and win[0][1] >= hi and v <= frac * win[0][1] and (not out or t - out[-1] > look):
+            out.append(t)
+        while win and win[-1][1] <= v:
+            win.pop()
+        win.append((t, v))
+    return out
 
 
 def daily_el(hours: list[Hour], day_of, days: list[str]) -> dict[str, Any] | None:

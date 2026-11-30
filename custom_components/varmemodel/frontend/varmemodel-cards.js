@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.50.2';
+  const VERSION = '0.51.0';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -1199,8 +1199,11 @@
       const differs = pst !== 'unknown' && !dhw && (wantHeat !== actHeat);
       const pumpOn = cfg.pump_running ? isOn(h, cfg.pump_running) : null;
       const bal = compOn && onMin >= 15 && !defr && !dhw && pumpOn !== false;
-      Object.assign(D, { f, cfg, pa, pst, flow, ret, compOn, onMin, defr, dhw, clim, hpk, ep, steady, live, exp, lowMin, differs, pumpOn, bal,
-        A_: sv(h, cfg.a), B_: sv(h, cfg.b), C_: sv(h, cfg.c), D_: sv(h, cfg.d) });
+      // Rørfølerne A–D: kortets egne valg, ellers Varmemodels rørfølere (holdt over korte udfald, 0.51.0)
+      const pipe = { a: cfg.a || main.e('pipe_hp_out') || null, b: cfg.b || main.e('pipe_loop_supply') || null,
+        c: cfg.c || main.e('pipe_loop_return') || null, d: cfg.d || main.e('pipe_hp_in') || null };
+      Object.assign(D, { f, cfg, pa, pst, flow, ret, compOn, onMin, defr, dhw, clim, hpk, ep, steady, live, exp, lowMin, differs, pumpOn, bal, pipe,
+        A_: sv(h, pipe.a), B_: sv(h, pipe.b), C_: sv(h, pipe.c), D_: sv(h, pipe.d) });
       return D;
     }
     band(h, vm, main, D) {
@@ -1385,12 +1388,12 @@
           ex: ` data-e="${esc(ct)}"${ko > 0 ? ` style="fill:${OR};font-weight:700"` : ''}` };
       }
       const P2 = (v, e) => (v === null ? null : [`${fmt(v)} °C`, e]);
-      p.a = P2(D.A_, cfg.a); p.b = P2(D.B_, cfg.b); p.c = P2(D.C_, cfg.c); p.d = P2(D.D_, cfg.d);
-      p.dthus = D.B_ !== null && D.C_ !== null ? [`ΔT hus ${fmt(D.B_ - D.C_)} K`, cfg.c, { cls: D.pumpOn === false ? 'usikker' : '' }]
+      p.a = P2(D.A_, D.pipe.a); p.b = P2(D.B_, D.pipe.b); p.c = P2(D.C_, D.pipe.c); p.d = P2(D.D_, D.pipe.d);
+      p.dthus = D.B_ !== null && D.C_ !== null ? [`ΔT hus ${fmt(D.B_ - D.C_)} K`, main.e('dt_loop') || D.pipe.c, { cls: D.pumpOn === false ? 'usikker' : '' }]
         : [`ΔT ${D.flow !== null && D.ret !== null ? fmt(D.flow - D.ret) : '–'} K`, f.flow_temp];
       const mix = (v, e) => [`${v.label} ${fmt(v.v)} K`, e, { bg: D.bal ? mixCol(v.v) : null, cls: D.bal ? '' : 'usikker' }];
-      p.ab = D.A_ !== null && D.B_ !== null ? mix({ label: 'A−B', v: D.A_ - D.B_ }, cfg.b) : null;
-      p.dc = D.D_ !== null && D.C_ !== null ? mix({ label: 'D−C', v: D.D_ - D.C_ }, cfg.d) : null;
+      p.ab = D.A_ !== null && D.B_ !== null ? mix({ label: 'A−B', v: D.A_ - D.B_ }, main.e('mix_supply') || D.pipe.b) : null;
+      p.dc = D.D_ !== null && D.C_ !== null ? mix({ label: 'D−C', v: D.D_ - D.C_ }, main.e('mix_return') || D.pipe.d) : null;
       p.balTxt = D.bal ? '✓ retvisende' : `⏸ ${D.pumpOn === false ? 'pumpe off' : !D.compOn ? 'kompressor off' : D.defr ? 'afrimer' : D.dhw ? 'laver varmt vand' : 'indsvinger'}`;
       if (cfg.pump || cfg.pump_running) {
         const ps = cfg.pump ? (st(h, cfg.pump) || {}).state || '' : ''; const k = (ps.match(/(\d)/) || [])[1];

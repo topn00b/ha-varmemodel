@@ -4155,3 +4155,62 @@ async def test_air_ladder_by_data_chooses_powerful_on_a_lower_setpoint(ha: HomeA
     c._air_step(s, "climate.ll", p2, ok, True, False, t + 2 * UP_EVERY)  # noqa: SLF001
     v = a["view"]
     assert v["trin_liste"][v["mål_trin"]]["blæser"] == "powerful" and v["trin_liste"][v["mål_trin"]]["setpunkt"] == 19.5
+
+
+async def test_pipe_sensors_hold_dropouts_and_give_the_differences(ha: HomeAssistant) -> None:
+    """Rørfølerne, som Varmemodel læser dem (0.51.0): et kort udfald og en urimelig værdi (85 °C) holdes med den sidst
+    gyldige, og ΔT og blandingerne regnes af de holdte værdier – så kort og grafer ikke behøver egne skabeloner."""
+    for e, v in (("sensor.a", "34.0"), ("sensor.fordeler_ind", "30.0"), ("sensor.fordeler_retur", "26.5"), ("sensor.d", "27.0")):
+        ha.states.async_set(e, v)
+    await _lv_entry(ha, extra_source={"loop_supply_temp": "sensor.fordeler_ind", "loop_return_temp": "sensor.fordeler_retur",
+                                      "pipe_hp_out": "sensor.a", "pipe_hp_in": "sensor.d"})
+
+    def val(suffix: str):
+        return next(x for x in ha.states.async_all("sensor") if x.entity_id.endswith(suffix))
+
+    assert float(val("pipe_heat_pump_out").state) == 34.0 and float(val("pipe_heat_pump_in").state) == 27.0
+    assert float(val("manifold_delta_t").state) == 3.5 and float(val("heat_pump_delta_t").state) == 7.0
+    assert float(val("supply_mixing").state) == 4.0 and float(val("return_mixing").state) == 0.5
+    assert val("manifold_delta_t").attributes["unit_of_measurement"] == "K"
+    ha.states.async_set("sensor.fordeler_ind", "unavailable")
+    await ha.async_block_till_done()
+    x = val("pipe_manifold_in")
+    assert float(x.state) == 30.0 and x.attributes["holdt"] is True
+    ha.states.async_set("sensor.fordeler_ind", "85.0")  # en DS18B20, der fejler
+    await ha.async_block_till_done()
+    assert float(val("pipe_manifold_in").state) == 30.0
+    ha.states.async_set("sensor.fordeler_ind", "31.0")
+    await ha.async_block_till_done()
+    assert float(val("pipe_manifold_in").state) == 31.0 and float(val("manifold_delta_t").state) == 4.5
+    assert val("pipe_manifold_in").attributes["holdt"] is False
+
+
+async def test_hot_water_electricity_counts_the_heat_pump_during_hot_water_and_the_heater(ha: HomeAssistant) -> None:
+    """Varmt vands el som tællere (0.51.0): elmålerens stigning tæller kun, mens varmt vand er on (fra det skift, hvor den
+    gik on), og elpatronens el lægges til – »Elpatron el« er elpatronen alene og nulstilles ikke ved midnat."""
+    ha.states.async_set("sensor.vp_el", "100.0", {"unit_of_measurement": "kWh"})
+    ha.states.async_set("binary_sensor.vv", "off")
+    ha.states.async_set("binary_sensor.elp", "off")
+    c, s = await _lv_entry(ha, extra_source={"dhw": "binary_sensor.vv", "dhw_heater": "binary_sensor.elp"})
+
+    async def put(e: str, v: str) -> None:
+        ha.states.async_set(e, v, {"unit_of_measurement": "kWh"} if e == "sensor.vp_el" else None)
+        await ha.async_block_till_done()
+
+    def val(suffix: str) -> float:
+        return float(next(x for x in ha.states.async_all("sensor") if x.entity_id.endswith(suffix)).state)
+
+    await put("sensor.vp_el", "100.5")  # rumvarme: tæller ikke
+    await put("binary_sensor.vv", "on")
+    await put("sensor.vp_el", "101.2")  # varmt vand: +0,7
+    await put("binary_sensor.vv", "off")
+    await put("sensor.vp_el", "101.5")  # rumvarme igen: tæller ikke
+    assert abs(val("hot_water_electricity") - 0.7) < 1e-6
+    # Elpatronen en time på »Elpatronens effekt«
+    t0 = time.time()
+    c._dhw_heater_tick(s, t0, True)  # noqa: SLF001
+    c._dhw_heater_tick(s, t0 + 3600, False)  # noqa: SLF001
+    kw = c.setting("dhw_heater_kw")
+    assert abs(c.dhw_energy(s)["heater"] - kw) < 1e-3
+    await put("sensor.vp_el", "101.6")  # skriver tilstanden igen (rumvarme: tæller ikke)
+    assert abs(val("hot_water_electricity") - (0.7 + kw)) < 1e-3
