@@ -370,9 +370,11 @@ class HotWaterSensor(SourceEntity, SensorEntity):
 
 
 class DailyElSensor(SourceEntity, SensorEntity):
-    """Luft-luft: el pr. døgn (i går eller snit af de seneste 7 døgn)."""
+    """Luft-luft: el pr. døgn (i går eller snit af de seneste 7 døgn). I går har planens el og det normale for udetemperaturen
+    ved siden af (0.49.0); 7 døgn har rummenes varmekald – den del af driftstiden, hvert rum var under gulvet + båndet."""
 
     _attr_state_class = SensorStateClass.MEASUREMENT
+    _unrecorded_attributes = frozenset({"kald"})
     _attr_native_unit_of_measurement = "kWh"
     _attr_suggested_display_precision = 1
 
@@ -391,9 +393,14 @@ class DailyElSensor(SourceEntity, SensorEntity):
     def extra_state_attributes(self) -> dict[str, Any]:
         d = (self.src.daily or {}).get(self.period) or {}
         b = self.src.el_backup or {}
-        return {"ude_snit": d.get("t_out_mean"), "døgn": d.get("days"), "følere": _sensors(self.src),
-                "supplerende_måler_faktor": b.get("factor"), "supplerende_måler_timer_brugt": b.get("used_hours"),
-                "supplerende_måler_timer_overlap": b.get("overlap_hours")}
+        out = {"ude_snit": d.get("t_out_mean"), "døgn": d.get("days"), "følere": _sensors(self.src),
+               "supplerende_måler_faktor": b.get("factor"), "supplerende_måler_timer_brugt": b.get("used_hours"),
+               "supplerende_måler_timer_overlap": b.get("overlap_hours")}
+        if self.period == "yesterday":
+            out.update({k: d.get(k) for k in ("planlagt", "normalt", "afvigelse_pct", "normalt_af_døgn")})
+        else:
+            out["kald"] = (self.coordinator.history_view.get(self.src.sid) or {}).get("kald")
+        return out
 
 
 class StatusSensor(VarmemodelEntity, SensorEntity):

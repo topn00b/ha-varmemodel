@@ -15,8 +15,11 @@ from typing import Any
 
 from homeassistant.components.recorder import get_instance, history
 from homeassistant.components.recorder.statistics import statistics_during_period
+from homeassistant.core import State
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
+
+from . import aggregate as agg
 
 from .air_control import (
     EFF_HOLD,
@@ -94,6 +97,7 @@ from .const import (
     SOURCE_HYDRONIC,
     UNCHANGED,
 )
+from .history import open_shares
 from .planner import PRIORITIES, PlanHour, PlanRoom, make_air_plan
 
 _LOGGER = logging.getLogger(__name__)
@@ -382,8 +386,12 @@ class AirControl:
         await self.async_replan()
 
     def _air_step(self, s: SourceState, clim: str, p: Any, show: list[PlanRoom], on: bool, blocked: bool, now: float,
-                  p_w: float | None = None, shift: float = 0.0) -> dict[str, Any]:
+                  p_w: float | None = None, shift: float = 0.0, eco: float = 0.0) -> dict[str, Any]:
         """Stigen for en luft-luft-kilde: hvilket trin (blæser + setpunkt) planens »varme« skal køre på.
+
+        ``eco`` (0.49.0): på økonomi må rummene gå så langt under gulvet (kildens eget tal) – stigen måler dem mod samme
+        grænse som planen, så den ikke indhenter med fuld kraft det, planen har sagt er i orden (28/11-2026: powerful med
+        1,2–1,4 kWh el/t lige efter de røde perioder mod planens 0,7–1,0).
 
         Lærer samtidig forbrug pr. trin og starttrin pr. udetemperatur ud fra det, der faktisk kører –
         også når Varmemodel ikke selv styrer (så tallene er klar, når den gør)."""
@@ -460,6 +468,9 @@ class AirControl:
             # forvarmning – der varmes kun, til de er oppe ved den igen
             pre = {}
             meas = [replace(r, t_min=r.t_min - shift) for r in meas]
+        elif eco > 0:
+            # Økonomi (0.49.0): samme grænse som planen – gulvet minus det, rummene må gå under; forvarmningen gælder stadig
+            meas = [replace(r, t_min=r.t_min - eco) for r in meas]
         margins = {r.name: round(r.t_now - r.t_min - pre.get(r.name, 0.0), 2) for r in meas}
         # Ned kun når alle rum er over gulv + forvarmning + rummodellens egen usikkerhed (ingen fast margen)
         down_ok = bool(meas) and all(r.t_now - r.t_min - pre.get(r.name, 0.0) >= r.margin for r in meas)
@@ -670,6 +681,8 @@ class AirControl:
         if shift:
             # Hold i rød: rummene er målt mod grænsen i røde timer, ikke mod gulvet
             reason = _dk_txt((reason or "").replace("under gulvet", f"under grænsen i røde timer (gulvet minus {shift:.1f} °C)"))
+        elif eco > 0:
+            reason = _dk_txt((reason or "").replace("under gulvet", f"under økonomiens grænse (gulvet minus {eco:.1f} °C)"))
         if pre and margins and all(margins[r] + pre.get(r, 0.0) >= 0 for r in margins):
             # Rummene er over deres gulv, men under kravet før en blokering (gulv + forvarmning): sig det, som det er (0.44.0)
             reason = (reason or "").replace("rummene er under gulvet", "rummene mangler forvarmning før blokeringen").replace(
@@ -1016,6 +1029,61 @@ class AirControl:
             out.setdefault(f"{name} +{_lvl(round((sp - rf) / stp) * stp):.1f}", []).append(w)
         return out
 
+    def _air_calls_sync(self, s: SourceState, days: int = 14) -> dict[str, Any] | None:
+        """Rummenes varmekald på en luft-luft-kilde (0.49.0, brugeren 30/11-2026: »en tilsvarende statistik af rum der kalder
+        på varme for 1. sal, for at se hvor jeg bedst kan investere i isolering«): så stor en del af den tid, kilden varmede,
+        var hvert rum under gulvet + båndet – det, en telestat ville have kaldt (samme regning som kredsenes åbne-andel).
+        Ved siden af står rummodellernes afkøling og vindens tillæg: de siger mest om, hvor varmen slipper ud."""
+        clim = self.air_climate(s)
+        rooms = [r for r in self.rooms_cfg if self.room_source(r) is s and r.get("in_plan")]
+        if not clim or not rooms:
+            return None
+        end = dt_util.utcnow().replace(minute=0, second=0, microsecond=0)
+        start = end - timedelta(days=days)
+        s_ts, e_ts = start.timestamp(), end.timestamp()
+        floor_ids = {r["key"]: (r.get("min_entity") or self._floor_eids.get(r["key"])) for r in rooms}
+        ids = list({clim, *[r["key"] for r in rooms], *[f for f in floor_ids.values() if f]})
+        res = history.get_significant_states(self.hass, start, end, ids, include_start_time_state=True, significant_changes_only=False)
+
+        def changes(eid: str | None) -> list[State]:
+            return [x for x in res.get(eid or "", []) if isinstance(x, State) and x.state not in ("unknown", "unavailable")]
+
+        on_iv = agg.intervals([(x.last_changed.timestamp(), x.state in ("heat", "heat_cool")) for x in changes(clim)], e_ts)
+        on_min = agg.minutes_per_hour(on_iv, s_ts, e_ts)
+        band_k = self.setting(CONF_COMFORT_OFFSET)
+        per: dict[str, dict[int, float]] = {}
+        nums: dict[str, dict[str, Any]] = {}
+        for r in rooms:
+            name = r["name"] or r["key"]
+            fe = floor_ids[r["key"]]
+            floors = [(x.last_changed.timestamp(), v) for x in changes(fe) if (v := _num(x.state)) is not None] if fe else []
+            if not floors and (v := self.room_floor(r, vacation=False)) is not None:
+                floors = [(s_ts, v)]
+            if not floors:
+                continue
+            pts: list[tuple[float, bool]] = []
+            k = 0
+            for x in changes(r["key"]):
+                t = _num(x.state)
+                if t is None:
+                    continue
+                ts = x.last_changed.timestamp()
+                while k + 1 < len(floors) and floors[k + 1][0] <= ts:
+                    k += 1
+                pts.append((ts, t < floors[k][1] + band_k))
+            per[name] = agg.minutes_per_hour(agg.intersect(agg.intervals(pts, e_ts), on_iv), s_ts, e_ts)
+            m = self.rooms.get(r["key"]) or {}
+            ex = m.get("extra") or {}
+            val, wk = _num(m.get("value")), _num(ex.get("wind_k_per_ms"))
+            nums[name] = {"afkøling_20k": val, "tidskonstant_timer": _num(ex.get("time_constant_h")),
+                          "vind_pct_pr_ms": round(100 * wk / val, 1) if val and wk is not None and val > 0 else None}
+        if not per:
+            return None
+        rows = [{"ts": h, "comp": m, "dhw": 0.0, "vs": {n: d.get(h, 0.0) for n, d in per.items()}} for h, m in on_min.items()]
+        out = open_shares(rows, [], lambda ts: dt_util.as_local(dt_util.utc_from_timestamp(ts)).date().isoformat(),
+                          virtual=[(n, n) for n in per])
+        return {**out, "bånd": band_k, "rum_tal": nums}
+
     async def _air_apply(self, s: SourceState, clim: str, d: dict[str, Any]) -> None:
         """Skriv anbefalingen til klimaentiteten – kun det, der er forskelligt, og højst 60 skrivninger pr. døgn."""
         if self._stopped:
@@ -1170,7 +1238,7 @@ class AirControl:
                     except Exception:  # noqa: BLE001
                         _LOGGER.debug("Rolig opstart: stigning kunne ikke læses", exc_info=True)
                 d.update(self._air_step(s, clim, p, show, cmd.on, blocked_now, now, p_w,
-                                        shift=self.setting(CONF_RED_ALLOWANCE) if hold else 0.0))
+                                        shift=self.setting(CONF_RED_ALLOWANCE) if hold else 0.0, eco=self.economy_for(s)))
             except Exception:  # noqa: BLE001 – stigen må aldrig vælte planen
                 _LOGGER.exception("Luft-luft-stigen fejlede")
         self.commands[s.sid] = d

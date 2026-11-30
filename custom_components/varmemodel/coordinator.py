@@ -496,7 +496,8 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
     async def async_history(self) -> None:
         srcs = [s for s in self.sources.values() if s.kind == SOURCE_HYDRONIC and s.eid(CONF_HEAT)
                 and s.eid(CONF_LOOP_SUPPLY) and s.eid(CONF_LOOP_RETURN)]
-        if not srcs:
+        airs = [s for s in self.sources.values() if s.kind != SOURCE_HYDRONIC and self.air_climate(s)]
+        if not srcs and not airs:
             self.history_view = {}
             return
         events: list[dict[str, Any]] = []
@@ -522,6 +523,12 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
         view = {}
         for s in srcs:
             view[s.sid] = await get_instance(self.hass).async_add_executor_job(self._history_sync, s, sorted(events, key=lambda x: x["ts"]))
+        for s in airs:
+            # Rummenes varmekald på luft-luft-kilden (0.49.0): samme regning som kredsenes åbne-andel, uden telestater
+            try:
+                view[s.sid] = {"kald": await get_instance(self.hass).async_add_executor_job(self._air_calls_sync, s)}
+            except Exception:  # noqa: BLE001 – en visning må aldrig vælte resten
+                _LOGGER.debug("%s: rummenes varmekald kunne ikke regnes", s.name, exc_info=True)
         self.history_view = view
         self._notify()
 

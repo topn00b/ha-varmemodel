@@ -80,6 +80,12 @@ from .const import (
     CONF_RETURN,
     DHW_AFTER_S,
     DHW_SHIFT_S,
+    EXP_EVAL_S,
+    EXP_FAIL_BLOCK_S,
+    EXP_SETTLE_S,
+    EXP_TRY_AFTER_S,
+    EXP_UNDER_K,
+    EXP_UP_AFTER_S,
     FLOW_DOWN_HOLD_S,
     FLOW_MAX_WRITES,
     FLOW_SWITCH,
@@ -863,8 +869,10 @@ class HydroControl:
         lift = (lambda v: max(v, b) if b is not None else v)  # noqa: E731 – aldrig under gulvenes neutrale retur + løftet
         if hs.get("low") is not None:
             return float(hs["low"])
-        if (lr := (hs.get("low_learned") or {}).get(band(t_out) or "?")) is not None:
-            return lift(float(lr))
+        if (e := (hs.get("exp") or {}).get(band(t_out) or "?")) is not None:
+            return lift(float((e.get("trial") or e)["v"]))  # næste start begynder på erfaringen (eller prøven) for udetemperaturen
+        if hs.get("low_loft") is not None:
+            return lift(float(hs["low_loft"]))  # intet lært for udetemperaturen endnu: næste start begynder på loftet
         if hs.get("low_last") is not None:
             return lift(float(hs["low_last"]))
         v = start_flow(self._ret_start(s, hs), SOFT_OVER_RETURN_K, SOFT_OVER_RETURN_K, SOFT_FLOOR)
@@ -1037,65 +1045,73 @@ class HydroControl:
                      s.name, _k_txt(old), _k_txt(self._start_k(hs)))
 
     async def _low_flow(self, s: SourceState, hs: dict[str, Any], plan: float, pre_start: bool = False) -> float:
-        """Søg laveste fremløb: start ved retur + 4 °C (mindst 20 °C) og ændr målet stille og roligt efter rummene –
-        +2 K/30 min., når et rum er under gulvet og ikke på vej op; +1 K/t, når et rum er på vej under gulvet inden for
-        3 timer; −1 K hver 2. time, når alle rum er mindst 0,5 °C over gulvet og stabile. Aldrig over planens fremløb."""
+        """Fremløbet efter erfaring (0.49.0, brugeren 30/11-2026: »hvis erfaring siger loft 34, så gå efter 34 og stille og
+        roligt få erfaringer for 1 grad mindre, så data giver kvaliteten til beslutninger«). Gulvet viser en ændring først
+        efter ca. 3 timer, så målet flyttes ikke frem og tilbage inden for en kørsel:
+
+        - hver kørsel starter på erfaringen for udetemperaturens 5-graders bånd – uden erfaring på loftet (det lærte fremløb
+          + margen). På økonomi og balance når det skrevne mål stadig erfaringen i rolige trin fra returen (opvarmningen)
+        - målet holdes hele kørslen; det hæves 1 °C, når et rum har været under grænsen i EXP_UP_AFTER_S uden at være på vej
+          op (et bad eller en udluftning gør det sjældent), og erfaringen for båndet hæves med
+        - har erfaringen holdt rummene i EXP_TRY_AFTER_S drift – regnet fra EXP_SETTLE_S efter den blev sat, så gulvet har vist
+          den – prøves 1 °C mindre. Holder prøven rummene i EXP_EVAL_S drift (efter samme ventetid), er den den nye erfaring;
+          ellers tilbage, og værdien prøves først igen efter EXP_FAIL_BLOCK_S
+        - aldrig over loftet (``plan``) og aldrig under gulvenes neutrale retur + løftet (bunden)
+        Kompressorstop efter længere drift (målet er under varmepumpens laveste ydelse) hæver stadig målet – og erfaringen."""
         now = time.time()
         self._neutral_sample(s, hs, now)
         t_out = self._state_num(self._id(CONF_OUTDOOR))
         bk = band(t_out) or "?"
-        learned = (hs.get("low_learned") or {}).get(bk)
+        exp = hs.setdefault("exp", {})
+        bund = self._neutral_floor(hs)
         k = self._start_k(hs)
+
+        def clamp(v: float) -> float:
+            return float(min(max(v, SOFT_FLOOR, bund if bund is not None else SOFT_FLOOR), plan))
+
+        e = exp.get(bk)
+        if e is None:
+            e = exp[bk] = {"v": clamp(float(round(plan))), "since": round(now), "held_s": 0.0, "src": "loft"}
         if hs.get("low") is None or pre_start:
-            # Søgningen starter lavt (retur + 3 °C); opstartsløftet (det lærte) lægges kun på det, der skrives i opstarten
-            ret = self._ret_start(s, hs)
-            v = start_flow(ret, SOFT_OVER_RETURN_K, SOFT_OVER_RETURN_K, SOFT_FLOOR)
-            if v is None:
-                v = float(round(max(plan - 3 * SOFT_STEP_K, SOFT_FLOOR)))
-            nr = self._neutral(hs)
-            if (b := self._neutral_floor(hs)) is not None and v < b:
-                v = b
-            hs.update(low=v, low_t=now, low_hold_since=now, start_t=hs.get("start_t") or now, low_step=0.0,
-                      low_status="start", low_why=f"start: retur + {SOFT_OVER_RETURN_K:.0f} °C"
-                      + (f" (gulvenes neutrale retur {_k_txt(nr)} °C)" if nr is not None else "")
-                      + (f" (opstartsløft retur + {_k_txt(k)} °C, lært af varmepumpens opstart)" if k > SOFT_OVER_RETURN_K else "")
-                      + (f" (lært laveste ved {_band_txt(bk)} ude: {learned:.0f} °C – løftes 2 °C pr. kvarter derop)" if learned else ""))
+            trial = e.get("trial")
+            v = clamp(float(trial["v"] if trial else e["v"]))
+            hs.update(low=v, low_t=now, start_t=hs.get("start_t") or now, low_step=0.0, low_tick=now,
+                      low_status="prøver" if trial else "start", under_since={},
+                      low_why=(f"prøver {v:.0f} °C ved {_band_txt(bk)} ude (erfaringen er {e['v']:.0f} °C)" if trial
+                               else f"erfaringen ved {_band_txt(bk)} ude: {v:.0f} °C" + (" (loftet – intet lært endnu)" if e.get("src") == "loft" else ""))
+                      + (f" (opstartsløft retur + {_k_txt(k)} °C, lært af varmepumpens opstart)" if k > SOFT_OVER_RETURN_K else ""))
             self._low_log(hs, now, hs["low"], plan, hs["low_why"])
             return min(plan, hs["low"])
         try:
             rooms = await get_instance(self.hass).async_add_executor_job(self._low_rooms_sync, s)
         except Exception:  # noqa: BLE001
-            _LOGGER.debug("Søg laveste fremløb: rummene kunne ikke læses", exc_info=True)
+            _LOGGER.debug("Fremløb efter erfaring: rummene kunne ikke læses", exc_info=True)
             rooms = []
         hs["low_rooms"] = rooms
         since = now - (hs.get("low_t") or 0)
         low, step, why, status = hs["low"], 0.0, None, "holder"
-        nodelta_step = False
         win0 = max(now - 1800, (hs.get("start_t") or now) + 300)
         try:
             stops = await get_instance(self.hass).async_add_executor_job(self._comp_stops_sync, s, win0)
             stops_ok = True
         except Exception:  # noqa: BLE001
-            _LOGGER.debug("Søg laveste fremløb: kompressorstop kunne ikke læses", exc_info=True)
+            _LOGGER.debug("Fremløb efter erfaring: kompressorstop kunne ikke læses", exc_info=True)
             stops, stops_ok = [], False
         short = [x for x in stops if x["run"] is not None and x["run"] <= START_PHASE_S]
         # Stop efter længere drift (ikke opstart, ikke lige efter en afrimning) siden målet sidst blev ændret: målet er under
-        # varmepumpens laveste ydelse – søgningen hæver (stopværnet skulle normalt forhindre dem). Et helt nyt stop dømmes
-        # først, når varmt vand har haft tid til at melde tændt (skiftet til varmt vand er intet stop)
+        # varmepumpens laveste ydelse. Et helt nyt stop dømmes først, når varmt vand har haft tid til at melde tændt
         long_ = [x for x in stops if not (x["run"] is not None and x["run"] <= START_PHASE_S) and x.get("df") != "efter"
                  and x["t"] >= (hs.get("low_t") or 0) and x["t"] <= now - DHW_SHIFT_S]
         hs["low_stops"] = len(long_)
         seen = _num(hs.get("short_seen")) or 0
         if stops_ok and hs.get("short_last") and seen >= win0 and not any(abs(x["t"] - seen) < 2 for x in short):
-            # Den senest lærte korte kørsel er ingen kort kørsel alligevel (varmt vand meldte tændt lige efter stoppet):
-            # løftet tilbage til det, der gjaldt før
+            # Den senest lærte korte kørsel er ingen kort kørsel alligevel (varmt vand meldte tændt lige efter stoppet)
             self._short_undo(s, hs)
             k = self._start_k(hs)
         new = [x for x in short if x["t"] > seen]
         if new:
-            # Kort kørsel (stop i opstarten): opstarten skød fremløbet over målet + varmepumpens margen, før flowet var oppe –
-            # lær løftet over returen ved den start (målet dengang − returen + 1 K). Opstartsløftet bruger det straks;
-            # søgningens eget mål hæves ikke (det er opstarten, ikke rummene, der kræver mere)
+            # Kort kørsel (stop i opstarten): lær løftet over returen ved den start – målet hæves ikke (det er opstarten,
+            # ikke rummene, der kræver mere)
             for x in new:
                 x["mål"] = self._target_at(s, x["t"])
             k_before = k
@@ -1107,31 +1123,43 @@ class HydroControl:
                                   "løft_før": k_before, "antal": len(new)})
         elif (k > SOFT_OVER_RETURN_K and not hs.get("start_ok") and not hs.get("start_short") and hs.get("start_t")
               and (cs := hs.get("comp_since")) and cs >= hs["start_t"] - 60 and now - cs >= START_PHASE_S):
-            # Starten kom igennem opstarten ved det lærte løft: sænk det lidt, så det prøver lavere igen (fx efter en ændring
-            # af varmepumpens flow) – en ny kort kørsel løfter det straks tilbage
             k = hs["start_k"] = round(max(SOFT_OVER_RETURN_K, k - START_K_DECAY), 2)
             hs["start_ok"] = True
-        cold = [x for x in rooms if x["margen"] < 0 and x["tendens"] < 0.05]
-        going = sorted((x for x in rooms if x["om_3t"] < LOW_RESERVE), key=lambda x: x["om_3t"])
+        # Rummene mod grænsen (gulvet – på økonomi minus det, rummene må gå under). Et rum tæller først som for koldt, når det
+        # har været under i EXP_UP_AFTER_S uden at være på vej op
+        allow = self.economy_for(s)
+        us = hs.setdefault("under_since", {})
+        for x in rooms:
+            if x["margen"] + allow < -EXP_UNDER_K and x["tendens"] <= 0.02:
+                us.setdefault(x["navn"], round(now))
+            else:
+                us.pop(x["navn"], None)
+        for nm in [n for n in us if n not in {x["navn"] for x in rooms}]:
+            us.pop(nm, None)
+        cold = [x for x in rooms if x["navn"] in us and now - us[x["navn"]] >= EXP_UP_AFTER_S]
+        trial = e.get("trial")
+        nodelta_step = False
         if long_ and low < plan:
             status = "hæver"
             if since >= LOW_URGENT_HOLD:
                 step, why = 1.0, "kompressoren stoppede efter længere drift – målet var under varmepumpens laveste ydelse"
-        elif learned and low < learned - 1 and hs.get("low_status") in ("start", "løfter") and not going and not cold:
-            if since >= 900:
-                step, why, status = 2.0, f"blød start mod lært laveste {learned:.0f} °C", "løfter"
-            else:
-                status = "løfter"
+                e["v"], e["since"], e["held_s"], e["src"] = clamp(max(e["v"], low + 1.0)), round(now), 0.0, "lært"
+                e.pop("trial", None)
         elif cold:
             x = min(cold, key=lambda r: r["margen"])
             status = "hæver"
-            if since >= LOW_URGENT_HOLD:
-                step, why = 2.0, f"{x['navn']} er {abs(x['margen']):.1f} °C under gulvet og ikke på vej op"
-        elif going:
-            x = going[0]
-            status = "hæver"
-            if since >= LOW_UP_HOLD:
-                step, why = 1.0, f"{x['navn']} er på vej under gulvet (om 3 t ca. {x['om_3t']:+.1f} °C)"
+            if since >= EXP_UP_AFTER_S:
+                why = f"{x['navn']} har været under grænsen i {round((now - us[x['navn']]) / 60)} min. og er ikke på vej op"
+                if trial:
+                    # Prøven holdt ikke: tilbage til erfaringen, og den lavere værdi prøves ikke igen foreløbig
+                    e.setdefault("fail", {})[f"{trial['v']:.0f}"] = round(now)
+                    e.pop("trial", None)
+                    step = max(1.0, e["v"] - low)
+                    why += f" – {trial['v']:.0f} °C holdt ikke; tilbage til erfaringen {e['v']:.0f} °C"
+                else:
+                    step = 1.0
+                    e["v"], e["src"] = clamp(low + 1.0), "lært"
+                e["since"], e["held_s"] = round(now), 0.0
         elif ((nd := _num(hs.get("nodelta_since"))) is not None and now - nd >= NODELTA_S
               and (_num(hs.get("nodelta_raised")) or 0) < NODELTA_MAX_K):
             # Højst NODELTA_MAX_K i alt: hjælper et højere fremløb ikke, er det ikke fremløbet, der mangler (se _loop_watch)
@@ -1140,41 +1168,53 @@ class HydroControl:
                 step, why = 1.0, (f"gulvkredsen får næsten ingen varme (fordeler ind − retur {_k_txt(hs.get('nodelta_k') or 0)} °C i "
                                   f"{round((now - nd) / 60)} min.)")
                 nodelta_step = True
-        elif rooms and all(x["margen"] >= LOW_DOWN_MARGIN and x["tendens"] >= -0.02 for x in rooms):
-            status = "sænker"
-            if since >= LOW_DOWN_HOLD:
-                step, why = -1.0, f"alle rum mindst {LOW_DOWN_MARGIN:.1f} °C over gulvet og stabile"
-        bund = self._neutral_floor(hs)
+        else:
+            # Erfaringen samles: kun den tid, hvor det skrevne mål er erfaringens (eller prøvens), gulvet har haft tid til at
+            # vise det, og alle rum holder grænsen. Planens forvarmning, et værn eller opvarmningens loft tæller ikke
+            cur = trial or e
+            dt_ = min(max(0.0, now - float(hs.get("low_tick") or now)), 900.0)
+            own = not (hs.get("low_raise") or hs.get("guard") or (hs.get("appr") or {}).get("aktiv")) and abs(low - cur["v"]) < 0.5
+            settled = now - float(cur.get("since") or now) >= EXP_SETTLE_S
+            ok = bool(rooms) and all(x["margen"] + allow >= -EXP_UNDER_K for x in rooms)
+            if own and settled and ok:
+                cur["held_s"] = round(float(cur.get("held_s") or 0.0) + dt_)
+            if trial:
+                status = "prøver"
+                if float(trial.get("held_s") or 0.0) >= EXP_EVAL_S:
+                    e.update(v=float(trial["v"]), since=round(now), held_s=0.0, src="lært")
+                    e.pop("trial", None)
+                    status, why = "lært", f"{trial['v']:.0f} °C holdt rummene i {EXP_EVAL_S // 3600} timers drift – ny erfaring ved {_band_txt(bk)} ude"
+            elif float(e.get("held_s") or 0.0) >= EXP_TRY_AFTER_S:
+                nv = e["v"] - 1.0
+                failed = _num((e.get("fail") or {}).get(f"{nv:.0f}"))
+                if nv >= (bund if bund is not None else SOFT_FLOOR) - 0.05 and not (failed and now - failed < EXP_FAIL_BLOCK_S):
+                    e["trial"] = {"v": nv, "since": round(now), "held_s": 0.0}
+                    e["held_s"] = 0.0
+                    step = nv - low
+                    status = "prøver"
+                    why = f"erfaringen {e['v']:.0f} °C har holdt rummene i {EXP_TRY_AFTER_S // 3600} timers drift – prøver {nv:.0f} °C"
+        hs["low_tick"] = now
         if bund is not None and low + step < bund - 0.05:
             # Under gulvenes neutrale retur + løftet køler vandet gulvene i stedet for at varme dem: målet løftes straks dertil
             step, status = bund - low, "hæver"
             why = f"under bunden {_k_txt(bund)} °C ({self._floor_source(hs)}) – lavere køler vandet gulvene"
-        new = min(max(low + step, SOFT_FLOOR, bund if bund is not None else SOFT_FLOOR), plan)
+        new_v = clamp(low + step)
         hs["low_step"] = 0.0
-        if step and new != low:
-            if step > 0 and new < low:
-                # Loftet er kommet under målet (ny kalibrering eller andet vejr i timen): målet følger loftet ned, selv om
-                # rummene beder om mere – loggen skal sige det, ikke ligne en hævning
+        if step and new_v != low:
+            if step > 0 and new_v < low:
                 why = f"loftet er sænket til {_k_txt(plan)} °C – målet følger med ({why})"
-            hs.update(low=new, low_t=now, low_why=why, low_hold_since=now, low_step=new - low)  # det nye mål skal holde 3 t, før det læres
-            if nodelta_step and new > low:
-                hs["nodelta_raised"] = (_num(hs.get("nodelta_raised")) or 0) + (new - low)
-            self._low_log(hs, now, new, plan, why)
+            hs.update(low=new_v, low_t=now, low_why=why, low_hold_since=now, low_step=new_v - low)
+            if nodelta_step and new_v > low:
+                hs["nodelta_raised"] = (_num(hs.get("nodelta_raised")) or 0) + (new_v - low)
+            self._low_log(hs, now, new_v, plan, why)
+        elif why and status == "lært":
+            hs["low_why"] = why
+            self._low_log(hs, now, low, plan, why)
         hs["low_status"] = status
         try:
-            self._who_tick(hs, now, status, rooms, cold, going, bool(long_), nodelta_step or (status == "hæver" and not cold and not going and not long_))
+            self._who_tick(hs, now, status, rooms, cold, [], bool(long_), nodelta_step)
         except Exception:  # noqa: BLE001 – bogføring må aldrig stoppe styringen
             _LOGGER.debug("Hvem bestemmer fremløbet: kunne ikke føres", exc_info=True)
-        if hs.get("low_raise") or hs.get("guard") or (hs.get("appr") or {}).get("aktiv"):
-            # Det skrevne mål er ikke søgningens (planens forvarmning, et værn eller opvarmningens loft): så er det ikke
-            # søgningens mål, der holder rummene, og det må ikke læres som laveste fungerende fremløb
-            hs["low_hold_since"] = now
-        # Lært: målet har holdt alle rum over gulvet i 3 timer uden at hæve – laveste fungerende fremløb i dette ude-bånd
-        if rooms and all(x["margen"] >= 0 for x in rooms) and now - (hs.get("low_hold_since") or now) >= LOW_LEARN_HOLD:
-            lr = hs.setdefault("low_learned", {})
-            if lr.get(bk) is None or hs["low"] < lr[bk] or now - hs.get("low_learned_t", 0) > 6 * 3600:
-                lr[bk] = hs["low"]
-                hs["low_learned_t"] = now
         return min(plan, hs["low"])
 
     def _who_tick(self, hs: dict[str, Any], now: float, status: str, rooms: list[dict[str, Any]], cold: list[dict[str, Any]],
@@ -1194,7 +1234,7 @@ class HydroControl:
         else:
             bind = (min(cold, key=lambda r: r["margen"]) if cold else going[0] if going else
                     min(rooms, key=lambda r: r["om_3t"]) if rooms else None)
-            who = "ingen (sænker)" if status == "sænker" else (bind["navn"] if bind else "ukendt")
+            who = bind["navn"] if bind else "ukendt"
             if (hs.get("appr") or {}).get("aktiv"):
                 rule = "opvarmning"
             elif hs.get("low_raise"):
@@ -1204,7 +1244,7 @@ class HydroControl:
             elif loop:
                 rule = "gulvkreds uden varme"
             else:
-                rule = {"hæver": "hæver", "loft": "ved loftet", "sænker": "sænker", "løfter": "lært laveste"}.get(status, "holder")
+                rule = {"hæver": "hæver", "loft": "ved loftet", "prøver": "prøver 1 °C mindre"}.get(status, "erfaring")
         day = dt_util.now().date().isoformat()
         w = hs.setdefault("who", {})
         d = w.setdefault(day, {"rum": {}, "regel": {}})
@@ -1252,9 +1292,11 @@ class HydroControl:
                 m = round(t - fl, 2)
                 x = {**x, "t": t, "gulv": fl, "margen": m, "om_3t": round(m + 3 * float(x.get("tendens") or 0.0), 2)}
             rooms.append(x)
-        cold = [x for x in rooms if x["margen"] < 0 and x["tendens"] < 0.05]
+        # Under grænsen nu og ikke på vej op (0.49.0): hæves først, når det har stået på i EXP_UP_AFTER_S
+        us = hs.get("under_since") or {}
+        cold = [x for x in rooms if x["navn"] in us]
         status = hs.get("low_status") or "start"
-        holds = {"hæver": LOW_URGENT_HOLD if (cold or hs.get("low_stops")) else LOW_UP_HOLD, "sænker": LOW_DOWN_HOLD, "løfter": 900}
+        holds = {"hæver": LOW_URGENT_HOLD if hs.get("low_stops") else EXP_UP_AFTER_S}
         nxt = (hs.get("low_t") or 0) + holds.get(status, 0)
         nxt_txt = dt_util.as_local(dt_util.utc_from_timestamp(nxt)).strftime("%H:%M") if status in holds and nxt > now else None
         bind = min(rooms, key=lambda x: x["om_3t"]) if rooms else None
@@ -1293,14 +1335,25 @@ class HydroControl:
         g = hs.get("guard") if not off else None
         if g and g.get("mål") is not None:
             eff = max(eff or 0, g["mål"])
+        # Erfaringen for udetemperaturens bånd (0.49.0)
+        bk = band(self._state_num(self._id(CONF_OUTDOOR))) or "?"
+        ex = (hs.get("exp") or {}).get(bk) or {}
+        tr = ex.get("trial") or None
+        held_h = round(float((tr or ex).get("held_s") or 0.0) / 3600, 1)
+        need_h = (EXP_EVAL_S if tr else EXP_TRY_AFTER_S) / 3600
+        exp_txt = (f"Prøver {f(tr['v'])} °C (erfaringen er {f(ex.get('v'))} °C ved {_band_txt(bk)} ude): holdt {held_h:.1f} af {need_h:.0f} timers drift"
+                   if tr else (f"Erfaringen ved {_band_txt(bk)} ude er {f(ex.get('v'))} °C"
+                               + (" (loftet – intet lært endnu)" if ex.get("src") == "loft" else "")
+                               + f": holdt {held_h:.1f} af {need_h:.0f} timers drift, før 1 °C mindre prøves") if ex else "")
         if off:
             when = dt_util.as_local(dt_util.utc_from_timestamp(start_at)).strftime("%H:%M") if start_at else None
-            text = (f"{s.name}: off. Næste start {'kl. ' + when if when else 'når planen varmer'} ved ca. {f(cap)} °C"
-                    f" (retur + {SOFT_OVER_RETURN_K:.0f} °C eller det sidst fundne mål{sk_txt}).")
+            text = (f"{s.name}: off. Næste start {'kl. ' + when if when else 'når planen varmer'} på erfaringen ca. {f(cap)} °C{sk_txt}.")
         elif status == "start":
-            text = f"Starter ved {f(low)} °C (retur + {SOFT_OVER_RETURN_K:.0f} °C{sk_txt}) – rummene vurderes ved næste planlægning."
-        elif status == "løfter":
-            text = f"Løfter blødt mod det lærte laveste fremløb (+2 °C pr. kvarter). Nu {f(low)} °C."
+            text = f"Starter på erfaringen {f(low)} °C{sk_txt} – målet holdes, og rummene vurderes over timer, ikke minutter."
+        elif status == "prøver":
+            text = f"{exp_txt}. Kommer et rum under grænsen i en time, går målet tilbage."
+        elif status == "lært":
+            text = f"{hs.get('low_why') or 'Ny erfaring'}."
         elif status == "loft":
             x = min(cold, key=lambda r: r["margen"]) if cold else bind
             why = (f"{x['navn']} er {abs(x['margen']):.1f} °C under gulvet og ikke på vej op ({x['tendens']:+.2f} °C/t)" if cold
@@ -1314,17 +1367,17 @@ class HydroControl:
                     f"målet var under varmepumpens laveste ydelse.")
         elif status == "hæver" and cold:
             x = min(cold, key=lambda r: r["margen"])
-            text = (f"Hæver til {f((low or 0) + 2)} °C{' kl. ' + nxt_txt if nxt_txt else ''} – {x['navn']} er {abs(x['margen']):.1f} °C "
-                    f"under gulvet og ikke på vej op ({x['tendens']:+.2f} °C/t).")
-        elif status == "hæver" and bind:
-            text = (f"Hæver til {f((low or 0) + 1)} °C{' kl. ' + nxt_txt if nxt_txt else ''}, hvis det fortsætter – {bind['navn']} er på vej "
-                    f"under gulvet (om 3 t ca. {bind['om_3t']:+.1f} °C).")
-        elif status == "sænker":
-            text = f"Sænker til {f((low or 0) - 1)} °C{' kl. ' + nxt_txt if nxt_txt else ''} – alle rum er mindst {LOW_DOWN_MARGIN:.1f} °C over gulvet og stabile."
+            t0 = _num(us.get(x["navn"]))
+            text = (f"Hæver til {f((low or 0) + 1)} °C{' kl. ' + nxt_txt if nxt_txt else ''}, hvis det står på – {x['navn']} er {abs(x['margen']):.1f} °C "
+                    f"under gulvet{f' (i {round((now - t0) / 60)} min.)' if t0 else ''} og ikke på vej op ({x['tendens']:+.2f} °C/t).")
+        elif cold:
+            x = min(cold, key=lambda r: r["margen"])
+            text = (f"Holder {f(low)} °C – {x['navn']} er {abs(x['margen']):.1f} °C under gulvet; målet hæves først, når det har stået på i "
+                    f"{EXP_UP_AFTER_S // 60} min. (et bad eller en udluftning skal ikke styre fremløbet). {exp_txt}.")
         elif bind:
-            text = f"Holder {f(low)} °C – {bind['navn']} er tættest på gulvet ({bind['margen']:+.1f} °C, om 3 t ca. {bind['om_3t']:+.1f} °C)."
+            text = f"Holder {f(low)} °C – {bind['navn']} er tættest på gulvet ({bind['margen']:+.1f} °C). {exp_txt}."
         else:
-            text = f"Holder {f(low)} °C."
+            text = f"Holder {f(low)} °C. {exp_txt}."
         if k and not off:
             text = f"Forvarmer: {f(goal_full)} °C (søgningens {f(low)} °C + {k:.0f} °C) – ellers holder rummene ikke gennem næste blokering. " + text
         if ap_on:
@@ -1372,7 +1425,13 @@ class HydroControl:
             "sidste_korte": hs.get("short_last"), "mål_vp": lg, "mål_kl": when_txt,
             "næste_start": dt_util.as_local(dt_util.utc_from_timestamp(start_at)).strftime("%H:%M") if off and start_at else None,
             "rum": [{k: x.get(k) for k in ("navn", "t", "gulv", "margen", "tendens", "om_3t")} for x in rooms],
-            "lært": hs.get("low_learned") or {}, "log": (hs.get("low_log") or [])[-48:],
+            "lært": {b: e["v"] for b, e in (hs.get("exp") or {}).items() if e.get("src") == "lært"},
+            "erfaring": {b: {"v": e.get("v"), "kilde": e.get("src"), "holdt_timer": round(float(e.get("held_s") or 0.0) / 3600, 1),
+                             "prøve": ({"v": e["trial"]["v"], "holdt_timer": round(float(e["trial"].get("held_s") or 0.0) / 3600, 1)}
+                                       if e.get("trial") else None),
+                             "holdt_ikke": sorted((e.get("fail") or {}).keys()) or None}
+                         for b, e in (hs.get("exp") or {}).items()},
+            "log": (hs.get("low_log") or [])[-48:],
             "opvarmning": self._appr_view(s, hs, ap, goal_full if ap_on else None),
         }
 

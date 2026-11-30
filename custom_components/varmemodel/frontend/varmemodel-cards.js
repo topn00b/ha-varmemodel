@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.48.0';
+  const VERSION = '0.49.0';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -757,6 +757,15 @@
       const row = (k, v) => `<div>${k}</div><div class="n">${v}</div>`;
       let o = '<div class="grid">';
       o += row('El i går', `${V(h, y, 1, 'kWh')} <span class="mut sm">ude ${fmt(at(h, y).ude_snit)} °C</span>`);
+      { // i går mod planen og det normale for udetemperaturen (0.49.0)
+        const ya = at(h, y);
+        if (ya.normalt != null || ya.planlagt != null) {
+          const dv = ya.afvigelse_pct;
+          o += row('I går mod normalt', `${ya.planlagt != null ? `plan ${fmt(ya.planlagt, 1)} kWh el` : ''}${ya.planlagt != null && ya.normalt != null ? ' · ' : ''}`
+            + `${ya.normalt != null ? `normalt ved ${fmt(ya.ude_snit)} °C ude ${fmt(ya.normalt, 1)} kWh el` : ''}`
+            + `${dv != null ? ` <span class="${dv > 30 ? 'amber' : 'mut'} sm">(${dv > 0 ? '+' : ''}${fmt(dv, 0)} %)</span>` : ''}`);
+        }
+      }
       o += row('El pr. døgn, 7 døgn', V(h, s.e('el_week'), 1, 'kWh'));
       if (f.unit_temp) o += row('Temperatur ved indedelen', M(h, f.unit_temp, 1, '°C'));
       // rummene står i rum-kortet (samme tal) – ikke gentaget her
@@ -896,10 +905,43 @@
       + 'Ændringerne kommer fra tiltagskalenderen – skriv dem dér med klokkeslæt. En nat varierer en del, så se på flere nætter før en ny justering.');
     return o;
   }
+  // Rummenes varmekald på en luft-luft-kilde (0.49.0): så stor en del af kildens driftstid var hvert rum under gulvet + båndet
+  // – det, en telestat ville have kaldt – med rummodellens afkøling og vindens tillæg ved siden af (hvor slipper varmen ud?)
+  function callsBox(h, s) {
+    const a = at(h, s.e('el_week')); const op = a.kald || null;
+    if (!op) return '';
+    const od = op['døgn'] || []; const ou = (op.uge || {}).rum || {}; const nums = op.rum_tal || {};
+    if (!od.length || !Object.keys(ou).length) return '';
+    const today = new Date(); const iso = (d) => `${d.getFullYear()}-${hh(d.getMonth() + 1)}-${hh(d.getDate())}`;
+    const tIso = iso(today); const yIso = iso(new Date(today.getTime() - 864e5));
+    const dayOf = (k) => od.find((x) => x.dag === k) || null;
+    const pct = (d, nm) => (d && d.rum && d.rum[nm] != null ? `${fmt(d.rum[nm], 0)} %` : '–');
+    const cellS = 'display:inline-block;width:9px;height:14px;margin-right:2px;border-radius:2px;vertical-align:middle;';
+    const names = Object.keys(ou).sort((p, q) => ou[q] - ou[p]);
+    let o = `<div class="h2" style="margin-top:10px">${esc(s.name)}: rummenes varmekald</div>`
+      + `<div class="sm mut" style="margin-bottom:4px">Så stor en del af ${esc(s.name)}s driftstid var rummet under gulvet + ${fmt(op['bånd'], 1)} °C – det, en telestat ville have kaldt (seneste 7 døgn: ${fmt((op.uge || {}).timer, 0)} timers drift). Afkøling og vind er fra rummodellen: det rum, der falder hurtigst og mest i blæst, har mest at hente ved isolering og tætning.</div>`
+      + `<div class="wrap"><table><tr><th>Rum</th><th>7 døgn</th><th class="n">I går</th><th class="n">I dag</th><th class="n">Afkøling °C/t ved 20 K</th><th class="n">Vind % pr. m/s</th><th>${od.length} døgn, ældst først</th></tr>`;
+    for (const nm of names) {
+      const cells = od.map((d) => {
+        const v = d.rum ? d.rum[nm] : null;
+        const tip = `${String(d.dag).slice(8, 10)}/${String(d.dag).slice(5, 7)}: ${v == null ? 'ingen data' : fmt(v, 0) + ' %'} af ${fmt(d.timer, 1)} t`;
+        return v == null ? `<span style="${cellS}background:var(--divider-color)" title="${esc(tip)}"></span>`
+          : `<span style="${cellS}background:${BL};opacity:${(0.12 + (0.88 * v) / 100).toFixed(2)}" title="${esc(tip)}"></span>`;
+      }).join('');
+      const n = nums[nm] || {};
+      o += `<tr><td>${esc(nm)}</td><td style="white-space:nowrap"><span style="display:inline-block;width:90px;height:8px;border-radius:4px;background:var(--divider-color);vertical-align:middle;overflow:hidden">`
+        + `<span style="display:block;height:8px;width:${Math.max(0, Math.min(100, ou[nm]))}%;background:${BL};border-radius:4px"></span></span> ${fmt(ou[nm], 0)} %</td>`
+        + `<td class="n">${pct(dayOf(yIso), nm)}</td><td class="n">${pct(dayOf(tIso), nm)}</td>`
+        + `<td class="n">${n['afkøling_20k'] != null ? fmt(n['afkøling_20k'], 2) : '–'}</td><td class="n">${n.vind_pct_pr_ms != null ? fmt(n.vind_pct_pr_ms, 1) : '–'}</td>`
+        + `<td style="white-space:nowrap">${cells}</td></tr>`;
+    }
+    return o + '</table></div><div class="sm mut">Mørkere felt = under gulvet + båndet en større del af døgnets drift · hold musen over et felt for tallet.</div>';
+  }
   class TiltagCard extends Base {
     static getStubConfig() { return {}; }
     body(h, vm) {
       let o = vm.sources.filter((x) => x.kind === 'hydronic').map((s) => loopBox(h, s)).join('');
+      o += vm.sources.filter((x) => x.kind !== 'hydronic').map((s) => callsBox(h, s)).join('');
       o += '<div class="h2">Hvor taber rummene varmen hurtigst?</div><div class="wrap"><table><tr><th>Rum</th><th class="n">Falder °C/t ved 20 K</th><th class="n">Tidskonstant</th><th class="n">Brat afkøling pr. døgn</th><th class="n">Udluftninger</th><th>Varmekilde</th></tr>';
       const rows = vm.rooms.map((r) => ({ r, a: at(h, r.model), v: sv(h, r.model) })).filter((x) => x.v !== null).sort((x, y) => y.v - x.v);
       for (const x of rows) {
@@ -1249,6 +1291,14 @@
         const har = x.har == null ? (x.mangler || 'mangler data')
           : x.enhed === '% af timerne' ? `vejrdata i ${x.har} % af timerne (kræver over ${x.af} %)` : `${x.har} af ${x.af} ${x.enhed}`;
         w.push(['ℹ️', `Mangler: ${navn}${x.rum ? ` (${x.rum} rum)` : ''} – ${har}${x.ventes ? ` – ventes ${when(x.ventes)}` : ''}`]);
+      }
+      // Luft-luft brugte mere end normalt for udetemperaturen i går (0.49.0): planens tal står ved siden af
+      for (const s of vm.sources.filter((x) => x.kind !== 'hydronic')) {
+        const ya = at(h, s.e('el_yesterday'));
+        if (ya.afvigelse_pct != null && ya.afvigelse_pct > 30) {
+          w.push(['⚠️', `${s.name} brugte ${fmt(sv(h, s.e('el_yesterday')), 1)} kWh el i går – normalt ved ${fmt(ya.ude_snit)} °C ude er ${fmt(ya.normalt, 1)} (+${fmt(ya.afvigelse_pct, 0)} %)`
+            + (ya.planlagt != null ? `. Planen lagde ${fmt(ya.planlagt, 1)} kWh el.` : '.')]);
+        }
       }
       const lc = sa.seneste_kalibrering ? Date.parse(sa.seneste_kalibrering) : 0;
       if (!lc || now - lc > 26 * 3600e3) w.push(['❗', 'Varmemodel er ikke kalibreret i 26 timer']);

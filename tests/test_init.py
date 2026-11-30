@@ -815,7 +815,8 @@ async def test_flow_mode_follows_priority(ha: HomeAssistant) -> None:
 
 @pytest.mark.parametrize("expected_lingering_timers", [True])
 async def test_search_writes_low_flow_before_switching_on(ha: HomeAssistant) -> None:
-    """Søger kilden det laveste fremløb, skrives det lave mål FØR varmepumpen tændes (ellers kører den minutter mod et gammelt mål)."""
+    """Under »fremløb efter erfaring« skrives erfaringens mål FØR varmepumpen tændes (ellers kører den minutter mod et gammelt
+    mål). Uden erfaring for udetemperaturen er det loftet (0.49.0)."""
     now = time.time()
     h0 = int(now // 3600 * 3600)
     loc = dt_util.get_default_time_zone()
@@ -842,7 +843,7 @@ async def test_search_writes_low_flow_before_switching_on(ha: HomeAssistant) -> 
     c.commands[s.sid] = {"flow": 35}
     order.clear()
     await c._hydro_apply(s, True, False, [{"flow": 35.0, "blocked": False}])
-    assert order[:2] == [("flow", 24.0), ("mode", "heat")]  # retur 21,5 + 3 → 24 (afrundet til lige), før tænding
+    assert order[:2] == [("flow", 35.0), ("mode", "heat")]  # intet lært endnu: loftet, før tænding
     # komfort: intet lavt mål før tænding – planens fremløb skrives, når varmepumpen står i varme
     ha.states.async_set("climate.vp", "off", {})
     c.flow_mode = lambda _s: "plan"
@@ -850,6 +851,11 @@ async def test_search_writes_low_flow_before_switching_on(ha: HomeAssistant) -> 
     c.air[f"hydro:{s.sid}"]["flips"] = 0
     await c._hydro_apply(s, True, False, [{"flow": 35.0, "blocked": False}])
     assert order[0] == ("mode", "heat")
+
+
+def _exp(hs: dict, v: float, bk: str = "-5", held_s: float = 0.0) -> None:
+    """Lært erfaring for fremløbet i et udebånd (0.49.0) – så en test kan starte, hvor den gamle søgning startede."""
+    hs.setdefault("exp", {})[bk] = {"v": v, "since": round(time.time()) - 86400, "held_s": held_s, "src": "lært"}
 
 
 async def _lv_entry(ha: HomeAssistant, extra_house: dict | None = None, extra_source: dict | None = None):
@@ -960,34 +966,68 @@ async def test_live_block_entity(ha: HomeAssistant) -> None:
     assert c.live_blocked() is True
 
 
-async def test_low_flow_search_rules(ha: HomeAssistant) -> None:
-    """Søg laveste fremløb: start ved retur + 4, hold, +1 K/t på vej under gulvet, +2 K/30 min. under gulvet,
-    −1 K hver 2. time med god margen – aldrig over planens fremløb."""
+async def test_flow_follows_experience(ha: HomeAssistant) -> None:
+    """Fremløbet efter erfaring (0.49.0): starten er erfaringen for udebåndet (uden erfaring loftet), og målet holdes. Et rum
+    under grænsen i en time hæver målet og erfaringen 1 °C – et bad eller en udluftning gør ikke. Har erfaringen holdt rummene
+    i 6 timers drift (efter 3 timers ventetid), prøves 1 °C mindre; holder prøven i 3 timer, er den den nye erfaring, ellers
+    tilbage, og værdien prøves ikke igen i 3 døgn. Aldrig over loftet."""
+    from custom_components.varmemodel.const import EXP_EVAL_S, EXP_SETTLE_S, EXP_TRY_AFTER_S, EXP_UP_AFTER_S
+
     c, s = await _lv_entry(ha)
     c.flow_mode = lambda _s: "lavest"  # økonomi/balance med rum at søge efter
     hs = c.air.setdefault(f"hydro:{s.sid}", {})
-    rooms: list = []
+    rooms = [{"navn": "Gang", "margen": 0.3, "tendens": 0.0, "om_3t": 0.3}]
     c._low_rooms_sync = lambda _s: [dict(x) for x in rooms]  # noqa: SLF001
-    assert await c._low_flow(s, hs, 35.0) == 24.0  # retur 21,5 + 3 → 24 (afrundet)
-    rooms[:] = [{"navn": "Gang", "margen": 0.2, "tendens": 0.0, "om_3t": 0.2}]
-    assert await c._low_flow(s, hs, 35.0) == 24.0 and hs["low_status"] == "holder"
-    rooms[:] = [{"navn": "Gang", "margen": 0.2, "tendens": -0.05, "om_3t": 0.05}]
-    assert await c._low_flow(s, hs, 35.0) == 24.0 and hs["low_status"] == "hæver"  # venter en time
-    hs["low"] = 26.0
-    hs["low_t"] -= 3600
-    assert await c._low_flow(s, hs, 35.0) == 27.0 and "Gang" in hs["low_why"]
-    rooms[:] = [{"navn": "Gang", "margen": -0.2, "tendens": 0.0, "om_3t": -0.2}]
-    hs["low_t"] -= 1800
-    assert await c._low_flow(s, hs, 35.0) == 29.0  # under gulvet og ikke på vej op: +2
-    rooms[:] = [{"navn": "Gang", "margen": -0.1, "tendens": 0.08, "om_3t": 0.14}]
-    hs["low_t"] -= 1800
-    assert await c._low_flow(s, hs, 35.0) == 29.0  # på vej op: hold
-    rooms[:] = [{"navn": "Gang", "margen": 0.6, "tendens": 0.0, "om_3t": 0.6}, {"navn": "Stue", "margen": 0.9, "tendens": 0.01, "om_3t": 0.93}]
-    hs["low_t"] -= 7200
-    assert await c._low_flow(s, hs, 35.0) == 28.0 and hs["low_status"] == "sænker"
-    assert await c._low_flow(s, hs, 27.0) == 27.0  # aldrig over planens fremløb
+    # uden erfaring: loftet
+    assert await c._low_flow(s, hs, 35.0) == 35.0 and hs["low_status"] == "start" and "loftet" in hs["low_why"]  # noqa: SLF001
+    e = hs["exp"]["-5"]
+    assert e["v"] == 35.0 and e["src"] == "loft"
+    # målet holdes, og erfaringen samles først, når gulvet har haft tid til at vise den
+    hs["low_tick"] = time.time() - 600
+    assert await c._low_flow(s, hs, 35.0) == 35.0 and e["held_s"] == 0  # noqa: SLF001
+    e["since"] -= EXP_SETTLE_S + 5  # tiderne gemmes i hele sekunder
+    hs["low_tick"] = time.time() - 600
+    assert await c._low_flow(s, hs, 35.0) == 35.0 and 590 <= e["held_s"] <= 610 and hs["low_status"] == "holder"  # noqa: SLF001
+    # et bad eller en udluftning (under grænsen, men under en time) hæver ikke – og flytter ikke målet
+    rooms[:] = [{"navn": "Bad", "margen": -0.4, "tendens": -0.9, "om_3t": -3.1}]
+    hs["low_t"] -= 4 * 3600
+    assert await c._low_flow(s, hs, 35.0) == 35.0 and hs["low_status"] == "holder"  # noqa: SLF001
+    assert "Bad" in c.flow_search(s)["tekst"] and "60 min." in c.flow_search(s)["tekst"]
+    # 6 timers drift med alle rum over grænsen: 1 °C mindre prøves
+    rooms[:] = [{"navn": "Gang", "margen": 0.3, "tendens": 0.0, "om_3t": 0.3}]
+    e["held_s"] = EXP_TRY_AFTER_S
+    assert await c._low_flow(s, hs, 35.0) == 34.0 and hs["low_status"] == "prøver" and e["trial"]["v"] == 34.0  # noqa: SLF001
+    assert c.flow_search(s)["status"] == "prøver"
+    # prøven holder rummene i 3 timers drift (efter ventetiden): den nye erfaring
+    e["trial"]["since"] -= EXP_SETTLE_S + 5
+    e["trial"]["held_s"] = EXP_EVAL_S - 100
+    hs["low_tick"] = time.time() - 600
+    assert await c._low_flow(s, hs, 35.0) == 34.0 and hs["low_status"] == "lært" and e["v"] == 34.0 and "trial" not in e  # noqa: SLF001
+    # næste prøve (33) holder ikke: et rum under grænsen i en time → tilbage til 34, og 33 prøves ikke igen foreløbig
+    e["held_s"] = EXP_TRY_AFTER_S
+    assert await c._low_flow(s, hs, 35.0) == 33.0 and e["trial"]["v"] == 33.0  # noqa: SLF001
+    rooms[:] = [{"navn": "Stue", "margen": -0.3, "tendens": -0.05, "om_3t": -0.45}]
+    await c._low_flow(s, hs, 35.0)  # noqa: SLF001 – under grænsen: tiden begynder
+    hs["under_since"]["Stue"] -= EXP_UP_AFTER_S + 5
+    hs["low_t"] -= EXP_UP_AFTER_S
+    assert await c._low_flow(s, hs, 35.0) == 34.0 and "33 °C holdt ikke" in hs["low_why"] and e["v"] == 34.0  # noqa: SLF001
+    assert "33" in e["fail"] and "trial" not in e
+    rooms[:] = [{"navn": "Gang", "margen": 0.3, "tendens": 0.0, "om_3t": 0.3}]
+    e["held_s"] = EXP_TRY_AFTER_S
+    assert await c._low_flow(s, hs, 35.0) == 34.0 and "trial" not in e  # noqa: SLF001 – 33 prøves ikke igen i 3 døgn
+    # et rum under grænsen i en time uden prøve: målet og erfaringen 1 °C op – aldrig over loftet
+    rooms[:] = [{"navn": "Stue", "margen": -0.3, "tendens": 0.0, "om_3t": -0.3}]
+    await c._low_flow(s, hs, 35.0)  # noqa: SLF001
+    hs["under_since"]["Stue"] -= EXP_UP_AFTER_S + 5
+    hs["low_t"] -= EXP_UP_AFTER_S
+    assert await c._low_flow(s, hs, 35.0) == 35.0 and e["v"] == 35.0  # noqa: SLF001
+    hs["under_since"]["Stue"] -= EXP_UP_AFTER_S + 5
+    hs["low_t"] -= EXP_UP_AFTER_S
+    assert await c._low_flow(s, hs, 35.0) == 35.0 and e["v"] == 35.0  # noqa: SLF001 – loftet
     v = c.flow_search(s)
-    assert v["mål"] == 28.0 and v["status"] == "sænker" and v["log"]
+    assert v["erfaring"]["-5"]["v"] == 35.0 and v["erfaring"]["-5"]["holdt_ikke"] == ["33"] and v["log"]
+    # næste start begynder på erfaringen
+    assert await c._low_flow(s, hs, 35.0, pre_start=True) == 35.0 and hs["low_status"] == "start"  # noqa: SLF001
 
 
 async def test_neutral_return_sets_the_floor_of_the_search(ha: HomeAssistant) -> None:
@@ -1014,8 +1054,9 @@ async def test_neutral_return_sets_the_floor_of_the_search(ha: HomeAssistant) ->
     assert c._ret_start(s, hs) == 22.8  # noqa: SLF001
     rooms: list = []
     c._low_rooms_sync = lambda _s: [dict(x) for x in rooms]  # noqa: SLF001
-    assert await c._low_flow(s, hs, 35.0) == 26.0
-    # Alle rum har god margen: søgningen sænker – men aldrig under bunden
+    _exp(hs, 24.0)
+    assert await c._low_flow(s, hs, 35.0) == 26.0  # erfaringen 24 °C ligger under bunden (22,8 + 3): starter ved bunden
+    # Alle rum har god margen: målet holdes – og går aldrig under bunden
     rooms[:] = [{"navn": "Gang", "margen": 0.9, "tendens": 0.0, "om_3t": 0.9}]
     hs["low_t"] -= 7200
     assert await c._low_flow(s, hs, 35.0) == 26.0
@@ -1072,6 +1113,7 @@ async def test_no_heat_to_floor_loop_raises_the_target(ha: HomeAssistant) -> Non
     c.flow_mode = lambda _s: "lavest"  # økonomi/balance med rum at søge efter
     hs = c.air.setdefault(f"hydro:{s.sid}", {})
     c._low_rooms_sync = lambda _s: [{"navn": "Gang", "margen": 0.3, "tendens": 0.0, "om_3t": 0.3}]  # noqa: SLF001
+    _exp(hs, 24.0)
     assert await c._low_flow(s, hs, 35.0) == 24.0
     t0 = time.time() + 1300  # kompressoren har kørt længe nok (opstarten er forbi)
     c._neutral_sample(s, hs, t0)  # noqa: SLF001
@@ -1167,14 +1209,19 @@ def test_calm_ladder_drops_untested_high_step() -> None:
 
 
 async def test_low_cap_order(ha: HomeAssistant) -> None:
-    """Planens fremløb under »søg laveste«: målet nu → lært for udetemperaturen → sidste mål → retur + 3."""
+    """Planens fremløb under »fremløb efter erfaring« (0.49.0): målet nu → erfaringen (eller prøven) for udetemperaturen →
+    loftet → sidste mål → retur + 3."""
     c, s = await _lv_entry(ha)
     hs: dict = {}
     assert c._low_cap(s, hs, 1.0) == 24.0  # retur 21,5 + 3 → 24 (afrundet)
     hs["low_last"] = 27.0
     assert c._low_cap(s, hs, 1.0) == 27.0
-    hs["low_learned"] = {"0": 26.0}
-    assert c._low_cap(s, hs, 1.0) == 26.0
+    hs["low_loft"] = 34.0
+    assert c._low_cap(s, hs, 1.0) == 34.0  # intet lært: næste start begynder på loftet
+    _exp(hs, 31.0, "0")
+    assert c._low_cap(s, hs, 1.0) == 31.0
+    hs["exp"]["0"]["trial"] = {"v": 30.0, "since": round(time.time()), "held_s": 0.0}
+    assert c._low_cap(s, hs, 1.0) == 30.0
     hs["low"] = 29.0
     assert c._low_cap(s, hs, 1.0) == 29.0
     from custom_components.varmemodel.coordinator import _dk_txt
@@ -1278,7 +1325,8 @@ async def test_low_flow_short_run_learns_lift_not_search(ha: HomeAssistant) -> N
     c._low_rooms_sync = lambda _s: [{"navn": "Gang", "margen": 0.2, "tendens": 0.0, "om_3t": 0.2}]  # noqa: SLF001
     stops: list = []
     c._comp_stops_sync = lambda _s, _since: [dict(x) for x in stops]  # noqa: SLF001
-    assert await c._low_flow(s, hs, 35.0) == 24.0  # retur 21,5 + 3 = 24,5 → 24
+    _exp(hs, 24.0)
+    assert await c._low_flow(s, hs, 35.0) == 24.0  # erfaringen
     now = time.time()
     c.air[f"flow:{s.sid}"] = {"hist": [[now - 600, 26.0], [now - 30, 29.0]]}  # 26 ved stoppet, 29 skrevet bagefter
     stops[:] = [{"t": now - 60, "run": 280.0, "ret0": 21.5, "df": None}]
@@ -1298,10 +1346,10 @@ async def test_low_flow_short_run_learns_lift_not_search(ha: HomeAssistant) -> N
     assert await c._low_flow(s, hs, 35.0) == 24.0 and hs["low_status"] == "hæver" and hs["low_stops"] == 1
     hs["low_t"] -= 1800
     assert await c._low_flow(s, hs, 35.0) == 25.0 and "længere drift" in hs["low_why"]
-    # Ny start: søgningen starter ved retur + 3; løftet nævnes (det lægges på det, der skrives)
+    # Ny start: på erfaringen, som stoppet efter længere drift har hævet til 25 °C (0.49.0); løftet nævnes
     stops[:] = []
     hs.update(start_t=time.time() - 1500, start_short=0, start_ok=False, short_seen=hs["short_seen"] - 3600)  # den korte kørsel lå før denne start
-    assert await c._low_flow(s, hs, 35.0, pre_start=True) == 24.0 and "opstartsløft retur + 5.5 °C" in hs["low_why"]
+    assert await c._low_flow(s, hs, 35.0, pre_start=True) == 25.0 and "opstartsløft retur + 5.5 °C" in hs["low_why"]
     hs["comp_since"] = time.time() - 1300  # kørt 21 min. siden starten uden kort kørsel
     await c._low_flow(s, hs, 35.0)
     assert hs["start_k"] == 5.25 and hs["start_ok"] is True
@@ -1825,27 +1873,29 @@ def test_day_health_counts_starts_short_runs_and_defrosts() -> None:
 
 
 async def test_low_flow_learns_only_when_its_own_target_is_written(ha: HomeAssistant) -> None:
-    """Laveste fungerende fremløb læres kun, når søgningens eget mål er det, der står i varmepumpen – ikke mens planens
-    forvarmning eller et værn (opstart/stopværn) holder det skrevne mål højere."""
+    """Erfaringen samles kun, når erfaringens eget mål er det, der står i varmepumpen – ikke mens planens forvarmning eller
+    et værn (opstart/stopværn) holder det skrevne mål højere (0.49.0)."""
     c, s = await _lv_entry(ha)
     c.flow_mode = lambda _s: "lavest"  # økonomi/balance med rum at søge efter
     hs = c.air.setdefault(f"hydro:{s.sid}", {})
     rooms = [{"navn": "Gang", "margen": 0.3, "tendens": 0.0, "om_3t": 0.3}]
     c._low_rooms_sync = lambda _s: [dict(x) for x in rooms]  # noqa: SLF001
+    _exp(hs, 24.0)
     assert await c._low_flow(s, hs, 35.0) == 24.0
-    hs["low_hold_since"] -= 4 * 3600
+    e = hs["exp"]["-5"]
+    hs["low_tick"] = time.time() - 600
     hs["low_raise"] = 11.0  # planen forvarmer: det skrevne mål er 35, ikke 24
     await c._low_flow(s, hs, 35.0)
-    assert not hs.get("low_learned") and time.time() - hs["low_hold_since"] < 5
+    assert e["held_s"] == 0
     hs["low_raise"] = 0.0
     hs["guard"] = {"mål": 27.0, "grund": "stopværn"}
-    hs["low_hold_since"] -= 4 * 3600
+    hs["low_tick"] = time.time() - 600
     await c._low_flow(s, hs, 35.0)
-    assert not hs.get("low_learned")
+    assert e["held_s"] == 0
     hs["guard"] = None
-    hs["low_hold_since"] -= 4 * 3600
+    hs["low_tick"] = time.time() - 600
     await c._low_flow(s, hs, 35.0)
-    assert list((hs.get("low_learned") or {}).values()) == [24.0]
+    assert 590 <= e["held_s"] <= 610
 
 
 def test_partial_hour_patterns() -> None:
@@ -1946,6 +1996,7 @@ async def test_false_short_run_is_undone(ha: HomeAssistant) -> None:
     c._low_rooms_sync = lambda _s: [{"navn": "Gang", "margen": 0.2, "tendens": 0.0, "om_3t": 0.2}]  # noqa: SLF001
     stops: list = []
     c._comp_stops_sync = lambda _s, _since: [dict(x) for x in stops]  # noqa: SLF001
+    _exp(hs, 24.0)
     assert await c._low_flow(s, hs, 35.0) == 24.0
     now = time.time()
     hs.update(start_t=now - 7200, start_k=4.85, start_ok=True)
@@ -2521,24 +2572,24 @@ async def test_low_flow_at_the_ceiling_says_so(ha: HomeAssistant) -> None:
     rooms = [{"navn": "Stue", "t": 19.8, "gulv": 20.0, "margen": -0.2, "tendens": 0.0, "om_3t": -0.2}]
     c._low_rooms_sync = lambda _s: [dict(x) for x in rooms]  # noqa: SLF001
     await c._low_flow(s, hs, 35.0)  # noqa: SLF001 – start
-    # Under loftet: hævningen loves som før
-    hs.update(low=30.0, low_loft=34.4, low_t=time.time() - 60)
+    # Under loftet: hævningen loves, når rummet har været under grænsen i en time (0.49.0: +1 °C ad gangen)
+    hs.update(low=30.0, low_loft=34.4, low_t=time.time() - 60, under_since={"Stue": round(time.time()) - 3700})
     assert await c._low_flow(s, hs, 34.4) == 30.0  # noqa: SLF001
     v = c.flow_search(s)
-    assert v["status"] == "hæver" and v["tekst"].startswith("Hæver til 32 °C") and v["næste_ændring"]
+    assert v["status"] == "hæver" and v["tekst"].startswith("Hæver til 31 °C") and v["næste_ændring"]
     # Loftet er kommet under målet (ny kalibrering): målet følger med ned, og loggen siger det
     hs.update(low=34.8, low_t=time.time() - 3600)
     assert await c._low_flow(s, hs, 34.4) == 34.4  # noqa: SLF001
-    assert hs["low"] == 34.4 and hs["low_why"].startswith("loftet er sænket til 34.4 °C – målet følger med (Stue er 0.2 °C under")
+    assert hs["low"] == 34.4 and hs["low_why"].startswith("loftet er sænket til 34.4 °C – målet følger med (Stue har været under grænsen")
     assert hs["low_log"][-1][1:3] == [34.4, 34.4]
     v = c.flow_search(s)
     assert v["status"] == "loft" and v["næste_ændring"] is None
     assert v["tekst"].startswith("Holder loftet 34 °C – Stue er 0,2 °C under gulvet og ikke på vej op") and "Hæver" not in v["tekst"]
-    # På vej under gulvet (ikke under endnu) ved loftet: samme besked med rummets tendens
+    # På vej under gulvet (ikke under endnu): målet holdes – fremløbet styres af timer, ikke af en tendens (0.49.0)
     rooms[:] = [{"navn": "Stue", "t": 20.05, "gulv": 20.0, "margen": 0.05, "tendens": -0.03, "om_3t": -0.04}]
     assert await c._low_flow(s, hs, 34.4) == 34.4  # noqa: SLF001
     v = c.flow_search(s)
-    assert v["status"] == "loft" and "Stue er på vej under gulvet" in v["tekst"]
+    assert v["status"] == "holder" and "Stue er tættest på gulvet" in v["tekst"]
     # Rummene er tilfredse: almindelig »holder«
     rooms[:] = [{"navn": "Stue", "t": 20.3, "gulv": 20.0, "margen": 0.3, "tendens": 0.0, "om_3t": 0.3}]
     await c._low_flow(s, hs, 34.4)  # noqa: SLF001
@@ -2573,6 +2624,7 @@ async def test_priority_reaches_the_plan_and_preheats_above_the_ceiling(ha: Home
 
     c, s = await _lv_entry(ha)
     c.flow_mode = lambda _s: "lavest"  # økonomi/balance med rum at søge efter
+    _exp(c.air.setdefault(f"hydro:{s.sid}", {}), 24.0)  # lært erfaring ved −5…0 °C ude (0.49.0)
     c.settings[f"{s.sid}.flow_control"] = True
     writes: list = []
     ha.services.async_register("climate", "set_temperature", lambda call: writes.append(call.data["temperature"]))
@@ -2595,7 +2647,7 @@ async def test_priority_reaches_the_plan_and_preheats_above_the_ceiling(ha: Home
         await c.async_replan()
         hs = c.air[f"hydro:{s.sid}"]
         k = calls[-1]
-        # uden kalibrering: lært fremløb 34 − 0,6·ude (−2 °C) = 35,2 = loftet; søgningen starter ved retur + 3 = 24 °C
+        # uden kalibrering: lært fremløb 34 − 0,6·ude (−2 °C) = 35,2 = loftet; erfaringen ved −5…0 °C ude er 24 °C
         assert hs["low_loft"] == 35.2 and k["priority"] == "balance" and k["flow_raise_free"] == math.ceil(35.2 - 24)
         # højst det fremløb, varmepumpens største effekt giver gennem gulvet: 20,5 + 6 kW ÷ 0,25 kW/K = 44,5 °C
         assert hs["low_top"] == 44.5 and k["flow_raise_max"] == math.ceil(44.5 - 24)
@@ -3906,3 +3958,70 @@ async def test_waiting_tells_what_is_missing_and_when(ha: HomeAssistant) -> None
     sun = next(x for x in w if x["tal"] == "sun")
     assert sun["har"] == 38 and sun["rum"] == 1 and now + 176 * 3600 <= sun["ventes_ts"] < now + 176 * 3600 + 86400
     assert all(x["tal"] != "heat_loss" for x in w)
+
+
+async def test_air_ladder_uses_the_economy_limit(ha: HomeAssistant) -> None:
+    """0.49.0: på økonomi måler stigen rummene mod samme grænse som planen (gulvet minus kildens økonomi-tal) – den går ikke
+    op for et rum, der er 0,4 °C under gulvet, når det må gå 2,0 °C under. Uden grænsen går den op som før."""
+    from types import SimpleNamespace
+
+    from custom_components.varmemodel.air_control import UP_EVERY
+    from custom_components.varmemodel.planner import PlanRoom
+
+    c, s, air = await _air_ref_entry(ha)
+    c.settings[f"{air}.air_priority"] = "economy"
+    p = SimpleNamespace(hours=[{"blocked": False, "t_out": 2.0, "el_kw": None} for _ in range(6)], rooms={"Loft": [19.0] * 6})
+    cold = [PlanRoom("Loft", 19.1, 19.5, 0.7, 0.0, 0.02, margin=0.3, t_max=22.5)]
+    t = time.time()
+    c._air_step(s, "climate.ll", p, cold, True, False, t)  # noqa: SLF001 – start
+    c.air[air].update(rung="Mid +-1.5", changed=t)
+    d = c._air_step(s, "climate.ll", p, cold, True, False, t + UP_EVERY, eco=2.0)  # noqa: SLF001
+    assert (d["fan_mode"], d["setpoint"]) == ("Mid", 19.5)  # 0,4 °C under gulvet er inden for økonomiens 2,0 °C
+    d = c._air_step(s, "climate.ll", p, cold, True, False, t + 2 * UP_EVERY)  # noqa: SLF001
+    assert (d["fan_mode"], d["setpoint"]) == ("High", 19.5)  # uden grænsen: op
+
+
+async def test_air_rooms_heat_calls_and_normal_use(ha: HomeAssistant) -> None:
+    """0.49.0: rummenes varmekald på luft-luft-kilden – så stor en del af kildens driftstid var hvert rum under gulvet +
+    båndet – med rummodellens afkøling og vind ved siden af; og gårsdagens el mod planen og det normale for udetemperaturen."""
+    from datetime import timedelta as _td
+    from unittest.mock import patch
+
+    from homeassistant.core import State
+
+    from custom_components.varmemodel import air_runtime
+    from custom_components.varmemodel.calibration import Hour
+
+    c, s, air = await _air_ref_entry(ha)
+    end = dt_util.utcnow().replace(minute=0, second=0, microsecond=0)
+    t0 = end - _td(hours=4)
+
+    def st(eid: str, v: str, t: Any) -> State:
+        x = State(eid, v)
+        x.last_changed = x.last_updated = t
+        return x
+
+    states = {"climate.ll": [st("climate.ll", "off", t0), st("climate.ll", "heat", t0 + _td(hours=1)), st("climate.ll", "off", t0 + _td(hours=3))],
+              # gulvet 19,5 + båndet: under det i den første af de to timers drift
+              "sensor.rum_2": [st("sensor.rum_2", "19.2", t0), st("sensor.rum_2", "21.0", t0 + _td(hours=2))]}
+    c.rooms["sensor.rum_2"] = {"value": 0.6, "extra": {"wind_k_per_ms": 0.03, "time_constant_h": 33}}
+    with patch.object(air_runtime.history, "get_significant_states", lambda *a, **k: states):
+        v = c._air_calls_sync(s)  # noqa: SLF001
+    assert v["uge"]["rum"] == {"Loft": 50} and v["uge"]["timer"] == 2.0 and "Reposen" not in v["rum_tal"]
+    assert v["rum_tal"]["Loft"] == {"afkøling_20k": 0.6, "tidskonstant_timer": 33.0, "vind_pct_pr_ms": 5.0}
+    # i går mod planen og det normale: 14 døgn med 0,3 kWh el pr. graddøgn; i går 9 kWh el ved 2 °C (normalt 5,4)
+    today = dt_util.now().date()
+    loc = dt_util.get_default_time_zone()
+    from datetime import datetime as _dt
+
+    hours = []
+    for i in range(1, 16):
+        d0 = _dt.combine(today - _td(days=i), _dt.min.time(), loc)
+        for hh_ in range(24):
+            ts = int((d0 + _td(hours=hh_)).timestamp())
+            hours.append(Hour(ts=ts, e=(9.0 if i == 1 else 0.3 * 18) / 24, t_out=2.0))
+    yday0 = int(_dt.combine(today - _td(days=1), _dt.min.time(), loc).timestamp())
+    c.plan_log[s.sid] = {str(yday0 + k * 3600): {"p": 0.25} for k in range(24)}
+    day_of = lambda ts: dt_util.as_local(dt_util.utc_from_timestamp(ts)).date().isoformat()  # noqa: E731
+    n = c._el_normal(s, hours, day_of, today)  # noqa: SLF001
+    assert n["planlagt"] == 6.0 and n["normalt"] == 5.4 and n["afvigelse_pct"] == 67 and n["normalt_af_døgn"] == 14

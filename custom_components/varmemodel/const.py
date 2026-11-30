@@ -163,6 +163,14 @@ LOW_DOWN_HOLD = 7200  # alle rum med god margen og stabile: −1 K højst hver a
 LOW_DOWN_MARGIN = 0.5  # °C over gulvet, alle rum skal have, før der sænkes
 LOW_RESERVE = 0.1  # °C over gulvet, rummet skal holde om 3 timer (målt tendens)
 LOW_LEARN_HOLD = 10800  # målet har holdt rummene i 3 timer uden at hæve: lært som laveste fungerende fremløb
+# Fremløbet efter erfaring (0.49.0, brugeren 30/11-2026): gulvet viser en ændring efter ca. 3 timer, så målet flyttes ikke frem
+# og tilbage inden for en kørsel. Det starter på erfaringen for udetemperaturen og prøver stille og roligt 1 °C mindre
+EXP_SETTLE_S = 3 * 3600  # så længe efter en ændring, før rummene siger noget om det nye mål
+EXP_TRY_AFTER_S = 6 * 3600  # så mange timers drift skal erfaringen have holdt rummene, før 1 °C mindre prøves
+EXP_EVAL_S = 3 * 3600  # så mange timers drift skal en prøve holde rummene (efter EXP_SETTLE_S), før den er den nye erfaring
+EXP_FAIL_BLOCK_S = 3 * 86400  # en værdi, der ikke holdt, prøves først igen efter så længe
+EXP_UP_AFTER_S = 3600  # et rum under grænsen så længe og ikke på vej op: målet og erfaringen 1 °C op – højst én gang i timen
+EXP_UNDER_K = 0.1  # under grænsen = mere end så meget under (følernes opløsning); et bad eller en udluftning når sjældent en time
 # Startløft: nogle varmepumper kører lavt flow de første minutter efter kompressorstart (fx fast flow-tilstand), så
 # fremløbet skyder over målet + varmepumpens egen margen, og kompressoren stopper efter få minutter. Løftet over returen,
 # som starten skal have, læres af de korte kørsler (målet − returen ved kompressorstart + 1 K)

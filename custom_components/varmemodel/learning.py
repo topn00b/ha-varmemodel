@@ -284,6 +284,11 @@ class Learning:
                 }
             else:
                 s.daily = {"yesterday": daily_el(hours, day_of, yday), "week": daily_el(hours, day_of, week)}
+                if s.daily["yesterday"]:
+                    try:
+                        s.daily["yesterday"].update(self._el_normal(s, hours, day_of, today))
+                    except Exception:  # noqa: BLE001 – en visning må aldrig vælte kalibreringen
+                        _LOGGER.debug("%s: normalt forbrug kunne ikke regnes", s.name, exc_info=True)
             for key in fits:
                 self._accept(s, key, fits[key], now)
                 if s.accepted.get(key, {}).get("guard") not in (None, "ok", "ny", "beholdt (ingen ny værdi)"):
@@ -355,6 +360,26 @@ class Learning:
         self._sw_cal = getattr(self, "_sw", "")  # tallene er nu regnet med denne udgave
         await self._save()
         self._notify()
+
+    def _el_normal(self, s: SourceState, hours: list[Hour], day_of: Any, today: Any) -> dict[str, Any]:
+        """I går mod normalt for en luft-luft-kilde (0.49.0, brugeren 30/11-2026: »[luft-luft-varmepumpen] bruger mere strøm end normalt – det
+        skal vi være i kontrol med«): planens el for døgnet (planloggen) og det normale for udetemperaturen – medianen af kWh el
+        pr. graddøgn (20 °C − ude) for de 14 døgn før, gange gårsdagens graddøgn."""
+        yday = (today - timedelta(days=1)).isoformat()
+        y = daily_el(hours, day_of, [yday]) or {}
+        pl = self.plan_log.get(s.sid) or {}
+        planned = sum(float(v.get("p") or 0.0) for k, v in pl.items() if day_of(int(k)) == yday)
+        ratios = []
+        for i in range(2, 16):
+            d = daily_el(hours, day_of, [(today - timedelta(days=i)).isoformat()])
+            if d and d.get("hours", 0) >= 20 and d.get("t_out_mean") is not None and 20 - d["t_out_mean"] > 2:
+                ratios.append(d["el_kwh"] / (20 - d["t_out_mean"]))
+        out: dict[str, Any] = {"planlagt": round(planned, 1) if pl else None}
+        if len(ratios) >= 5 and y.get("t_out_mean") is not None and y.get("el_kwh") is not None:
+            normal = sorted(ratios)[len(ratios) // 2] * max(0.0, 20 - y["t_out_mean"])
+            out.update(normalt=round(normal, 1), normalt_af_døgn=len(ratios),
+                       afvigelse_pct=round(100 * (y["el_kwh"] - normal) / normal) if normal > 0.5 else None)
+        return out
 
     def _next_calibration(self, t: float) -> float:
         """Den første natlige kalibrering på eller efter ``t`` (lokal tid)."""
