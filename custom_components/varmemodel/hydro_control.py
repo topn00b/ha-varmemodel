@@ -1129,12 +1129,12 @@ class HydroControl:
               and (cs := hs.get("comp_since")) and cs >= hs["start_t"] - 60 and now - cs >= START_PHASE_S):
             k = hs["start_k"] = round(max(SOFT_OVER_RETURN_K, k - START_K_DECAY), 2)
             hs["start_ok"] = True
-        # Rummene mod grænsen (gulvet – på økonomi minus det, rummene må gå under). Et rum tæller først som for koldt, når det
-        # har været under i EXP_UP_AFTER_S uden at være på vej op
-        allow = self.economy_for(s)
+        # Rummene mod gulvet: der varmes nu, og mens der må varmes, er grænsen gulvet på alle prioriteter (0.49.2 – økonomiens
+        # tal gælder kun i røde timer). Et rum tæller først som for koldt, når det har været under i EXP_UP_AFTER_S uden at være
+        # på vej op
         us = hs.setdefault("under_since", {})
         for x in rooms:
-            if x["margen"] + allow < -EXP_UNDER_K and x["tendens"] <= 0.02:
+            if x["margen"] < -EXP_UNDER_K and x["tendens"] <= 0.02:
                 us.setdefault(x["navn"], round(now))
             else:
                 us.pop(x["navn"], None)
@@ -1189,7 +1189,7 @@ class HydroControl:
             settled = now - float(cur.get("since") or now) >= EXP_SETTLE_S
             # Intet rum er under grænsen og faldende (et rum, der ligger under, men ikke falder, viser ikke, at fremløbet er
             # for lavt – det står i rummenes tabel)
-            ok = bool(rooms) and not any(x["margen"] + allow < -EXP_UNDER_K and x["tendens"] < -0.02 for x in rooms)
+            ok = bool(rooms) and not any(x["margen"] < -EXP_UNDER_K and x["tendens"] < -0.02 for x in rooms)
             if own and settled and ok:
                 cur["held_s"] = round(float(cur.get("held_s") or 0.0) + dt_)
             if trial:

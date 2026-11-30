@@ -404,20 +404,20 @@ def test_valves_let_plan_reach_weak_room_without_overheating() -> None:
     assert with_valves.heat_kwh <= without.heat_kwh * 1.15
 
 
-def test_economy_knob_buys_less_heat_at_lower_flow() -> None:
-    """Økonomi-knappen: accepterer rummene at ligge lidt under gulvet, køber planen mindre varme ved lavere fremløb."""
-    hs = hours(24, t_out=lambda i: 2.0)
+def test_economy_knob_only_lowers_the_limit_in_red_hours() -> None:
+    """Økonomi-knappen (0.49.2 – brugeren 30/11-2026: »Imens der må varmes skal gulvet rammes i alle rum«): rummene må kun gå
+    under gulvet i røde timer. Uden blokering køber planen det samme med og uden; før en blokering højst det samme."""
     room = PlanRoom(name="Stue", t_now=20.2, t_min=20.0, heat_now=0.06, heat_delayed=0.02, cool_per_hk=0.004, margin=0.2)
-    base = make_plan(hs, M, [room], 20.0)
-    eco = make_plan(hs, M, [room], 19.5, economy=0.5)
-    assert eco.heat_kwh < base.heat_kwh
-    assert max(x["flow"] or 0 for x in eco.hours) <= max(x["flow"] or 0 for x in base.hours)
+    hs = hours(24, t_out=lambda i: 2.0)
+    assert make_plan(hs, M, [room], 20.0, economy=0.5).heat_kwh == make_plan(hs, M, [room], 20.0).heat_kwh
+    hb = hours(24, t_out=lambda i: 2.0, blocked=lambda i: 6 <= i < 18)
+    assert make_plan(hb, M, [room], 20.0, economy=0.5).heat_kwh <= make_plan(hb, M, [room], 20.0).heat_kwh
 
 
 def test_allowances_below_the_floor_do_not_add_up() -> None:
     """»Økonomi: må gå under gulvet« og »må gå under gulvet i røde timer«: det største af de to gælder, ikke summen
-    (0.45.0 – før gav 1,5 + 1,0 en grænse 2,5 °C under gulvet i røde timer)."""
-    assert allowance(1.5, 1.0, True) == 1.5 and allowance(1.5, 1.0, False) == 1.5
+    (0.45.0 – før gav 1,5 + 1,0 en grænse 2,5 °C under gulvet i røde timer) – og begge kun i røde timer (0.49.2)."""
+    assert allowance(1.5, 1.0, True) == 1.5 and allowance(1.5, 1.0, False) == 0.0
     assert allowance(0.0, 1.0, True) == 1.0 and allowance(0.0, 1.0, False) == 0.0 and allowance(0.5, 1.0, True) == 1.0
     # I planen: et rum, der når 1,3 °C under gulvet i en blokering, er et problem med tallene 1,0 og 1,0 (før: 2,0 tilladt)
     hs = hours(12, t_out=lambda i: -5.0, blocked=lambda i: i >= 1)
@@ -427,6 +427,38 @@ def test_allowances_below_the_floor_do_not_add_up() -> None:
     assert 20.0 - 2.0 < low < 20.0 - 1.0 and any(x["rum"] == "Værelse" for x in p.problems)
     # … og med økonomi 2,0 er det samme forløb inden for grænsen
     assert not make_plan(hs, M, [room], 20.0, economy=2.0, red_allowance=1.0).problems
+
+
+def test_air_plan_holds_the_floor_while_heating_is_allowed_on_economy() -> None:
+    """0.49.2: økonomiens tal gælder kun i røde timer. Uden blokering er luft-luft-planen den samme med og uden økonomi 2,0 –
+    rummet holdes på gulvet (+ usikkerhed), ikke 2 °C under (30/11-2026: 1. sals rum planlagt til 18,4–18,9 mod gulvet 19,5)."""
+    hs = hours(24, price=lambda i: 2.0, t_out=lambda i: 2.0)
+    a = make_air_plan(hs, [_air_room()], e_min=0.3, e_max=1.0)
+    b = make_air_plan(hs, [_air_room()], e_min=0.3, e_max=1.0, economy=2.0)
+    assert a.el_kwh == b.el_kwh > 0
+    assert min(b.rooms["Rum A"][6:]) >= 19.5 + 0.4 - 0.05
+
+
+def test_air_plan_preheats_up_to_comfort_before_red_and_recovers_after() -> None:
+    """0.49.2 (brugeren 30/11-2026: »inden rød forvarmes til +1 (der er en variabel til det)«): før blokeringen forvarmes
+    rummet med det, det falder i den – højst »rum må svinge over gulvet med«. Falder det mere, tager økonomiens tal resten,
+    og efter blokeringen varmes det op igen fra blokeringens slut: de timer er ikke et problem, og de hentes ikke ind med mere
+    forvarmning før blokeringen (det var netop det, økonomiens tal skulle spare)."""
+    hs = hours(24, price=lambda i: 2.0, t_out=lambda i: 2.0, blocked=lambda i: 8 <= i <= 14)
+    p0 = make_air_plan(hs, [_air_room()], e_min=0.3, e_max=1.0, economy=2.0)
+    p1 = make_air_plan(hs, [_air_room()], e_min=0.3, e_max=1.0, economy=2.0, comfort=1.0)
+    s0, s1 = p0.rooms["Rum A"], p1.rooms["Rum A"]
+    # Rummet falder mere end 1 °C i de 7 timer: forvarmet til gulv + 1,0 – ikke mere
+    assert s1[7] - min(s1[8:15]) > 1.0
+    assert 19.5 + 1.0 - 0.05 <= s1[7] <= 19.5 + 1.0 + 0.3 and s1[7] > s0[7] + 0.4
+    assert s0[7] <= 19.5 + 0.4 + 0.3  # uden komfort: kun gulv + usikkerhed
+    # I blokeringen aldrig under gulvet minus 2,0; ingen varme dér
+    assert min(s1[8:15]) >= 19.5 - 2.0 - 0.05 and all(x["heat_kw"] == 0 for x in p1.hours if x["blocked"])
+    # Efter blokeringen: op igen fra kl. 15 – ikke et problem, og planen siger, hvornår rummet er på gulvet igen
+    assert s1[14] < 19.5 and p1.hours[15]["heat_kw"] > 0
+    assert not p1.problems and not p0.problems and "på gulvet igen" in p1.reason
+    back = next(i for i in range(15, 24) if s1[i] >= 19.5 - 0.05)
+    assert back <= 17 and min(s1[back:]) >= 19.5 - 0.05
 
 
 def test_air_plan_spreads_when_high_steps_are_less_efficient() -> None:

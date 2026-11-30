@@ -3193,11 +3193,11 @@ async def test_air_priority_min_fan_and_shared_steps(ha: HomeAssistant) -> None:
     assert c.economy_for(s) == 0.0 and c.air_setting(s, "air_economy") == "house"
     c.settings["economy"] = 1.5
     assert c.economy_for(s) == 1.5 and c.economy_for(None) == 0.0  # huset står på balance: dér gælder tallet ikke
-    eco = sel("floor_by")
+    eco = sel("in_red_hours_by")
     assert eco.state == "house" and eco.attributes["options"][:3] == ["house", "0.0", "0.5"]
     await ha.services.async_call("select", "select_option", {"entity_id": eco.entity_id, "option": "2.0"}, blocking=True)
     await ha.async_block_till_done()
-    assert c.economy_for(s) == 2.0 and sel("floor_by").state == "2.0"
+    assert c.economy_for(s) == 2.0 and sel("in_red_hours_by").state == "2.0"
     c.settings[f"{air}.air_priority"] = "balance"
     assert c.economy_for(s) == 0.0
     c.settings[f"{air}.air_priority"] = "economy"
@@ -3990,9 +3990,10 @@ async def test_waiting_tells_what_is_missing_and_when(ha: HomeAssistant) -> None
     assert all(x["tal"] != "heat_loss" for x in w)
 
 
-async def test_air_ladder_uses_the_economy_limit(ha: HomeAssistant) -> None:
-    """0.49.0: på økonomi måler stigen rummene mod samme grænse som planen (gulvet minus kildens økonomi-tal) – den går ikke
-    op for et rum, der er 0,4 °C under gulvet, når det må gå 2,0 °C under. Uden grænsen går den op som før."""
+async def test_air_ladder_holds_the_floor_on_economy(ha: HomeAssistant) -> None:
+    """0.49.2 (brugeren 30/11-2026: »Imens der må varmes skal gulvet rammes i alle rum«): på økonomi måler stigen rummene mod
+    gulvet, mens der må varmes – også når kilden må gå 2,0 °C under gulvet i røde timer. 0.49.0 målte mod gulvet minus 2,0 og
+    lod et rum ligge 0,4 °C under gulvet; nu går stigen op."""
     from types import SimpleNamespace
 
     from custom_components.varmemodel.air_control import UP_EVERY
@@ -4000,15 +4001,16 @@ async def test_air_ladder_uses_the_economy_limit(ha: HomeAssistant) -> None:
 
     c, s, air = await _air_ref_entry(ha)
     c.settings[f"{air}.air_priority"] = "economy"
+    c.settings[f"{air}.air_economy"] = "2.0"
+    assert c.economy_for(s) == 2.0
     p = SimpleNamespace(hours=[{"blocked": False, "t_out": 2.0, "el_kw": None} for _ in range(6)], rooms={"Loft": [19.0] * 6})
     cold = [PlanRoom("Loft", 19.1, 19.5, 0.7, 0.0, 0.02, margin=0.3, t_max=22.5)]
     t = time.time()
     c._air_step(s, "climate.ll", p, cold, True, False, t)  # noqa: SLF001 – start
     c.air[air].update(rung="Mid +-1.5", changed=t)
-    d = c._air_step(s, "climate.ll", p, cold, True, False, t + UP_EVERY, eco=2.0)  # noqa: SLF001
-    assert (d["fan_mode"], d["setpoint"]) == ("Mid", 19.5)  # 0,4 °C under gulvet er inden for økonomiens 2,0 °C
+    c._air_step(s, "climate.ll", p, cold, True, False, t + UP_EVERY)  # noqa: SLF001
     d = c._air_step(s, "climate.ll", p, cold, True, False, t + 2 * UP_EVERY)  # noqa: SLF001
-    assert (d["fan_mode"], d["setpoint"]) == ("High", 19.5)  # uden grænsen: op
+    assert (d["fan_mode"], d["setpoint"]) == ("High", 19.5)  # 0,4 °C under gulvet, mens der må varmes: op (0.49.1: blev på Mid)
 
 
 async def test_air_rooms_heat_calls_and_normal_use(ha: HomeAssistant) -> None:

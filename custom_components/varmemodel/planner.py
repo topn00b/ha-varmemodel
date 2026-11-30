@@ -239,9 +239,23 @@ def _el(m: SourceModel, t_out: float, p: float, target: float) -> float:
 
 
 def allowance(economy: float, red_allowance: float, blocked: bool) -> float:
-    """Så langt rummet må gå under gulvet i timen: økonomiens tal (kun sat på økonomi) og, i en blokeret time, tallet for røde
-    timer – det største af de to, ikke summen (0.45.0: 1,5 + 1,0 gav 2,5 °C under gulvet i rød, uden at det stod nogen steder)."""
-    return max(economy, red_allowance if blocked else 0.0)
+    """Så langt rummet må gå under gulvet i timen. Kun i en blokeret time: økonomiens tal (kun sat på økonomi) og tallet for
+    røde timer – det største af de to, ikke summen (0.45.0: 1,5 + 1,0 gav 2,5 °C under gulvet i rød, uden at det stod nogen
+    steder). Mens der må varmes, er grænsen gulvet (0.49.2 – brugeren 30/11-2026: »Imens der må varmes skal gulvet rammes i
+    alle rum«; økonomiens tal er en afvejning, så planen ikke forvarmer for meget før en lang rød periode)."""
+    return max(economy, red_allowance) if blocked else 0.0
+
+
+def blocks_of(hours: list[PlanHour]) -> list[tuple[int, int]]:
+    """De blokerede perioder som (første, sidste) time."""
+    out: list[tuple[int, int]] = []
+    for i, h in enumerate(hours):
+        if h.blocked:
+            if out and out[-1][1] == i - 1:
+                out[-1] = (out[-1][0], i)
+            else:
+                out.append((i, i))
+    return out
 
 
 NB_MAX_PULL = 0.5  # naboernes samlede træk pr. time (Σk) må højst være så stort – ellers skaleres det, så ét timeskridt er stabilt
@@ -783,6 +797,11 @@ def make_air_plan(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 0
                   hold_hours: set[int] | None = None) -> Plan:
     """Plan for en luft-luft-varmepumpe i kWh el pr. time (rummodellerne lærer grader pr. kWh el).
 
+    Grænserne (0.49.2): mens der må varmes, gulvet (+ usikkerhed); i den sidste frie time før en blokering gulvet + det,
+    rummet falder i blokeringen, højst ``comfort`` over gulvet; i blokeringen gulvet minus det største af ``economy`` og
+    ``red_allowance``. Efter en blokering varmes rummet op fra blokeringens slut – timerne, mens det er på vej op, er ikke et
+    problem, og de hentes ikke ind med mere forvarmning før blokeringen.
+
     ``hold_hours`` (0.46.0): de blokerede timer, hvor der må varmes for at holde rummene højst ``red_allowance`` under
     gulvet (balance og komfort – ikke på økonomi, og ikke timer over prisloftet). Planen lægger kun det nødvendige dér, efter
     at de frie timer er brugt, og mærker timerne med »hold«.
@@ -833,12 +852,57 @@ def make_air_plan(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 0
     def sim_q() -> dict[str, list[float]]:
         return simulate_rooms(rooms, hours, [qe(x) for x in q], past_q)
 
+    blocks = blocks_of(hours)
+    # Den frie periode efter en blokering (0.49.2): for hver fri time den første frie time efter blokeringen før den
+    after: list[int | None] = []
+    run_from: int | None = None
+    for i, h in enumerate(hours):
+        if h.blocked:
+            run_from = None
+        elif i > 0 and hours[i - 1].blocked:
+            run_from = i
+        after.append(None if h.blocked else run_from)
+
     def need(r: PlanRoom, i: int) -> float:
         # Brugerens valg: i blokerede (røde) timer må rummet gå op til ``red_allowance`` under gulvet for at spare
         return r.t_min + _mg(r, i) + pre[i] - allowance(economy, red_allowance, hours[i].blocked)
 
     def floor_at(r: PlanRoom, i: int) -> float:
         return r.t_min - allowance(economy, red_allowance, hours[i].blocked)
+
+    def pre_targets(sim: dict[str, list[float]]) -> dict[tuple[str, int], float]:
+        """Forvarmning før en blokering (0.49.2 – brugeren 30/11-2026: »inden rød forvarmes til +1 (der er en variabel til
+        det)«): i den sidste frie time før blokeringen skal rummet op over gulvet med det, det falder i blokeringen (plus
+        planens usikkerhed) – højst »rum må svinge over gulvet med« (``comfort``). Mere forvarmes der ikke: det, rummet falder
+        ud over det, er det, økonomiens og de røde timers tal tillader."""
+        out: dict[tuple[str, int], float] = {}
+        if comfort <= 0:
+            return out
+        for s0, e0 in blocks:
+            j = s0 - 1
+            if j < 0 or hours[j].blocked:
+                continue
+            for r in planned:
+                t = sim[r.name]
+                drop = max(0.0, t[j] - min(t[s0:e0 + 1]))
+                out[(r.name, j)] = r.t_min + min(comfort, drop + _mg(r, j))
+        return out
+
+    def need_at(r: PlanRoom, i: int, tg: dict[tuple[str, int], float]) -> float:
+        n_ = need(r, i)
+        return max(n_, tg[(r.name, i)]) if (r.name, i) in tg else n_
+
+    def recovering(r: PlanRoom, s: list[float]) -> set[int]:
+        """Timerne efter en blokering, hvor rummet er på vej op til gulvet igen: fra blokeringens slut til den første time, det
+        er oppe. Når rummet ikke kommer op, før den frie periode slutter, er timerne et problem som før."""
+        out: set[int] = set()
+        for _s0, e0 in blocks:
+            j = b = e0 + 1
+            while j < n and not hours[j].blocked and s[j] < floor_at(r, j) - 0.05:
+                j += 1
+            if j > b and j < n and not hours[j].blocked:
+                out.update(range(b, j))
+        return out
 
     def new_over_cap(sim: dict[str, list[float]], base: dict[str, list[float]]) -> bool:
         """Kommer et rum over loftet (eller længere over) end uden den nye portion?"""
@@ -857,18 +921,23 @@ def make_air_plan(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 0
         return hours[j].price / max(gain, 0.05)
 
     for _ in range(800):
+        tg = pre_targets(sim)
         worst: tuple[int, PlanRoom] | None = None
         for r in planned:
             for i, t in enumerate(sim[r.name]):
-                if t < need(r, i) and (r.name, i) not in skip:
+                if t < need_at(r, i, tg) and (r.name, i) not in skip:
                     if worst is None or i < worst[0]:
                         worst = (i, r)
                     break
         if worst is None:
             break
         i_bad, r = worst
+        # På vej op efter en blokering (rummet har ikke været oppe siden): kun timerne efter blokeringen kan hjælpe – mere
+        # forvarmning før den er netop det, økonomiens/rødts tal skal spare (0.49.2). Så varmes der fra blokeringens slut
+        b = after[i_bad]
+        lo = b if b is not None and all(sim[r.name][j] < need_at(r, j, tg) for j in range(b, i_bad)) else 0
         # Billigste frie time før behovet; ved samme pris den seneste (stabil sortering af en omvendt liste)
-        cands = sorted((j for j in reversed(free) if j <= i_bad and j not in full and q[j] < e_max - 1e-9), key=mcost)
+        cands = sorted((j for j in reversed(free) if lo <= j <= i_bad and j not in full and q[j] < e_max - 1e-9), key=mcost)
         added = False
         for j in cands:
             a = e_min if q[j] == 0 else min(AIR_STEP, e_max - q[j])
@@ -907,22 +976,36 @@ def make_air_plan(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 0
             held.add(j)
     plan.rooms = sim
     lab = label or (lambda ts: f"om {(ts - hours[0].ts) // 3600} t")
+    back: dict[str, int] = {}
     for r in planned:
         s = sim[r.name]
-        k = min(range(n), key=lambda j: s[j] - floor_at(r, j))
+        rec = recovering(r, s)
+        if rec:
+            j = min(rec)
+            while j + 1 in rec:
+                j += 1
+            back[r.name] = j + 1  # første time, rummet er oppe igen efter den første blokering
+        rest = [j for j in range(n) if j not in rec]
+        if not rest:
+            continue
+        k = min(rest, key=lambda j: s[j] - floor_at(r, j))
         if s[k] < floor_at(r, k) - 0.05:  # under følernes 0,1 °C er ikke et problem (»17,5 er under 17,5«)
             al = allowance(economy, red_allowance, hours[k].blocked)
             plan.warnings.append(f"{r.name}: {s[k]:.1f} °C {lab(hours[k].ts)} er under "
                                  + (f"grænsen {floor_at(r, k):.1f} °C (gulvet {r.t_min:.1f} må gå {al:.1f} under)" if al
                                     else f"gulvet ({r.t_min:.1f})"))
-            first = next((j for j in range(n) if s[j] < floor_at(r, j)), k)
+            first = next((j for j in rest if s[j] < floor_at(r, j)), k)
             plan.problems.append({"rum": r.name, "ts": hours[k].ts, "temp": round(s[k], 1), "grænse": round(floor_at(r, k), 1),
                                   "under": round(floor_at(r, k) - s[k], 2), "fra_ts": hours[first].ts, "blokeret": bool(hours[k].blocked)})
     notes: list[str] = []
     for r in capped:
         if r.t_now > r.t_max:
             notes.append(f"{r.name} er over loftet ({r.t_now:.1f} mod {r.t_max:.1f} °C) – varmer ikke, før det er faldet")
-    sp = (min(r.t_max for r in capped) - 0.5) if capped else None
+    if back:
+        nm = sorted(back)
+        nm_txt = nm[0] if len(nm) == 1 else ", ".join(nm[:-1]) + " og " + nm[-1]
+        notes.append(f"efter blokeringen er {nm_txt} på gulvet igen {lab(hours[max(back.values())].ts + 3600)}")
+    sp =(min(r.t_max for r in capped) - 0.5) if capped else None
     pq, plan.preload, pre_txt = _preload_window(hours, q, lab, red_spans)
     for i, h in enumerate(hours):
         e = round(q[i], 2)

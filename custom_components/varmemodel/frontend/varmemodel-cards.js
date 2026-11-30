@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.49.1';
+  const VERSION = '0.49.2';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -53,11 +53,11 @@
     return `<select data-svc="number.set_value" data-eid="${esc(e)}">${vals.map((v) => `<option value="${v}"${cur !== null && Math.abs(v - cur) < 1e-6 ? ' selected' : ''}>${fmt(v, d)} ${esc(u)}</option>`).join('')}</select>`;
   };
   const hh = (n) => String(n).padStart(2, '0');
-  // Hvor langt rummene må gå under gulvet i planen: økonomiens tal (kun på økonomi) og tallet for røde timer – det største gælder
+  // Hvor langt rummene må gå under gulvet i røde timer: økonomiens tal (kun på økonomi) og tallet for røde timer – det største
+  // gælder. Mens der må varmes, er grænsen gulvet (0.49.2)
   const allowTxt = (pa) => {
     const eco = num(pa.economy) || 0; const red = num(pa.red_allowance) || 0;
-    if (eco > 0) return `på økonomi må de gå ${fmt(eco, 1)} °C under gulvet${red > eco ? ` (${fmt(red, 1)} °C i røde timer)` : ''}`;
-    return `må gå ${fmt(red, 1)} °C under gulvet i røde timer`;
+    return `må gå ${fmt(Math.max(eco, red), 1)} °C under gulvet i røde timer${eco > red ? ' (økonomi)' : ''}`;
   };
   // Et klokkeslæt som dropdown med hele timer (en gemt værdi uden for de hele timer vises som sig selv): synligt valg, ikke et tidsfelt
   const hourSel = (e, state) => {
@@ -335,7 +335,7 @@
   const SET_NAMES = {
     air_control: 'Varmemodel styrer', air_boost: 'Jeg fryser', flow_control: 'Varmemodel styrer fremløb', hydro_control: 'Varmemodel styrer varmepumpen', air_fan_day: 'Maks. blæser dag', air_fan_night: 'Maks. blæser nat',
     air_night_start: 'Nat begynder', air_night_end: 'Nat slutter', air_swing_v: 'Lameller op/ned', air_swing_h: 'Lameller side',
-    air_priority: 'Prioritet', air_fan_min: 'Min. blæser', air_economy: 'Økonomi: må gå under gulvet med',
+    air_priority: 'Prioritet', air_fan_min: 'Min. blæser', air_economy: 'Økonomi: må gå under gulvet i røde timer med',
     air_ref: 'Føler ved enheden', air_sp_low: 'Laveste setpunkt', air_sp_top: 'Højeste setpunkt',
     air_vent_control: 'Varmemodel styrer ventilationen', air_vent_rooms: 'Henter varme til', air_vent_day: 'Maks. hastighed dag', air_vent_night: 'Maks. hastighed nat',
   };
@@ -1049,7 +1049,7 @@
       o += '<div class="h2">Planens indstillinger</div><div class="grid">';
       const pe = vm.e('priority'); if (st(h, pe)) o += row('Prioritet', `<select data-svc="select.select_option" data-eid="${esc(pe)}">${((st(h, pe).attributes || {}).options || []).map((x) => `<option value="${esc(x)}"${x === st(h, pe).state ? ' selected' : ''}>${esc(OPT_NAMES[x] || x)}</option>`).join('')}</select>`);
       for (const [k, n, u] of [['max_pause', 'Maks. pause uden gulvvarme', 't'], ['comfort_offset', 'Rum må svinge over gulvet med', '°C'], ['boost_delta', 'Jeg fryser hæver med', '°C'],
-        ['boost_hours', 'Jeg fryser gælder højst', 't'], ['red_allowance', 'Må gå under gulvet i røde timer med', '°C'], ['economy', 'Økonomi: må gå under gulvet med', '°C'], ['cold_caution', 'Forsigtighed ved kulde', '%']]) {
+        ['boost_hours', 'Jeg fryser gælder højst', 't'], ['red_allowance', 'Må gå under gulvet i røde timer med', '°C'], ['economy', 'Økonomi: må gå under gulvet i røde timer med', '°C'], ['cold_caution', 'Forsigtighed ved kulde', '%']]) {
         const e = vm.e(k); o += row(n, e ? numSel(h, e, u) : '–');
       }
       // Hvad de to tal for »under gulvet« giver tilsammen – de lægges ikke sammen (0.45.0)
@@ -1277,7 +1277,7 @@
       const pa = pa0;
       return rows + `<details id="vmzd"><summary>planens begrundelse ▾</summary><div class="sm" style="margin-top:4px">${esc(da(pa.reason || ''))}<br>`
         + (hyd[0] ? `Behov ${fmt(pa.demand_kwh, 0)} kWh varme · plan ${fmt(pa.heat_kwh, 0)} kWh varme · ${fmt(pa.el_kwh, 0)} kWh el` : `Plan ${fmt(pa.el_kwh, 0)} kWh el`) + ` · ca. ${fmt(pa.cost_kr, 0)} kr over ${pa.horizon_h ?? '–'} timer<br>`
-        + `Rum må svinge ${fmt(pa.comfort_offset)} °C over gulvet · ${allowTxt(pa)} · maks. pause ${pa.max_pause ?? '–'} timer<br>`
+        + `Rum må svinge ${fmt(pa.comfort_offset)} °C over gulvet (forvarmes højst så meget før rød) · ${allowTxt(pa)} · maks. pause ${pa.max_pause ?? '–'} timer<br>`
         + (() => { if (!hyd[0]) return ''; const ca = at(h, hyd[0].e('command')); return ca.reason !== undefined ? `Anbefalet styring: ${esc(ca.reason)} · i dag ${ca.written_today ?? ca.writes_today ?? 0} skrivninger til varmepumpen og ${ca.switches_today ?? 0} tænd/sluk (højst 8)<br>` : ''; })()
         + `Frisk plan i dag: ${fmt(pa.fresh_pct_today, 0)} % af kvartererne</div></details>`;
     }

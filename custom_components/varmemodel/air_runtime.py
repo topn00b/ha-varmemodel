@@ -386,12 +386,12 @@ class AirControl:
         await self.async_replan()
 
     def _air_step(self, s: SourceState, clim: str, p: Any, show: list[PlanRoom], on: bool, blocked: bool, now: float,
-                  p_w: float | None = None, shift: float = 0.0, eco: float = 0.0) -> dict[str, Any]:
+                  p_w: float | None = None, shift: float = 0.0) -> dict[str, Any]:
         """Stigen for en luft-luft-kilde: hvilket trin (blæser + setpunkt) planens »varme« skal køre på.
 
-        ``eco`` (0.49.0): på økonomi må rummene gå så langt under gulvet (kildens eget tal) – stigen måler dem mod samme
-        grænse som planen, så den ikke indhenter med fuld kraft det, planen har sagt er i orden (28/11-2026: powerful med
-        1,2–1,4 kWh el/t lige efter de røde perioder mod planens 0,7–1,0).
+        Rummene måles mod gulvet, mens der må varmes – også på økonomi (0.49.2: økonomiens tal gælder kun i røde timer;
+        0.49.0 målte mod gulvet minus økonomiens tal, så rummene kunne ligge 2 °C under gulvet i de frie timer). Før en
+        blokering mod gulvet + det, rummet falder i blokeringen, højst »rum må svinge over gulvet med«.
 
         Lærer samtidig forbrug pr. trin og starttrin pr. udetemperatur ud fra det, der faktisk kører –
         også når Varmemodel ikke selv styrer (så tallene er klar, når den gør)."""
@@ -458,19 +458,17 @@ class AirControl:
                 return idx_of[lab]
             sl_ = split_label(lab)
             return locate(rungs, sl_[0], sl_[1], order) if sl_ else None
-        pre, blk = preload_per_room([{"blocked": h["blocked"]} for h in p.hours], p.rooms, 3.0)
-        # Må rummene gå under gulvet i røde timer (brugerens valg), forvarmes der tilsvarende mindre
-        allow = self.setting(CONF_RED_ALLOWANCE)
-        pre = {k: round(v - allow, 2) for k, v in pre.items() if v - allow > 0}
+        # Forvarmning før en blokering (0.49.2 – brugeren 30/11-2026: »inden rød forvarmes til +1«): det, rummet falder i
+        # blokeringen, højst »rum må svinge over gulvet med«. Det, det falder ud over det, er økonomiens/rødts tal (før: faldet
+        # minus de røde timers tal)
+        pre, blk = preload_per_room([{"blocked": h["blocked"]} for h in p.hours], p.rooms, self.setting(CONF_COMFORT_OFFSET))
+        pre = {k: v for k, v in pre.items() if v > 0}
         meas = [r for r in show if r.t_min > -50 and not r.held]
         if shift:
             # Hold i rød (balance/komfort, 0.46.0): rummene måles mod grænsen i røde timer (gulvet minus ``shift``), uden
             # forvarmning – der varmes kun, til de er oppe ved den igen
             pre = {}
             meas = [replace(r, t_min=r.t_min - shift) for r in meas]
-        elif eco > 0:
-            # Økonomi (0.49.0): samme grænse som planen – gulvet minus det, rummene må gå under; forvarmningen gælder stadig
-            meas = [replace(r, t_min=r.t_min - eco) for r in meas]
         margins = {r.name: round(r.t_now - r.t_min - pre.get(r.name, 0.0), 2) for r in meas}
         # Ned kun når alle rum er over gulv + forvarmning + rummodellens egen usikkerhed (ingen fast margen)
         down_ok = bool(meas) and all(r.t_now - r.t_min - pre.get(r.name, 0.0) >= r.margin for r in meas)
@@ -681,8 +679,6 @@ class AirControl:
         if shift:
             # Hold i rød: rummene er målt mod grænsen i røde timer, ikke mod gulvet
             reason = _dk_txt((reason or "").replace("under gulvet", f"under grænsen i røde timer (gulvet minus {shift:.1f} °C)"))
-        elif eco > 0:
-            reason = _dk_txt((reason or "").replace("under gulvet", f"under økonomiens grænse (gulvet minus {eco:.1f} °C)"))
         if pre and margins and all(margins[r] + pre.get(r, 0.0) >= 0 for r in margins):
             # Rummene er over deres gulv, men under kravet før en blokering (gulv + forvarmning): sig det, som det er (0.44.0)
             reason = (reason or "").replace("rummene er under gulvet", "rummene mangler forvarmning før blokeringen").replace(
@@ -1177,7 +1173,7 @@ class AirControl:
                 ast["plan_uncapped"] = True
         p.reason += wind_note(p.hours)
         if (eco := self.economy_for(s)) > 0:
-            p.reason += f" – økonomi: rummene må gå {eco:.1f} °C under gulvet"
+            p.reason += f" – økonomi: i røde timer må rummene gå {eco:.1f} °C under gulvet"
         plan = {"kind": "air_air", "hours": p.hours, "rooms": p.rooms, "rooms_planned": [r.name for r in show if r.t_min > -50],
                 "reason": p.reason, "warnings": p.warnings, "problems": p.problems, "el_kwh": p.el_kwh, "heat_kwh": p.heat_kwh, "cost_kr": p.cost_kr,
                 "demand_kwh": None, "target": None, "rooms_skipped": skipped,
@@ -1238,7 +1234,7 @@ class AirControl:
                     except Exception:  # noqa: BLE001
                         _LOGGER.debug("Rolig opstart: stigning kunne ikke læses", exc_info=True)
                 d.update(self._air_step(s, clim, p, show, cmd.on, blocked_now, now, p_w,
-                                        shift=self.setting(CONF_RED_ALLOWANCE) if hold else 0.0, eco=self.economy_for(s)))
+                                        shift=self.setting(CONF_RED_ALLOWANCE) if hold else 0.0))
             except Exception:  # noqa: BLE001 – stigen må aldrig vælte planen
                 _LOGGER.exception("Luft-luft-stigen fejlede")
         self.commands[s.sid] = d

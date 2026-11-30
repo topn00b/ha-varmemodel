@@ -317,7 +317,7 @@
         "name": "Ventilation max night"
       },
       "air_economy": {
-        "name": "Economy: rooms may drop below the floor by",
+        "name": "Economy: rooms may drop below the floor in red hours by",
         "state": {
           "house": "same as the house"
         }
@@ -352,7 +352,7 @@
         "name": "Caution when colder than calibrated"
       },
       "economy": {
-        "name": "Economy: rooms may drop below the floor by"
+        "name": "Economy: rooms may drop below the floor in red hours by"
       },
       "dhw_min": {
         "name": "Hot water: minimum"

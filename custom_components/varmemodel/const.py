@@ -241,7 +241,7 @@ SETTINGS = (
     ("boost_delta", 0, 5, 0.5, "°C", 1.0),
     ("boost_hours", 1, 12, 1, "h", 5),
     ("red_allowance", 0, 3, 0.5, "°C", 0.0),
-    # Økonomi: rummene må altid ligge op til så meget under gulvet – planen køber mindre varme og finder et lavere fremløb
+    # Økonomi: i røde timer må rummene gå op til så meget under gulvet (0.49.2: mens der må varmes, gælder gulvet)
     ("economy", 0, 3, 0.25, "°C", 0.0),
     # Koldere end varmetabet er målt ved: + så mange % varmetab (og +0,2 °C margen i rummene); 0 = slået fra
     ("cold_caution", 0, 30, 1, "%", 10),

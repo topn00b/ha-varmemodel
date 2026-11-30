@@ -317,7 +317,7 @@
         "name": "Ventilation maks. nat"
       },
       "air_economy": {
-        "name": "Økonomi: må gå under gulvet med",
+        "name": "Økonomi: må gå under gulvet i røde timer med",
         "state": {
           "house": "som huset"
         }
@@ -352,7 +352,7 @@
         "name": "Forsigtighed ved kulde"
       },
       "economy": {
-        "name": "Økonomi: må gå under gulvet med"
+        "name": "Økonomi: må gå under gulvet i røde timer med"
       },
       "dhw_min": {
         "name": "Varmt vand: mindst"

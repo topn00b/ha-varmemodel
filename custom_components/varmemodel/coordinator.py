@@ -693,9 +693,9 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
         await self._house_tick()
 
     def economy_for(self, s: SourceState | None) -> float:
-        """Så langt kildens rum må gå under gulvet (°C) – kun på økonomi (0.45.0). En luft-luft-kilde kan have sit eget tal
-        (etagen har sine egne vilkår); ellers gælder husets. På balance og komfort er det 0: dér gælder kun tallet for røde
-        timer."""
+        """Så langt kildens rum må gå under gulvet (°C) i røde timer – kun på økonomi (0.45.0). En luft-luft-kilde kan have sit
+        eget tal (etagen har sine egne vilkår); ellers gælder husets. På balance og komfort er det 0: dér gælder kun tallet for
+        røde timer. Mens der må varmes, gælder gulvet (0.49.2, se ``planner.allowance``)."""
         air = s is not None and s.kind != SOURCE_HYDRONIC
         prio = self.air_setting(s, AIR_PRIORITY) if air else self.priority()
         if prio != "economy":
@@ -1258,7 +1258,8 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
             cold = caution > 0 and cold_lim is not None and coldest is not None and coldest < cold_lim - 1
             if cold:
                 model.heat_loss_w_k *= 1 + caution / 100
-            target = (sum(mins) / len(mins) + offset - self.economy_for(s)) if mins else 20.5
+            # (0.49.2: økonomiens tal trækkes ikke fra – det gælder kun i røde timer, og dér står rummenes grænser i planen)
+            target = (sum(mins) / len(mins) + offset) if mins else 20.5
             # Gulvet afgiver varmen fra de seneste 6 timer med forsinkelse: den målte varme går med i forudsigelsen
             try:
                 recent_q, recent_out = await get_instance(self.hass).async_add_executor_job(self._recent_sync, s, h0 - 12 * 3600, h0)
@@ -1376,7 +1377,7 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
             p.reason += sun_note(p.hours)
             p.reason += flow_cap_note(p.hours, p.warnings, model.p_max)
             if (eco := self.economy_for(s)) > 0:
-                p.reason += f" – økonomi: rummene må gå {eco:.1f} °C under gulvet"
+                p.reason += f" – økonomi: i røde timer må rummene gå {eco:.1f} °C under gulvet"
             # Log: det planlagte for timen (første plan i timen) og rummenes forudsigelse – til »i går« og »!«
             log = self.plan_log.setdefault(sid, {})
             if p.hours and p.hours[0]["ts"] == h0 and str(h0) not in log:
