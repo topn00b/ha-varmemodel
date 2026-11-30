@@ -1052,10 +1052,14 @@ class HydroControl:
         - hver kørsel starter på erfaringen for udetemperaturens 5-graders bånd – uden erfaring på loftet (det lærte fremløb
           + margen). På økonomi og balance når det skrevne mål stadig erfaringen i rolige trin fra returen (opvarmningen)
         - målet holdes hele kørslen; det hæves 1 °C, når et rum har været under grænsen i EXP_UP_AFTER_S uden at være på vej
-          op (et bad eller en udluftning gør det sjældent), og erfaringen for båndet hæves med
+          op, og fremløbet står ved erfaringen (ligger opvarmningens rolige trin under den, er det ikke erfaringen, der holder
+          rummet nede) – og erfaringen for båndet hæves med
         - har erfaringen holdt rummene i EXP_TRY_AFTER_S drift – regnet fra EXP_SETTLE_S efter den blev sat, så gulvet har vist
           den – prøves 1 °C mindre. Holder prøven rummene i EXP_EVAL_S drift (efter samme ventetid), er den den nye erfaring;
           ellers tilbage, og værdien prøves først igen efter EXP_FAIL_BLOCK_S
+        - en times drift tæller (0.49.1), når erfaringen er det øverste, der står i varmepumpen – også mens opvarmningens rolige
+          trin ligger under den – og intet rum er under grænsen og faldende. Ellers kunne den næsten aldrig samles: 23.–30/11
+          fulgte målet retur + 3 °C i 60–80 % af de 7–15 varmetimer i døgnet, og alle rum lå sjældent over gulvet på én gang
         - aldrig over loftet (``plan``) og aldrig under gulvenes neutrale retur + løftet (bunden)
         Kompressorstop efter længere drift (målet er under varmepumpens laveste ydelse) hæver stadig målet – og erfaringen."""
         now = time.time()
@@ -1138,6 +1142,12 @@ class HydroControl:
             us.pop(nm, None)
         cold = [x for x in rooms if x["navn"] in us and now - us[x["navn"]] >= EXP_UP_AFTER_S]
         trial = e.get("trial")
+        cur_v = float((trial or e)["v"])
+        # Står fremløbet ved erfaringen (eller prøven)? Ligger det skrevne mål under (opvarmningens rolige trin), er det ikke
+        # erfaringen, der holder et koldt rum nede – så hæves den ikke, og en prøve dømmes ikke
+        wrote = self._target_now(s)
+        binding = wrote is None or wrote >= min(cur_v, low) - 0.5
+        hs["exp_binding"] = binding
         nodelta_step = False
         if long_ and low < plan:
             status = "hæver"
@@ -1145,7 +1155,7 @@ class HydroControl:
                 step, why = 1.0, "kompressoren stoppede efter længere drift – målet var under varmepumpens laveste ydelse"
                 e["v"], e["since"], e["held_s"], e["src"] = clamp(max(e["v"], low + 1.0)), round(now), 0.0, "lært"
                 e.pop("trial", None)
-        elif cold:
+        elif cold and binding:
             x = min(cold, key=lambda r: r["margen"])
             status = "hæver"
             if since >= EXP_UP_AFTER_S:
@@ -1173,9 +1183,13 @@ class HydroControl:
             # vise det, og alle rum holder grænsen. Planens forvarmning, et værn eller opvarmningens loft tæller ikke
             cur = trial or e
             dt_ = min(max(0.0, now - float(hs.get("low_tick") or now)), 900.0)
-            own = not (hs.get("low_raise") or hs.get("guard") or (hs.get("appr") or {}).get("aktiv")) and abs(low - cur["v"]) < 0.5
+            # Erfaringen er det øverste i varmepumpen: planens forvarmning eller et værn over den tæller ikke; opvarmningens
+            # rolige trin under den gør (0.49.1)
+            own = not hs.get("low_raise") and abs(low - cur["v"]) < 0.5 and (wrote is None or wrote <= cur["v"] + 0.5)
             settled = now - float(cur.get("since") or now) >= EXP_SETTLE_S
-            ok = bool(rooms) and all(x["margen"] + allow >= -EXP_UNDER_K for x in rooms)
+            # Intet rum er under grænsen og faldende (et rum, der ligger under, men ikke falder, viser ikke, at fremløbet er
+            # for lavt – det står i rummenes tabel)
+            ok = bool(rooms) and not any(x["margen"] + allow < -EXP_UNDER_K and x["tendens"] < -0.02 for x in rooms)
             if own and settled and ok:
                 cur["held_s"] = round(float(cur.get("held_s") or 0.0) + dt_)
             if trial:
@@ -1194,6 +1208,9 @@ class HydroControl:
                     status = "prøver"
                     why = f"erfaringen {e['v']:.0f} °C har holdt rummene i {EXP_TRY_AFTER_S // 3600} timers drift – prøver {nv:.0f} °C"
         hs["low_tick"] = now
+        if not step and low > plan + 0.05:
+            # Loftet er kommet under målet (ny kalibrering eller andet vejr): målet følger med ned, uanset rummene
+            step, why = plan - low, f"loftet er sænket til {_k_txt(plan)} °C – målet følger med"
         if bund is not None and low + step < bund - 0.05:
             # Under gulvenes neutrale retur + løftet køler vandet gulvene i stedet for at varme dem: målet løftes straks dertil
             step, status = bund - low, "hæver"
@@ -1351,7 +1368,11 @@ class HydroControl:
         elif status == "start":
             text = f"Starter på erfaringen {f(low)} °C{sk_txt} – målet holdes, og rummene vurderes over timer, ikke minutter."
         elif status == "prøver":
-            text = f"{exp_txt}. Kommer et rum under grænsen i en time, går målet tilbage."
+            text = f"{exp_txt}. Kommer et rum under grænsen i en time, mens fremløbet står ved prøven, går målet tilbage."
+            if cold and not hs.get("exp_binding", True):
+                x = min(cold, key=lambda r: r["margen"])
+                text += (f" {x['navn']} er {abs(x['margen']):.1f} °C under gulvet, men fremløbet står under prøven (opvarmningens rolige "
+                         f"trin) – det tæller ikke imod prøven.")
         elif status == "lært":
             text = f"{hs.get('low_why') or 'Ny erfaring'}."
         elif status == "loft":
@@ -1370,6 +1391,10 @@ class HydroControl:
             t0 = _num(us.get(x["navn"]))
             text = (f"Hæver til {f((low or 0) + 1)} °C{' kl. ' + nxt_txt if nxt_txt else ''}, hvis det står på – {x['navn']} er {abs(x['margen']):.1f} °C "
                     f"under gulvet{f' (i {round((now - t0) / 60)} min.)' if t0 else ''} og ikke på vej op ({x['tendens']:+.2f} °C/t).")
+        elif cold and not hs.get("exp_binding", True):
+            x = min(cold, key=lambda r: r["margen"])
+            text = (f"Holder {f(low)} °C – {x['navn']} er {abs(x['margen']):.1f} °C under gulvet, men fremløbet står under erfaringen "
+                    f"(opvarmningens rolige trin): det er ikke erfaringen, der holder rummet nede. {exp_txt}.")
         elif cold:
             x = min(cold, key=lambda r: r["margen"])
             text = (f"Holder {f(low)} °C – {x['navn']} er {abs(x['margen']):.1f} °C under gulvet; målet hæves først, når det har stået på i "

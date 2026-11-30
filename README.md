@@ -191,6 +191,13 @@ Attributten `flow_search` viser `værn` (opstart/stopværn og målet), `startlø
 
 **Varmemodel mod jævn drift (0.30.0):** hvad havde den samme varme kostet, hvis varmepumpen bare havde kørt jævnt? For hvert afsluttet døgn med priser i planloggen gemmes én række: Varmemodels faktiske drift (målt el × timens pris), varmen lagt jævnt over døgnet, og jævnt med varmepumpen slukket kl. 17–21. De to jævne regnes med husets egen COP-model ved timens udetemperatur og det fremløb, effekten kræver – dog mindst varmepumpens laveste effekt (under den kører den i ryk) – og med rimens faktor. Kun rumvarme i timer uden varmt vand, ens for alle tre, og kun døgn med mindst 18 sådanne timer. Som kontrol står også, hvad samme model giver for Varmemodels egne timer. Attributten `sammenligning` på *Planens pris* har i går, de seneste 7 og 30 døgn og døgnene enkeltvis (62 døgn gemmes); anlæg-kortet viser det i boksen *Varmemodel mod jævn drift*. Jævn drift holder rummene varmere om dagen – oversigten sammenligner kun prisen for den samme varme.
 
+**0.49.1:** erfaringen kan nu faktisk samles. I 0.49.0 talte en time kun, når målet stod præcis på erfaringen, og alle rum lå over gulvet på én gang. Det skete næsten aldrig: 23.–30/11 fulgte målet retur + 3 °C i 60–80 % af de 7–15 varmetimer i døgnet.
+- **Hvad der tæller:** en times drift tæller nu, når erfaringen er det øverste i varmepumpen – også mens opvarmningens rolige trin ligger under den – og intet rum er under grænsen og faldende.
+- **Hvad der stadig ikke tæller:** planens forvarmning og et værn over erfaringen.
+- **Hvad der kan forventes:** med samme data som i ugen 23.–30/11 tæller ca. 9 af 11 varmetimer i døgnet. Hvis rummene holder, prøves 1 °C mindre ca. hver 1.–2. døgn pr. udebånd.
+- **Hæv og afvis prøve kun, når fremløbet er ved erfaringen:** erfaringen hæves, og en prøve dømmes, kun når fremløbet står ved den. Ligger opvarmningens rolige trin under, er det ikke erfaringen, der holder rummet nede.
+- **Loftet:** er loftet kommet under målet, følger målet altid med ned.
+
 **0.49.0:**
 - **Fremløb efter erfaring** (brugeren 30/11-2026: »hvis erfaring siger loft 34, så gå efter 34 og stille og roligt få erfaringer for 1 grad mindre«). Gulvet viser en ændring først efter ca. 3 timer, så målet flyttes ikke længere frem og tilbage inden for en kørsel. Det erstatter »søg laveste«, som justerede på minutter:
   - Hver kørsel starter på erfaringen for udetemperaturens 5-graders bånd. Uden erfaring starter den på loftet (det lærte fremløb + margen).

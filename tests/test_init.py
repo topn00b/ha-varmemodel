@@ -978,6 +978,8 @@ async def test_flow_follows_experience(ha: HomeAssistant) -> None:
     hs = c.air.setdefault(f"hydro:{s.sid}", {})
     rooms = [{"navn": "Gang", "margen": 0.3, "tendens": 0.0, "om_3t": 0.3}]
     c._low_rooms_sync = lambda _s: [dict(x) for x in rooms]  # noqa: SLF001
+    shows = lambda v: ha.states.async_set("climate.vp_flow", "heat", {"temperature": v, "min_temp": 20, "max_temp": 45})  # noqa: E731
+    shows(35)  # varmepumpen står på målet (opvarmningens rolige trin har nået det)
     # uden erfaring: loftet
     assert await c._low_flow(s, hs, 35.0) == 35.0 and hs["low_status"] == "start" and "loftet" in hs["low_why"]  # noqa: SLF001
     e = hs["exp"]["-5"]
@@ -993,11 +995,18 @@ async def test_flow_follows_experience(ha: HomeAssistant) -> None:
     hs["low_t"] -= 4 * 3600
     assert await c._low_flow(s, hs, 35.0) == 35.0 and hs["low_status"] == "holder"  # noqa: SLF001
     assert "Bad" in c.flow_search(s)["tekst"] and "60 min." in c.flow_search(s)["tekst"]
-    # 6 timers drift med alle rum over grænsen: 1 °C mindre prøves
+    # et rum, der ligger under gulvet, men ikke falder, stopper ikke optællingen (0.49.1)
+    rooms[:] = [{"navn": "Gang", "margen": 0.3, "tendens": 0.0, "om_3t": 0.3}, {"navn": "Bad", "margen": -0.3, "tendens": 0.05, "om_3t": -0.15}]
+    before = e["held_s"]
+    hs["low_tick"] = time.time() - 600
+    await c._low_flow(s, hs, 35.0)  # noqa: SLF001
+    assert e["held_s"] >= before + 590
+    # 6 timers drift uden rum under grænsen og faldende: 1 °C mindre prøves
     rooms[:] = [{"navn": "Gang", "margen": 0.3, "tendens": 0.0, "om_3t": 0.3}]
     e["held_s"] = EXP_TRY_AFTER_S
     assert await c._low_flow(s, hs, 35.0) == 34.0 and hs["low_status"] == "prøver" and e["trial"]["v"] == 34.0  # noqa: SLF001
     assert c.flow_search(s)["status"] == "prøver"
+    shows(34)
     # prøven holder rummene i 3 timers drift (efter ventetiden): den nye erfaring
     e["trial"]["since"] -= EXP_SETTLE_S + 5
     e["trial"]["held_s"] = EXP_EVAL_S - 100
@@ -1007,12 +1016,22 @@ async def test_flow_follows_experience(ha: HomeAssistant) -> None:
     e["held_s"] = EXP_TRY_AFTER_S
     assert await c._low_flow(s, hs, 35.0) == 33.0 and e["trial"]["v"] == 33.0  # noqa: SLF001
     rooms[:] = [{"navn": "Stue", "margen": -0.3, "tendens": -0.05, "om_3t": -0.45}]
+    # står opvarmningens rolige trin under prøven, er det ikke prøven, der holder rummet nede: den dømmes ikke
+    shows(30)
+    await c._low_flow(s, hs, 35.0)  # noqa: SLF001 – under grænsen: tiden begynder
+    hs["under_since"]["Stue"] -= EXP_UP_AFTER_S + 5
+    hs["low_t"] -= EXP_UP_AFTER_S
+    assert await c._low_flow(s, hs, 35.0) == 33.0 and e["trial"]["v"] == 33.0  # noqa: SLF001
+    assert "opvarmningens rolige trin" in c.flow_search(s)["tekst"]
+    shows(33)  # nu står fremløbet ved prøven
+    hs.pop("under_since", None)
     await c._low_flow(s, hs, 35.0)  # noqa: SLF001 – under grænsen: tiden begynder
     hs["under_since"]["Stue"] -= EXP_UP_AFTER_S + 5
     hs["low_t"] -= EXP_UP_AFTER_S
     assert await c._low_flow(s, hs, 35.0) == 34.0 and "33 °C holdt ikke" in hs["low_why"] and e["v"] == 34.0  # noqa: SLF001
     assert "33" in e["fail"] and "trial" not in e
     rooms[:] = [{"navn": "Gang", "margen": 0.3, "tendens": 0.0, "om_3t": 0.3}]
+    shows(34)
     e["held_s"] = EXP_TRY_AFTER_S
     assert await c._low_flow(s, hs, 35.0) == 34.0 and "trial" not in e  # noqa: SLF001 – 33 prøves ikke igen i 3 døgn
     # et rum under grænsen i en time uden prøve: målet og erfaringen 1 °C op – aldrig over loftet
@@ -1021,6 +1040,7 @@ async def test_flow_follows_experience(ha: HomeAssistant) -> None:
     hs["under_since"]["Stue"] -= EXP_UP_AFTER_S + 5
     hs["low_t"] -= EXP_UP_AFTER_S
     assert await c._low_flow(s, hs, 35.0) == 35.0 and e["v"] == 35.0  # noqa: SLF001
+    shows(35)
     hs["under_since"]["Stue"] -= EXP_UP_AFTER_S + 5
     hs["low_t"] -= EXP_UP_AFTER_S
     assert await c._low_flow(s, hs, 35.0) == 35.0 and e["v"] == 35.0  # noqa: SLF001 – loftet
@@ -1883,19 +1903,28 @@ async def test_low_flow_learns_only_when_its_own_target_is_written(ha: HomeAssis
     _exp(hs, 24.0)
     assert await c._low_flow(s, hs, 35.0) == 24.0
     e = hs["exp"]["-5"]
+    shows = lambda v: ha.states.async_set("climate.vp_flow", "heat", {"temperature": v, "min_temp": 20, "max_temp": 45})  # noqa: E731
+    shows(35)
     hs["low_tick"] = time.time() - 600
     hs["low_raise"] = 11.0  # planen forvarmer: det skrevne mål er 35, ikke 24
     await c._low_flow(s, hs, 35.0)
     assert e["held_s"] == 0
     hs["low_raise"] = 0.0
-    hs["guard"] = {"mål": 27.0, "grund": "stopværn"}
+    shows(27)
+    hs["guard"] = {"mål": 27.0, "grund": "stopværn"}  # værnet står over erfaringen
     hs["low_tick"] = time.time() - 600
     await c._low_flow(s, hs, 35.0)
     assert e["held_s"] == 0
     hs["guard"] = None
+    shows(24)
     hs["low_tick"] = time.time() - 600
     await c._low_flow(s, hs, 35.0)
     assert 590 <= e["held_s"] <= 610
+    # opvarmningens rolige trin under erfaringen tæller også (0.49.1): erfaringen er stadig det øverste
+    shows(22)
+    hs["low_tick"] = time.time() - 600
+    await c._low_flow(s, hs, 35.0)
+    assert 1190 <= e["held_s"] <= 1210
 
 
 def test_partial_hour_patterns() -> None:
@@ -2578,6 +2607,7 @@ async def test_low_flow_at_the_ceiling_says_so(ha: HomeAssistant) -> None:
     v = c.flow_search(s)
     assert v["status"] == "hæver" and v["tekst"].startswith("Hæver til 31 °C") and v["næste_ændring"]
     # Loftet er kommet under målet (ny kalibrering): målet følger med ned, og loggen siger det
+    ha.states.async_set("climate.vp_flow", "heat", {"temperature": 34.8, "min_temp": 20, "max_temp": 45})
     hs.update(low=34.8, low_t=time.time() - 3600)
     assert await c._low_flow(s, hs, 34.4) == 34.4  # noqa: SLF001
     assert hs["low"] == 34.4 and hs["low_why"].startswith("loftet er sænket til 34.4 °C – målet følger med (Stue har været under grænsen")
