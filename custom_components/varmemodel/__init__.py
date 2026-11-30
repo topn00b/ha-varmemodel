@@ -124,7 +124,15 @@ def _remove_retired(hass: HomeAssistant, entry: VarmemodelConfigEntry) -> None:
     0.37.0: valget »Fremløb efter start« (fremløbet følger nu husets prioritet).
     """
     reg = er.async_get(hass)
+    c = entry.runtime_data
+    # 0.47.0: knappen »Overtag hjælperne«, når der ikke er mere at overtage – og gulve for rum uden for planen uden gulv
+    floors_ok = {f"{entry.entry_id}_room_floor_{r['key']}" for r in c.rooms_cfg
+                 if r["in_plan"] or c.room_floor(r, vacation=False) is not None}
     for e in er.async_entries_for_config_entry(reg, entry.entry_id):
+        if (e.domain == "button" and e.unique_id == f"{entry.entry_id}_take_over_helpers" and not c.helpers_to_take_over()) or (
+                e.domain == "number" and "_room_floor_" in e.unique_id and e.unique_id not in floors_ok):
+            reg.async_remove(e.entity_id)
+            continue
         if (e.domain == "sensor" and e.unique_id.endswith(("_cop", "_curve", "_plan_shift"))) or (
                 e.domain == "number" and e.unique_id.endswith(("_flow_over_curve", "_preload", "_air_sp_min", "_air_sp_max", "_air_sp_step",
                                                                 "_air_down_margin", "_air_preload_max", "_flow_margin", "_dhw_bath"))) or (

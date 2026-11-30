@@ -54,7 +54,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: VarmemodelConfigEntry, a
             self.async_write_ha_state()
 
     for r in c.rooms_cfg:
-        if r.get("subentry_id") and c.room_source(r) is not None:
+        # rum i planen – eller med et gulv (et rum uden for planen og uden gulv har intet at sætte)
+        if r.get("subentry_id") and c.room_source(r) is not None and (r["in_plan"] or c.room_floor(r, vacation=False) is not None):
             async_add_entities([RoomFloorNumber(r)], config_subentry_id=r["subentry_id"])
     # Elpatronens effekt – kun når en elpatron er valgt (0.47.0)
     if any(s.kind == SOURCE_HYDRONIC and s.eid(CONF_DHW_HEATER) for s in c.sources.values()):

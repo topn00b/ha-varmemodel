@@ -5160,12 +5160,12 @@ class VarmemodelCoordinator(HouseControl):
 
     def _loop_num(self, eid: str | None) -> float | None:
         """Fordelerens fremløb/retur (0.47.0): rørfølere falder ofte kort ud – den sidst kendte gyldige værdi bruges i højst
-        HOLD_S, og urimelige værdier (under 1 °C eller over 90 °C) springes over. Så kan de rå følere vælges direkte."""
+        HOLD_S, og urimelige værdier (under 1 °C eller fra 85 °C) springes over. Så kan de rå følere vælges direkte."""
         if not eid:
             return None
         v = self._state_num(eid)
         now = time.time()
-        if v is not None and 1.0 < v < 90.0:
+        if v is not None and 1.0 < v < 85.0:  # 85 °C og derover: en rørføler, der fejler (fx en DS18B20 ved opstart)
             self.last_known[eid] = [v, now]
             return v
         lk = self.last_known.get(eid)

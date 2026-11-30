@@ -2163,6 +2163,16 @@ async def test_own_price_zones_and_price_cap(ha: HomeAssistant) -> None:
         assert zone.state == "red" and c.live_blocked()
     # zonerne huskes hen over en genstart, til priserne er der igen
     assert c.air["zones"] == zone.attributes["schedule"]
+    # kvarterets egen opdatering af føleren kører i hændelsesløkken (0.47.1: før en fejl i loggen hvert kvarter)
+    from datetime import timedelta as _td
+
+    from pytest_homeassistant_custom_component.common import async_fire_time_changed
+
+    nxt = dt_util.utcnow().replace(second=1, microsecond=0)
+    nxt = nxt + _td(minutes=15 - nxt.minute % 15)
+    async_fire_time_changed(ha, nxt)
+    await ha.async_block_till_done()
+    assert ha.states.get(zone.entity_id).state in ("green", "yellow", "red")
 
 
 async def test_take_over_helpers_thermostats_and_circulation(ha: HomeAssistant, monkeypatch) -> None:

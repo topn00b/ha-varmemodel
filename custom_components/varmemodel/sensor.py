@@ -8,7 +8,7 @@ from typing import Any
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorStateClass
 from homeassistant.const import EntityCategory
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.util import dt as dt_util
 
@@ -714,8 +714,12 @@ class PriceZoneSensor(VarmemodelEntity, SensorEntity):
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
-        # Zonen skifter på kvarteret – også mellem planens gennemregninger
-        self.async_on_remove(async_track_time_change(self.hass, lambda _now: self.async_write_ha_state(), minute=[0, 15, 30, 45], second=1))
+        # Zonen skifter på kvarteret – også mellem planens gennemregninger (et @callback, så det kører i hændelsesløkken)
+        @callback
+        def _tick(_now: Any) -> None:
+            self.async_write_ha_state()
+
+        self.async_on_remove(async_track_time_change(self.hass, _tick, minute=[0, 15, 30, 45], second=1))
 
     @property
     def native_value(self) -> str | None:
