@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.51.0';
+  const VERSION = '0.52.0';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -31,6 +31,13 @@
     const l = LASTV[e]; return l && Date.now() - l[1] < 1800e3 ? l[0] : null;
   };
   const at = (h, e) => (st(h, e) || {}).attributes || {};
+  // Husets priszone pr. time (0.52.0): {ms: 'g'|'y'|'r'} fra zone-sensorens »schedule« (timer siden 1970 i UTC | én kode pr.
+  // time) – samme zone som boksen øverst og planen, så alle kortets prisfarver siger det samme
+  const zoneHours = (h, e) => {
+    const [s0, codes] = String(at(h, e).schedule || '').split('|'); const out = {};
+    if (codes && Number.isFinite(+s0)) for (let i = 0; i < codes.length; i++) out[(+s0 + i) * 3600e3] = codes[i];
+    return out;
+  };
   const isOn = (h, e) => (st(h, e) || {}).state === 'on';
   // Tal i tekster fra integrationen (Python skriver punktum): vis dansk komma – kun mellem to cifre
   const da = (s) => String(s ?? '').replace(/(\d)\.(\d)/g, '$1,$2');
@@ -263,6 +270,45 @@
           this._h.callService(dom, svc, data); el.blur();
         });
         r.addEventListener('toggle', (ev) => { const d = ev.target; if (d && d.id) { if (d.open) this._open.add(d.id); else this._open.delete(d.id); } }, true);
+        // Mobil (0.52.0 – brugeren 30/11-2026: »Hvorfor kan jeg ikke holde på timerne og se prisen på mobil? På pc kan jeg
+        // mouse hover«): en telefon viser ikke hover-teksten (title). Tryk eller hold på et felt – en time, en søjle, et
+        // punkt – og teksten står over fingeren; glid hen over timerne for at se dem efter hinanden. Musen bruger stadig hover.
+        const tipText = (el) => {
+          for (let x = el; x && x !== r && x.nodeType === 1; x = x.parentNode) {
+            const t = x.getAttribute('title'); if (t) return t;
+            const c = [...x.children].find((y) => String(y.tagName).toLowerCase() === 'title'); if (c) return c.textContent;
+            if (x.tagName === 'HA-CARD') break;
+          }
+          return null;
+        };
+        const hideTip = (ms) => {
+          clearTimeout(this._tipT);
+          this._tipT = setTimeout(() => { const t = r.querySelector('.vmtip'); if (t) t.style.display = 'none'; this._tipUntil = 0; }, ms);
+        };
+        const showTip = (ev) => {
+          const el = (r.elementFromPoint && r.elementFromPoint(ev.clientX, ev.clientY)) || ev.target;
+          const txt = el && tipText(el); const card = r.querySelector('ha-card');
+          if (!txt || !card) return false;
+          let tip = card.querySelector('.vmtip');
+          if (!tip) { tip = document.createElement('div'); tip.className = 'vmtip'; card.appendChild(tip); }
+          tip.textContent = txt; tip.style.display = 'block';
+          const cr = card.getBoundingClientRect(); const tw = tip.offsetWidth; const th = tip.offsetHeight;
+          const x = Math.min(cr.width - tw - 4, Math.max(4, ev.clientX - cr.left - tw / 2));
+          const y = ev.clientY - cr.top - th - 22;
+          tip.style.left = `${x}px`; tip.style.top = `${y >= 0 ? y : ev.clientY - cr.top + 24}px`;
+          clearTimeout(this._tipT); this._tipUntil = Date.now() + 4000;
+          return true;
+        };
+        r.addEventListener('pointerdown', (ev) => {
+          if (ev.pointerType === 'mouse') return;
+          this._tipOn = showTip(ev); if (!this._tipOn) hideTip(0);
+        }, { passive: true });
+        r.addEventListener('pointermove', (ev) => { if (ev.pointerType !== 'mouse' && this._tipOn) showTip(ev); }, { passive: true });
+        for (const e of ['pointerup', 'pointercancel']) {
+          r.addEventListener(e, (ev) => { if (ev.pointerType !== 'mouse' && this._tipOn) { this._tipOn = false; hideTip(2500); } }, { passive: true });
+        }
+        // hold på et felt: ingen telefonmenu oven i teksten
+        r.addEventListener('contextmenu', (ev) => { if (this._tipOn || Date.now() < (this._tipUntil || 0)) ev.preventDefault(); });
         // Brugeren ruller (i en bred tabel eller hen over kortet): vent med at tegne om, ellers hopper tabellen tilbage
         const move = () => { this._moved = Date.now(); };
         for (const ev of ['touchmove', 'wheel']) r.addEventListener(ev, move, { passive: true });
@@ -272,6 +318,7 @@
       const ae = this.shadowRoot.activeElement;
       if (ae && ['SELECT', 'INPUT'].includes(ae.tagName)) { clearTimeout(this._tmE); this._tmE = setTimeout(() => this._draw(), 1500); return; }
       if (!force && Date.now() - (this._moved || 0) < 1200) { clearTimeout(this._tmE); this._tmE = setTimeout(() => this._draw(), 1300); return; }
+      if (!force && Date.now() < (this._tipUntil || 0)) { clearTimeout(this._tmE); this._tmE = setTimeout(() => this._draw(), 1000); return; }
       checkVersion(this._h, () => this._draw(true));
       const vm = discover(this._h);
       let body;
@@ -1069,7 +1116,8 @@
   .zb{color:#fff;font-weight:700}.zb .z{font-size:16px}.zb .sub{font-weight:500;font-size:13px;opacity:.95}
   .afv{flex:1 1 240px}.zn{flex:1 1 380px}.note{flex:1 1 220px}
   .zl{display:grid;grid-template-columns:86px 1fr;align-items:center;column-gap:8px;margin-top:3px}
-  .zr{display:flex;gap:1px;height:13px}.zr.v{height:8px}.zr i{flex:1;border-radius:2px}
+  .zr{display:flex;gap:1px;height:13px;touch-action:pan-y;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}.zr.v{height:8px}.zr i{flex:1;border-radius:2px}
+  ha-card{position:relative}.vmtip{position:absolute;z-index:9;display:none;pointer-events:none;max-width:min(320px,90%);background:var(--card-background-color,#1c1c1c);color:var(--primary-text-color,#e1e1e1);border:1px solid var(--divider-color,#8886);border-radius:8px;padding:5px 9px;font-size:13px;line-height:1.35;box-shadow:0 3px 10px rgba(0,0,0,.35);white-space:normal}
   .zr i.p{filter:saturate(.35) brightness(.85)}.zr i.n{outline:2px solid var(--primary-text-color)}
   .zt{position:relative;height:13px;font-size:11px;color:var(--secondary-text-color)}.zt span{position:absolute;transform:translateX(-50%)}
   details summary{cursor:pointer;color:var(--secondary-text-color);font-size:12px;margin-top:4px}
@@ -1221,7 +1269,8 @@
       const ce = main && main.e('command'); const cs = st(h, ce);
       if (cs && cs.state !== 'unknown' && (cs.state === 'heat') !== (pst === 'heat')) plan += ` · styring: ${cs.state === 'heat' ? 'on' : 'off'}${cs.attributes.bound_until ? ` til ${when(cs.attributes.bound_until)}` : ''} (${cs.attributes.reason || ''})`;
       const bg = zc || 'var(--primary-color)';
-      const zone = `<div class="b zb" style="background:${bg};border-color:${bg}"><div class="z">${z ? `${ico} ${esc(z.toUpperCase())} · ` : ''}${fmt(price, 2)} kr/kWh el</div>`
+      const zDa = { green: 'grøn', yellow: 'gul', red: 'rød' }[zl] || z;
+      const zone = `<div class="b zb" style="background:${bg};border-color:${bg}"><div class="z">${z ? `${ico} ${esc(zDa.toUpperCase())} · ` : ''}${fmt(price, 2)} kr/kWh el</div>`
         + `<div class="sub">Plan: ${esc(plan)}${this.dry(h, vm) ? ' (styrer ikke endnu)' : ''}${flags.length ? ' · ' + esc(flags.join(' · ')) : ''}</div></div>`;
       const notes = (c.notes || []).map((n) => { const v = n.attribute ? at(h, n.entity)[n.attribute] : (st(h, n.entity) || {}).state; return v ? `<div>${esc(v).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>')}</div>` : ''; }).join('');
       // Bred skærm med vandbåren kilde: knapperne står i diagrammets øverste række (se wideSvg)
@@ -1246,6 +1295,11 @@
       if (!keys.length) return '<span class="mut">Ingen plan endnu</span>';
       const pr = keys.map((k) => P[k].price).filter((x) => x != null).sort((a, b) => a - b);
       const q1 = pr[Math.floor(pr.length / 3)], q2 = pr[Math.floor((2 * pr.length) / 3)];
+      // Husets zone pr. time (0.52.0): samme zone som boksen øverst og planen – billigste tredjedel af hvert døgn grøn,
+      // dyreste rød (og over prisloftet). Før farvede strimlen selv efter tredjedele af alle viste priser (i dag og i morgen
+      // tilsammen), så en billig morgendag gjorde aftenens grønne timer gule. Uden husets zone: den gamle regel
+      const ZN = zoneHours(h, this._c.zone || vm.e('price_zone'));
+      const ZC = { g: [GR, 'grøn'], y: [YE, 'gul'], r: [RE, 'rød'] };
       // Vandbårne kilder i kW varme; luft-luft-kilder i kW el (deres varme måles ikke)
       const HM = [...hyd, ...air].map((s) => {
         const a = at(h, s.plan); const m = {}; const isAir = s.kind !== 'hydronic';
@@ -1262,8 +1316,9 @@
         if (!keys.some((k) => k >= s0 && k < s1)) continue;
         const lbl = dd === 0 ? 'I dag' : dd === 1 ? 'I morgen' : day.toLocaleDateString('da-DK', { weekday: 'long' });
         rows += `<div class="zl"><span>${lbl} · pris</span><div class="zr">${cells(day, (k, i, cl) => {
-          const p = P[k]; const col = !p ? 'var(--divider-color)' : p.blocked ? RE : p.price <= q1 ? GR : p.price <= q2 ? YE : OR;
-          return `<i class="${cl}" style="background:${col}" title="${hh(i)}:00 · ${p ? fmt(p.price, 2) + ' kr/kWh el' + (p.blocked ? ' · blokeret' : '') : 'ingen pris'}"></i>`;
+          const p = P[k]; const z = ZC[ZN[k]];
+          const col = !p ? 'var(--divider-color)' : p.blocked ? RE : z ? z[0] : p.price <= q1 ? GR : p.price <= q2 ? YE : OR;
+          return `<i class="${cl}" style="background:${col}" title="${hh(i)}:00 · ${p ? fmt(p.price, 2) + ' kr/kWh el' + (z ? ` · ${z[1]}` : '') + (p.blocked ? ' · blokeret' : '') : 'ingen pris'}"></i>`;
         })}</div></div>`;
         for (const x of HM) {
           if (x.none) { rows += `<div class="zl"><span class="mut sm">↳ ${esc(x.s.name)}</span><span class="mut sm">ingen plan endnu</span></div>`; continue; }
@@ -1732,7 +1787,8 @@
       for (const x of pa.history || []) P[Date.parse(x.t)] = { ...P[Date.parse(x.t)], ...x }; for (const x of pa.plan || []) P[Date.parse(x.t)] = { ...P[Date.parse(x.t)], ...x };
       const prs = Object.values(P).map((x) => x.price).filter((x) => x != null).sort((a, b) => a - b);
       const q1 = prs[Math.floor(prs.length / 3)], q2 = prs[Math.floor((2 * prs.length) / 3)];
-      const pc = (x) => (!x ? '#9aa0a6' : x.blocked ? RE : x.price <= q1 ? GR : x.price <= q2 ? YE : OR);
+      const ZN = zoneHours(h, this._c.zone || vm.e('price_zone')); const ZC = { g: GR, y: YE, r: RE };
+      const pc = (x, t) => (!x ? '#9aa0a6' : x.blocked ? RE : ZC[ZN[t]] || (x.price <= q1 ? GR : x.price <= q2 ? YE : OR));
       const nowH = new Date(); nowH.setMinutes(0, 0, 0); const nk = nowH.getTime();
       const got = {}; for (const r of rows || []) got[r.t] = r.v;
       const slots = []; for (let i = -23; i <= 12; i++) { const t = nk + i * 3600e3; slots.push({ t, past: i <= 0, v: i <= 0 ? got[t] ?? null : (P[t] ? (P[t].el_kw ?? P[t].heat_kw ?? 0) : null), p: P[t] }); }
@@ -1740,7 +1796,7 @@
       const W = 420, HB = 90, bw = W / slots.length;
       let svg = `<svg viewBox="0 0 ${W} ${HB + 20}" class="kw">`;
       slots.forEach((x, i) => {
-        if (x.v === null) return; const ht = Math.max(1, (HB * x.v) / mx); const col = pc(x.p);
+        if (x.v === null) return; const ht = Math.max(1, (HB * x.v) / mx); const col = pc(x.p, x.t);
         svg += `<rect x="${(i * bw + 1).toFixed(1)}" y="${(HB - ht).toFixed(1)}" width="${(bw - 2).toFixed(1)}" height="${ht.toFixed(1)}" rx="1.5" fill="${x.past ? col : 'none'}" stroke="${col}" stroke-width="${x.past ? 0 : 1.5}"${x.past ? '' : ' stroke-dasharray="3 2"'}><title>${hh(new Date(x.t).getHours())}:00 · ${fmt(x.v, 2)} kWh el${x.past ? '' : ' (plan)'}${x.p && x.p.price != null ? ` · ${fmt(x.p.price, 2)} kr/kWh el` : ''}</title></rect>`;
       });
       svg += `<line x1="${(24 * bw).toFixed(1)}" y1="0" x2="${(24 * bw).toFixed(1)}" y2="${HB}" stroke="var(--primary-text-color)" stroke-width="1" stroke-dasharray="2 2"/>`;
@@ -1754,7 +1810,7 @@
       const dbar = days.map((x, i) => `<div class="db"><i style="height:${Math.round((48 * (x.v || 0)) / dm)}px"></i><span>${fmt(x.v, 1)}</span><span class="mut">${i === 6 ? 'i dag' : new Date(x.a).toLocaleDateString('da-DK', { weekday: 'short' }).replace('.', '')}</span></div>`).join('');
       let K = '', S = '';
       K += `<div class="b"><div class="pvh">kWh el<span class="mut sm"> · pr. time, 24 t tilbage og planen 12 t frem</span></div>${rows ? svg : '<div class="mut sm">henter …</div>'}`
-        + `<div class="sm"><span class="sw" style="background:${GR}"></span>billig <span class="sw" style="background:${YE}"></span>middel <span class="sw" style="background:${OR}"></span>dyr <span class="sw" style="background:${RE}"></span>rød · stiplet = plan</div>`
+        + `<div class="sm">${Object.keys(ZN).length ? `<span class="sw" style="background:${GR}"></span>grøn <span class="sw" style="background:${YE}"></span>gul <span class="sw" style="background:${RE}"></span>rød (husets zone)` : `<span class="sw" style="background:${GR}"></span>billig <span class="sw" style="background:${YE}"></span>middel <span class="sw" style="background:${OR}"></span>dyr <span class="sw" style="background:${RE}"></span>rød`} · stiplet = plan</div>`
         + `<div class="sm" style="margin-top:6px">I dag <b>${fmt(today, 1)} kWh el</b> · i går ${M(h, s.e('el_yesterday'), 1, 'kWh el')} · snit 7 døgn ${M(h, s.e('el_week'), 1, 'kWh el')}</div>`
         + `<div class="dbs">${dbar}</div></div>`;
       // trinene: hvad hvert trin gør og hvad det lærte trin bruger
@@ -1774,7 +1830,7 @@
           const nv = num(x.niveau); const nk = asa.trin != null && x.trin === asa.ikke_nok;
           const lowSp = num(asa.laveste); const up = lowSp !== null && num(x.setpunkt) !== null && x.setpunkt < lowSp;
           tr += `<div class="tr${x.trin === cur ? ' on' : ''}${x.trin === asa.mål_trin ? ' mt' : ''}"${sep}><span class="tn">${x.trin}</span><span class="tl2"${nk ? ' title="var ikke nok for lidt siden – prøves ikke igen med det samme"' : ''}>${esc(x.blæser || '')} · ${up ? `<span title="trinnets eget setpunkt er ${fmt(x.setpunkt, 1)} °C – holdes på stigens laveste setpunkt">${fmt(lowSp, 1)} °C ↑</span>` : `${fmt(x.setpunkt, 1)} °C`}${asa['føler'] && nv !== null ? ` <span class="mut">(${sgn(nv, 1)})</span>` : ''}${nk ? ' <span class="mut">✕</span>' : ''}</span>`
-            + `<span class="tbar"><i style="width:${w !== null ? Math.round((100 * w) / wmx) : 0}%${x.w_kilde && x.w_kilde !== 'trin' ? ';opacity:.45' : ''}"></i></span><span class="tw">${w !== null ? `${fmt(w, 0)} W${mk(x.w_kilde)} · ${fmt(w / 1000, 2)} kWh el/t` : '<span class="mut">ikke lært</span>'}${num(x.varme_c_t) !== null ? ` · <b title="varme pr. time til de rum, der mangler den (stigen er sorteret efter det)">${fmt(x.varme_c_t, 2)} °C/t</b>` : num(x.grader_pr_kwh_el) !== null && eb > 0 ? ` · <b title="rummenes varme pr. kWh el i forhold til det bedste trin">${fmt((100 * x.grader_pr_kwh_el) / eb, 0)} %</b>${mk(x.virkning_kilde)}` : ''}</span></div>`;
+            + `<span class="tbar"><i style="width:${w !== null ? Math.round((100 * w) / wmx) : 0}%${x.w_kilde && x.w_kilde !== 'trin' ? ';opacity:.45' : ''}"></i></span><span class="tw">${w !== null ? `${fmt(w, 0)} W${mk(x.w_kilde)}${x['w_målinger'] != null ? ` <span class="mut" title="målinger af forbruget på denne blæser og temperatur">(${x['w_målinger']})</span>` : ''}${num(x.w_brugt) !== null ? ` <span class="mut" title="samme blæser er målt lavere på en højere temperatur – stigen regner med snittet">→ ${fmt(x.w_brugt, 0)} W</span>` : ''} · ${fmt(w / 1000, 2)} kWh el/t` : `<span class="mut">ikke målt${x['w_målinger'] ? ` (${x['w_målinger']} af 3 målinger)` : ''}</span>`}${num(x.varme_c_t) !== null ? ` · <b title="varme pr. time til de rum, der mangler den (stigen er sorteret efter det)">${fmt(x.varme_c_t, 2)} °C/t</b>` : num(x.grader_pr_kwh_el) !== null && eb > 0 ? ` · <b title="rummenes varme pr. kWh el i forhold til det bedste trin">${fmt((100 * x.grader_pr_kwh_el) / eb, 0)} %</b>${mk(x.virkning_kilde)}` : ''}</span></div>`;
         }
         // Rummenes varme pr. kWh el for hver blæser: viser, om et fjernt rum får del i varmen ved lav blæser
         const rf = asa.rum_pr_blæser; let rft = '';
@@ -1782,10 +1838,10 @@
           const fansL = Object.keys(rf); const roomsL = [...new Set(fansL.flatMap((f) => Object.keys(rf[f])))];
           rft = `<details id="rumBlaeser-${esc(s.id)}"${this._open.has(`rumBlaeser-${s.id}`) ? ' open' : ''}><summary class="sm">Rummenes varme pr. kWh el for hver blæser</summary><div class="wrap"><table><tr><th>rum</th>${fansL.map((f) => `<th class="n">${esc(f)}</th>`).join('')}</tr>`
             + roomsL.map((r) => `<tr><td>${esc(r)}</td>${fansL.map((f) => { const v = rf[f][r]; return `<td class="n">${v ? `${fmt(v.grader_pr_kwh_el, 2)}${num(v.usikkerhed) !== null ? ` <span class="mut">±${fmt(v.usikkerhed, 2)}</span>` : ''} <span class="mut">(${v['målinger']}${v['døgn'] != null ? ` kv., ${v['døgn']} døgn` : ''})</span>` : '–'}</td>`; }).join('')}</tr>`).join('')
-            + '</table></div><div class="sm mut">°C pr. kWh el (antal kvarterer). ± = usikkerheden (2 standardfejl). Stigen bygger kun på fakta: en blæser tæller først, når den er målt på mindst 3 døgn, og kun den del af en forskel, der er større end usikkerheden. Så sorterer tallene stigen efter den varme, trinene giver de rum, der mangler den – fx powerful frem for højeste blæser på en højere temperatur, når kun powerful når et fjernt rum. Den første time efter en start lærer stigen ikke af.</div></details>';
+            + '</table></div><div class="sm mut">°C pr. kWh el (antal kvarterer). ± = usikkerheden (2 standardfejl). Stigen bygger kun på fakta: en blæser tæller først, når den er målt på mindst 3 døgn, og kun den del af en forskel, der er større end usikkerheden. Så sorterer tallene stigen efter den varme, trinene giver de rum, der mangler den – fx powerful frem for højeste blæser på en højere temperatur, når kun powerful når et fjernt rum. Rummenes varme læres ikke den første time efter en start; forbruget læres, når trinnet har holdt et kvarter.</div></details>';
         }
         S += `<div class="b"><div class="pvh">Stigen<span class="mut sm"> · ${asa.nat ? 'nat' : 'dag'}, ${asa.min_blæser ? `blæser ${esc(asa.min_blæser)}–${esc(asa.maks_blæser || '–')}` : `maks. blæser ${esc(asa.maks_blæser || '–')}`}${asa.prioritet ? ` · ${esc(OPT_NAMES[asa.prioritet] || asa.prioritet)}` : ''} · nu trin ${cur ?? '–'}${asa.efter_data ? ` · sorteret efter varme til ${esc(Object.keys(asa.efter_data.rum || {}).join(' og '))}${asa.efter_data.fravalgt ? ` (${asa.efter_data.fravalgt} af ${asa.efter_data.trin_i_alt} trin fravalgt)` : ''}` : asa['venter_på_data'] ? ` · fast stige – ${esc(asa['venter_på_data'])}` : ''}${asa.el_mål_w ? ` · planens el-mål ${fmt(asa.el_mål_w, 0)} W${asa.mål_trin != null ? ` (trin ${asa.mål_trin})` : ' (lærer stadig trinene)'}` : ''}${asa.kører_nu ? ` · kører ${esc(String(asa.kører_nu).replace(/ \+(-?)(\d+)\.(\d)$/, (m, ng, i1, d1) => ` ${ng ? '−' : '+'}${i1},${d1}`))}` : ''}${asa.afrimninger_24t ? ` · ${asa.afrimninger_24t} afrimning${asa.afrimninger_24t === 1 ? '' : 'er'} det seneste døgn${asa.seneste_afrimning ? ` (seneste ${when(asa.seneste_afrimning)})` : ''}` : ''}</span></div>`
-          + `<div class="sm" style="margin-bottom:4px">${esc(da(asa.grund || ''))}${asa.styrer ? '' : ' <span class="mut">(anbefaling – Varmemodel styrer ikke)</span>'}</div><div class="trs" data-e="${esc(ase)}">${tr}</div><div class="sm mut" style="margin-top:4px"><b style="color:var(--info-color,#3b82c4)">Fyldt blå</b> = trinnet nu · <b>stiplet ramme</b> = planens mål-trin · <span style="color:#f2711c">orange bjælke</span> = lært forbrug (W) · ✕ = var ikke nok for lidt siden</div>${how(`stHow-${s.id}`, 'Sådan virker stigen', `${asa['føler'] ? `Temperaturerne måles fra føleren ved enheden (${esc(OPT_NAMES[asa['føler']] || asa['føler'])}, nu ${fmt(asa['føler_temp'], 1)} °C): laveste trin ligger ${fmt(asa.laveste_under_føleren, 1)} °C under den – dér kører varmepumpen på sin laveste effekt uden selv at stoppe – og setpunkterne følger føleren, så et trin er et bestemt arbejde for varmepumpen. Tallet i parentes er trinnets afstand til føleren. ${num(asa.laveste) !== null ? `Laveste setpunkt: ${fmt(asa.laveste, 1)} °C – der skal mindst være så varmt ved enheden, som rummene skal holde; ↑ = trinnets eget setpunkt ligger lavere og holdes dér. ` : ''}Højeste setpunkt: ${fmt(asa.top, 1)} °C. ` : ''}<b>Op</b>, når et rum er under sit gulv: først blæseren et trin op; fra højeste blæser den næste temperatur – stadig på højeste blæser. <b>Ned</b>, når alle rum har overskud: ét trin ad gangen gennem alle blæsere på temperaturen, før temperaturen falder – så stigen finder den kombination af temperatur og blæser, der lige netop holder rummene. Et trin, der lige var for lidt, prøves først igen, når overskuddet har holdt dobbelt så længe. % = varme i rummene pr. kWh el i forhold til det bedste trin (lært af rumfølerne, efter afkøling og opdrift fra stueplanen). <b>(delt)</b> = målt på samme temperatur med en anden blæser; <b>(skøn)</b> = mellem de nærmeste lærte temperaturer. Når trinene er målt, går stigen mod det trin, der dækker planens varme for mindst el. <b>Efter data</b> (kun på fakta: mindst to blæsere målt på 3 døgn i de rum, der mangler varme, og en forskel mellem dem, der er større end usikkerheden): trinene står i rækkefølge efter den varme, de giver dé rum pr. time – blæserens målte varme i rummet × trinnets el – og trin, et andet slår på både forbrug og varme, er fravalgt. Forbruget på samme blæser regnes stigende med temperaturen. Op går så til det trin, der giver mest ekstra varme pr. ekstra watt, og powerful er et trin som de andre. Indtil fakta er der, kører den faste stige. Prioritet: <b>økonomi</b> – et trin prøves i 30 min., og der skrues kun op, når det kolde rum stiger langsommere, end planen regner med; <b>balance</b> – der skrues op, når det stiger under 0,2 °C/t; <b>komfort</b> – et trin op hvert kvarter, til rummet er over gulvet.`)}${rft}</div>`;
+          + `<div class="sm" style="margin-bottom:4px">${esc(da(asa.grund || ''))}${asa.styrer ? '' : ' <span class="mut">(anbefaling – Varmemodel styrer ikke)</span>'}</div><div class="trs" data-e="${esc(ase)}">${tr}</div><div class="sm mut" style="margin-top:4px"><b style="color:var(--info-color,#3b82c4)">Fyldt blå</b> = trinnet nu · <b>stiplet ramme</b> = planens mål-trin · <span style="color:#f2711c">orange bjælke</span> = lært forbrug (W) · ✕ = var ikke nok for lidt siden</div>${how(`stHow-${s.id}`, 'Sådan virker stigen', `${asa['føler'] ? `Temperaturerne måles fra føleren ved enheden (${esc(OPT_NAMES[asa['føler']] || asa['føler'])}, nu ${fmt(asa['føler_temp'], 1)} °C): laveste trin ligger ${fmt(asa.laveste_under_føleren, 1)} °C under den – dér kører varmepumpen på sin laveste effekt uden selv at stoppe – og setpunkterne følger føleren, så et trin er et bestemt arbejde for varmepumpen. Tallet i parentes er trinnets afstand til føleren. ${num(asa.laveste) !== null ? `Laveste setpunkt: ${fmt(asa.laveste, 1)} °C – der skal mindst være så varmt ved enheden, som rummene skal holde; ↑ = trinnets eget setpunkt ligger lavere og holdes dér. ` : ''}Højeste setpunkt: ${fmt(asa.top, 1)} °C. ` : ''}<b>Op</b>, når et rum er under sit gulv: først blæseren et trin op; fra højeste blæser den næste temperatur – stadig på højeste blæser. <b>Ned</b>, når alle rum har overskud: ét trin ad gangen gennem alle blæsere på temperaturen, før temperaturen falder – så stigen finder den kombination af temperatur og blæser, der lige netop holder rummene. Et trin, der lige var for lidt, prøves først igen, når overskuddet har holdt dobbelt så længe. % = varme i rummene pr. kWh el i forhold til det bedste trin (lært af rumfølerne, efter afkøling og opdrift fra stueplanen). Forbruget (W) er trinnets egne målinger på blæseren og temperaturen (tallet i parentes er antallet; mindst 3) – også de første 14 døgns historik. Intet lånes fra andre blæsere. For virkningen (%): <b>(delt)</b> = målt på samme temperatur med en anden blæser; <b>(skøn)</b> = mellem de nærmeste lærte temperaturer. Når trinene er målt, går stigen mod det trin, der dækker planens varme for mindst el. <b>Efter data</b> (kun på fakta: mindst to blæsere målt på 3 døgn i de rum, der mangler varme, og en forskel mellem dem, der er større end usikkerheden): trinene står i rækkefølge efter den varme, de giver dé rum pr. time – blæserens målte varme i rummet × trinnets el – og trin, et andet slår på både forbrug og varme, er fravalgt. Forbruget på samme blæser regnes stigende med temperaturen. Op går så til det trin, der giver mest ekstra varme pr. ekstra watt, og powerful er et trin som de andre. Indtil fakta er der, kører den faste stige. Prioritet: <b>økonomi</b> – et trin prøves i 30 min., og der skrues kun op, når det kolde rum stiger langsommere, end planen regner med; <b>balance</b> – der skrues op, når det stiger under 0,2 °C/t; <b>komfort</b> – et trin op hvert kvarter, til rummet er over gulvet.`)}${rft}</div>`;
       }
       L += settingsPanel(h, s);
       const R = `<div class="sm" style="margin-bottom:6px">${(c.hours || [0, 3, 6, 12]).map((x) => `<span class="pill${x === k ? ' on' : ''}" data-k="${x}">${x === 0 ? 'nu' : `om ${x} t`}</span>`).join(' ')}</div>`

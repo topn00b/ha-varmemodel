@@ -255,25 +255,26 @@ def test_min_fan_shapes_the_ladder() -> None:
 
 
 def test_what_one_step_learns_is_shared_with_the_others() -> None:
-    """Nat og dag har hver sin maks. blæser og dermed hver sine trin, men samme setpunkt over gulvet: et trin uden egne
-    målinger bruger de andre blæseres tal for samme setpunkt (»delt«) og ellers et skøn mellem de nærmeste lærte
-    setpunkter (»skøn«). Egne målinger går altid forud; blæsere uden for stigen (»Auto«) deles ikke."""
-    from custom_components.varmemodel.air_control import eff_lookup, split_label, w_lookup
+    """Virkningen deles: nat og dag har hver sin maks. blæser og dermed hver sine trin, men samme setpunkt over gulvet – et
+    trin uden egne målinger bruger de andre blæseres tal for samme setpunkt (»delt«) og ellers et skøn mellem de nærmeste
+    lærte setpunkter (»skøn«). Forbruget deles ikke (0.52.0): det er trinnets egne målinger pr. blæser og setpunkt, i
+    udebåndet, ellers ved alle udetemperaturer – og først med mindst W_MIN_N målinger."""
+    from custom_components.varmemodel.air_control import W_MIN_N, eff_lookup, split_label, w_count, w_key, w_own
 
     assert split_label("HighMid +0.5|vent til@0") == ("HighMid", 0.5, "|vent til", "0")
     assert split_label("quiet +0.0") == ("quiet", 0.0, "", None) and split_label("High +3.0@-5") == ("High", 3.0, "", "-5")
     assert split_label("noget andet") is None
     fans = {"quiet", "Low", "Mid", "HighMid", "High"}
-    w = {"HighMid +0.5": 312, "HighMid +0.5@0": 313, "HighMid +3.0": 625, "HighMid +3.0@0": 611, "Auto +2.0": 9999, "High +3.0": 438}
-    assert w_lookup(w, "HighMid", 0.5, "0", fans) == (313, "trin")  # egne målinger i udebåndet
-    assert w_lookup(w, "HighMid", 0.5, "-10", fans) == (312, "trin")  # egne målinger uden for båndet
-    assert w_lookup(w, "High", 0.5, "0", fans) == (313, "delt")  # dagens trin låner nattens tal (udebåndet først)
-    assert w_lookup(w, "High", 0.5, "-10", fans) == (312, "delt")
-    assert w_lookup(w, "Mid", 3.0, None, fans) == (round((625 + 438) / 2), "delt")
-    est, src = w_lookup(w, "High", 1.5, "0", fans)  # mellem +0,5 (312) og +3,0 (snit 531,5)
-    assert src == "skøn" and abs(est - (312 + (531.5 - 312) * 1.0 / 2.5)) <= 1
-    assert w_lookup(w, "High", 0.0, None, fans) == (312, "skøn")  # under det laveste lærte: det nærmeste
-    assert w_lookup({}, "High", 0.5) == (None, None) and w_lookup({"Auto +2.0": 400}, "High", 2.0, None, fans) == (None, None)
+    assert w_key("powerful", 20) == "powerful|20.0" and w_key("High", 21.0, "0") == "High|21.0@0"
+    w = {"HighMid|20.0": 312, "HighMid|20.0@0": 313, "HighMid|21.0": 625, "High|21.0": 438, "High|21.0@0": 470}
+    n = {"HighMid|20.0": 20, "HighMid|20.0@0": W_MIN_N, "HighMid|21.0": 9, "High|21.0": W_MIN_N, "High|21.0@0": W_MIN_N - 1}
+    assert w_own(w, n, "HighMid", 20.0, "0") == (313, "trin", W_MIN_N)  # egne målinger i udebåndet
+    assert w_own(w, n, "HighMid", 20.0, "-10") == (312, "trin", 20)  # uden for båndet: alle udetemperaturer
+    assert w_own(w, n, "High", 21.0, "0") == (438, "trin", W_MIN_N)  # for få målinger i båndet: alle udetemperaturer
+    # intet lånes: hverken fra en anden blæser på samme temperatur eller fra samme blæser på en anden temperatur
+    assert w_own(w, n, "High", 20.0, "0") == (None, None, 0) and w_own(w, n, "Mid", 21.0) == (None, None, 0)
+    assert w_own({"High|20.0": 400}, {"High|20.0": W_MIN_N - 1}, "High", 20.0) == (None, None, W_MIN_N - 1)  # for få målinger
+    assert w_count(w_count({}, "High|20.0"), "High|20.0") == {"High|20.0": 2}
 
     eff = {"HighMid +0.5|vent til": [0.254, 0.52, 7], "High +0.5|vent til": [0.197, 0.24, 3],
            "HighMid +3.0|vent fra": [0.414, 0.74, 5], "HighMid +3.0|vent til": [0.580, 0.87, 6], "HighMid +2.0|vent til": [0.9, 1.0, 9]}

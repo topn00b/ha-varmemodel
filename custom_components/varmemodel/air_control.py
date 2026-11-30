@@ -17,8 +17,10 @@ Planen siger, om der skal varmes; stigen siger, hvor hårdt:
 Brugeren vælger, hvor meget blæseren må larme (maks. blæser dag og nat), hvor lavt den må gå (min. blæser – fx når et
 fjernt rum ikke får del i varmen ved lav blæser) og stigens højeste setpunkt. Intet forskydes kunstigt.
 
-Det, der er lært på ét trin, deles med de andre (``w_lookup``/``eff_lookup``): et trin uden egne målinger bruger de andre
+Virkningen, der er lært på ét trin, deles med de andre (``eff_lookup``): et trin uden egne målinger bruger de andre
 blæseres tal for samme temperatur (»delt«), og mangler også de, et skøn mellem de nærmeste lærte temperaturer (»skøn«).
+Forbruget deles ikke (0.52.0): det læres pr. blæser og setpunkt af trinnets egne målinger (``w_own``) – blæserne trækker
+op til 300 W forskelligt ved samme temperatur, så et lånt tal ville være et gæt.
 """
 
 from __future__ import annotations
@@ -32,6 +34,7 @@ DOWN_GAP = 2700  # og trinnet skal have holdt så længe
 LEARN_HOLD = 3600  # et trin, der har holdt rummene så længe, huskes for udetemperaturen
 W_SETTLE = 900  # forbrug pr. trin læres først, når trinnet har holdt så længe
 W_WEIGHT = 0.1  # ny måling vægter 10 % (glidende middel)
+W_MIN_N = 3  # så mange målinger, før et trins forbrug bruges (0.52.0)
 
 
 @dataclass
@@ -486,27 +489,30 @@ def _between(pts: dict[float, float], x: float) -> float | None:
     return pts[ks[-1]]
 
 
-def w_lookup(w: dict[str, float], fan: str, off: float, band: str | None = None,
-             fans: set[str] | None = None) -> tuple[float | None, str | None]:
-    """Et trins forbrug (W) og hvor tallet kommer fra: »trin« (egne målinger – i udebåndet, ellers alle), »delt« (samme
-    setpunkt over gulvet med andre blæsere – nat og dag deler viden) eller »skøn« (mellem de nærmeste lærte setpunkter).
-    ``fans``: stigens blæsere (inkl. »quiet«) – andre, fx »Auto« fra en anden styring, deles ikke."""
-    own = f"{fan} +{off:.1f}"
-    for k in ([f"{own}@{band}"] if band is not None else []) + [own]:
-        if w.get(k) is not None:
-            return w[k], "trin"
-    per: dict[tuple[float, bool], list[float]] = {}
-    for k, v in w.items():
-        s = split_label(k)
-        if s is None or v is None or (fans is not None and s[0] not in fans):
-            continue
-        if s[3] is None or s[3] == band:
-            per.setdefault((s[1], s[3] is not None), []).append(float(v))
-    for in_band in (True, False):
-        if (v := per.get((round(off, 1), in_band))):
-            return round(sum(v) / len(v)), "delt"
-    est = _between({o: sum(v) / len(v) for (o, b), v in per.items() if not b}, round(off, 1))
-    return (round(est), "skøn") if est is not None else (None, None)
+def w_key(fan: str, setpoint: float, band: str | None = None) -> str:
+    """Nøglen for et trins forbrug (0.52.0): blæser og setpunkt (»HighMid|21.0«), evt. med udebåndet (»HighMid|21.0@0«).
+
+    Brugeren 30/11-2026: »find en løsning der er datadrevet«. 14 døgns målinger af en luft-luft-varmepumpe: blæser og
+    setpunkt forklarede forbruget lige så godt som blæser og setpunktets afstand til føleren (51 % mod 50 % af variationen),
+    men med langt færre celler – og afstanden var størst lige efter en start, hvor der næsten aldrig blev lært. Så et trin er
+    det, brugeren ser: en blæser på en temperatur."""
+    return f"{fan}|{float(setpoint):.1f}" + (f"@{band}" if band is not None else "")
+
+
+def w_own(w: dict[str, float], n: dict[str, int], fan: str, setpoint: float,
+          band: str | None = None) -> tuple[float | None, str | None, int]:
+    """Et trins forbrug (W), kilden og antal målinger: kun trinnets egne målinger – i udebåndet, ellers ved alle
+    udetemperaturer – og først med mindst W_MIN_N målinger. Intet lånes fra andre blæsere eller temperaturer (det ville være
+    et gæt); mangler tallet, er trinnet ikke lært endnu (None)."""
+    for k in ([w_key(fan, setpoint, band)] if band is not None else []) + [w_key(fan, setpoint)]:
+        if w.get(k) is not None and int(n.get(k) or 0) >= W_MIN_N:
+            return float(w[k]), "trin", int(n[k])
+    return None, None, int(n.get(w_key(fan, setpoint)) or 0)
+
+
+def w_count(n: dict[str, int], key: str, add: int = 1) -> dict[str, int]:
+    """Antal målinger bag et trins forbrug (til ``w_own`` og kortet)."""
+    return {**n, key: int(n.get(key) or 0) + add}
 
 
 def eff_lookup(eff: dict[str, list[float]], fan: str, off: float, vkey: str = "", band: str | None = None,
