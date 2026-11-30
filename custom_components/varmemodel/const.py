@@ -19,6 +19,8 @@ CONF_LOOP_RETURN = "loop_return_temp"  # gulvkredsens retur ved fordeleren (valg
 CONF_LOOP_PUMP = "loop_pump"  # gulvkredsens pumpe kører (valgfri)
 CONF_PIPE_HP_OUT = "pipe_hp_out"  # valgfri rørføler: vandet ud af varmepumpen, før T-stykket/bufferen (0.51.0)
 CONF_PIPE_HP_IN = "pipe_hp_in"  # valgfri rørføler: vandet tilbage ind i varmepumpen (0.51.0)
+CONF_FLOW_RATE = "flow_rate"  # valgfri: vandets flow gennem varmepumpen (L/min, L/h eller m³/h) – så regner Varmemodel varmen selv (0.53.0)
+CONF_PUMP_RUNNING = "pump_running"  # valgfri: varmepumpens cirkulationspumpe kører (on/off) – uden den: flowet alene
 CONF_DHW = "dhw"
 CONF_DHW_TEMP = "dhw_temp"  # varmtvandstankens temperatur (°C) – med den lærer Varmemodel tanken og lægger en plan for varmt vand
 CONF_DHW_SWITCH = "dhw_switch"  # varmt vand til/fra på varmepumpen (til sammenligning med planen)
@@ -220,6 +222,7 @@ VACATION_FLOOR_MIN = 10.0
 HOUSE_SWITCHES = (RED_BLOCKS, IM_COLD, VACATION)
 TIMED_SWITCHES = {IM_COLD: "boost_hours"}  # kontakter, der slår sig selv fra: indstillingen med antal timer
 BATH_NOW = "bath_now"  # »Bad nu« pr. vandbåren kilde med tankføler – Varmemodels egen kontakt med udløb efter »Bad nu gælder højst«
+CONF_ROOM_HUMIDITY = "humidity"  # valgfri: rummets luftfugtighed (%) – til udluftningsrådet (0.53.0)
 CONF_ROOM_THERMOSTAT = "thermostat"  # rummets termostat (climate) – Varmemodel sætter den, når »styrer termostaterne« er on
 THERMO_SWITCH = "thermostat_control"  # pr. vandbåren kilde: Varmemodel styrer rummenes termostater
 CIRC_SWITCH = "circulation_stop"  # pr. vandbåren kilde: cirkulation efter et stop, til gulvet ikke giver mere (så lukkes)
@@ -347,3 +350,17 @@ APPR_NEED = 1.25  # trinnets effekt skal dække husets behov nu med så meget, f
 CMP_MIN_HOURS = 18  # så mange timer af et døgn skal have pris og måling (uden varmt vand), før døgnet regnes
 CMP_KEEP_DAYS = 62  # så mange døgn gemmes
 UNCHANGED = "uændret"
+
+
+# 0.53.0 – Varmemodel står alene (brugeren 30/11-2026: »selve varmemodellen skal kunne stå af sig selv, kun tilføjet data og
+# entities«): det, dashboardet viste fra egne skabeloner, regner Varmemodel nu selv af de rå følere
+WATER_KJ_PER_L_K = 4.186  # vandets varmefylde (kJ pr. liter og K): varmen = flow × ΔT × 4,186
+HEAT_FLOW_MIN_LPM = 5.0  # under så meget flow (L/min) regnes ingen varme – målerens støj, når pumpen står
+HEAT_MAX_STEP_S = 300  # varmen lægges sammen mindst hvert 5. min; et hul i målingerne (fx en genstart) tæller højst så længe
+AIRING_DROP_G = 0.5  # en udluftning: husets absolutte fugt falder mindst så meget (g/m³) på 30 min. (normalt < 0,15)
+AIRING_RH_NOW = 70.0  # så fugtigt (% i det fugtigste rum) – luft ud, når udeluften er mindst AIRING_GAIN_NOW g/m³ tørrere
+AIRING_GAIN_NOW = 2.0
+AIRING_RH_SOON = 67.0  # så fugtigt – luft ud, når udeluften er mindst AIRING_GAIN_SOON g/m³ tørrere (i rød: vent, hvis et rum er tæt på gulvet)
+AIRING_GAIN_SOON = 3.0
+AIRING_KWH_PER_K = 0.12  # én udluftning (5–10 min. gennemtræk) koster ca. så meget varme pr. grad mellem inde og ude (kWh varme/K)
+AIRING_RED_MARGIN = 0.5  # i rød: vent med at lufte ud, når et rum er mindre end så meget over sit gulv

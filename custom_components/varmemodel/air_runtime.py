@@ -141,7 +141,7 @@ class AirControl:
         d = power_defrosts(pts, 0.5 * min(learned) if learned else 150.0, off)
         return {"p_off": round(off, 1),
                 "defrost": {"n": len(d), "last": round(d[-1][1]) if d else None, "t": round(end.timestamp()),
-                            "list": [[round(x), round(y), round(z)] for x, y, z in d[-12:]]}}
+                            "list": [[round(x), round(y), round(z)] for x, y, z in d[-48:]]}}
 
     def air_climate(self, s: SourceState) -> str | None:
         """Luft-luft-kildens klimaentitet: den valgte, ellers den på samme enhed som enhedens føler eller elmåler."""

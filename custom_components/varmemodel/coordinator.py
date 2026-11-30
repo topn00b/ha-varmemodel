@@ -92,6 +92,7 @@ from .const import (
     CONF_ELECTRICITY,
     CONF_EL_POWER,
     CONF_FLOW,
+    CONF_FLOW_RATE,
     CONF_FLOW_TARGET,
     CONF_GROUND_TEMP,
     CONF_HEAT,
@@ -121,6 +122,7 @@ from .const import (
     CONF_ROOM_NEIGHBOURS,
     CONF_ROOM_SOURCE,
     CONF_ROOM_TEMP,
+    CONF_ROOM_HUMIDITY,
     CONF_ROOM_THERMOSTAT,
     CONF_ROOM_VALVE,
     CONF_ROOM_WEIGHT,
@@ -149,6 +151,7 @@ from .const import (
     SUBENTRY_SOURCE,
     VARSEL_DAYS,
 )
+from .derived import Derived
 from .dhw_control import DhwControl
 from .history import compare as hist_compare, nights as hist_nights, open_shares, steady_flows, typical_flows
 from .house_control import HouseControl
@@ -178,7 +181,8 @@ from .zones import parse_schedule, schedule_string, zone_codes
 _LOGGER = logging.getLogger(__name__)
 
 
-class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learning, Stats, Messages, DhwControl, HydroControl, AirControl):
+class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learning, Stats, Messages, DhwControl, HydroControl, AirControl,
+                            Derived):
     """Huset: varmekilder, rum, opsamlede timer og de godkendte tal."""
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
@@ -288,11 +292,13 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
                  "min_entity": s.data.get(CONF_ROOM_MIN_ENTITY), "min": s.data.get(CONF_ROOM_MIN), "max": s.data.get(CONF_ROOM_MAX),
                  "in_plan": s.data.get(CONF_ROOM_IN_PLAN, True), "neighbours": list(s.data.get(CONF_ROOM_NEIGHBOURS) or []),
                  "source": s.data.get(CONF_ROOM_SOURCE), "extra_sources": list(s.data.get(CONF_ROOM_EXTRA_SOURCES) or []),
-                 "thermostat": s.data.get(CONF_ROOM_THERMOSTAT) or self._auto_thermo.get(s.data[CONF_ROOM_TEMP]), "subentry_id": sid}
+                 "thermostat": s.data.get(CONF_ROOM_THERMOSTAT) or self._auto_thermo.get(s.data[CONF_ROOM_TEMP]), "subentry_id": sid,
+                 "humidity": s.data.get(CONF_ROOM_HUMIDITY)}
                 for sid, s in subs
             ]
         return [{"key": e, "name": None, "valve": None, "always_open": False, "weight": 1.0, "min_entity": None, "min": None, "max": None,
-                 "in_plan": True, "neighbours": [], "source": None, "extra_sources": [], "thermostat": None, "subentry_id": None}
+                 "in_plan": True, "neighbours": [], "source": None, "extra_sources": [], "thermostat": None, "subentry_id": None,
+                 "humidity": None}
                 for e in (self.conf.get(CONF_INDOOR) or [])]
 
     def room_source(self, room: dict[str, Any]) -> SourceState | None:
@@ -599,6 +605,14 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
         if self._stopped:
             return
         await self._house_tick()
+        # Varmemodels egne målinger (0.53.0): varmen af flow × ΔT lægges sammen mindst hvert 5. min., og udluftningsrådet
+        for s in self.sources.values():
+            if s.kind == SOURCE_HYDRONIC and s.eid(CONF_FLOW_RATE):
+                self.heat_tick(s)
+        try:
+            self.airing_tick()
+        except Exception:  # noqa: BLE001 – et råd må ikke vælte resten
+            _LOGGER.exception("Udluftningsrådet fejlede")
         self._notify()
 
     async def _on_quarter(self, _now: datetime) -> None:

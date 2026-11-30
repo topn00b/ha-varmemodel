@@ -18,7 +18,7 @@ from homeassistant.config_entries import (
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import selector
 
-from .const import CONF_PIPE_HP_IN, CONF_PIPE_HP_OUT
+from .const import CONF_FLOW_RATE, CONF_PIPE_HP_IN, CONF_PIPE_HP_OUT, CONF_PUMP_RUNNING
 from .const import (
     CONF_ASSIST,
     CONF_EL_POWER,
@@ -49,6 +49,7 @@ from .const import (
     CONF_OUTDOOR,
     CONF_RETURN,
     CONF_ROOM_ALWAYS_OPEN,
+    CONF_ROOM_HUMIDITY,
     CONF_ROOM_IN_PLAN,
     CONF_ROOM_MIN,
     CONF_ROOM_MAX,
@@ -150,6 +151,8 @@ HYDRONIC_SCHEMA = vol.Schema({
     vol.Optional(CONF_LOOP_PUMP): BINARY,
     vol.Optional(CONF_PIPE_HP_OUT): TEMP,
     vol.Optional(CONF_PIPE_HP_IN): TEMP,
+    vol.Optional(CONF_FLOW_RATE): selector.EntitySelector(selector.EntitySelectorConfig(domain="sensor")),
+    vol.Optional(CONF_PUMP_RUNNING): BINARY,
     vol.Optional(CONF_COMPRESSOR): BINARY,
     vol.Optional(CONF_DEFROST): BINARY,
     vol.Optional(CONF_DHW): BINARY,
@@ -181,6 +184,7 @@ AIR_AIR_SCHEMA = vol.Schema({
 ROOM_SCHEMA = vol.Schema({
     vol.Required(CONF_ROOM_NAME): TEXT,
     vol.Required(CONF_ROOM_TEMP): TEMP,
+    vol.Optional(CONF_ROOM_HUMIDITY): selector.EntitySelector(selector.EntitySelectorConfig(domain="sensor", device_class="humidity")),
     vol.Optional(CONF_ROOM_MIN_ENTITY): selector.EntitySelector(
         selector.EntitySelectorConfig(domain=["input_number", "number", "sensor", "climate"])
     ),

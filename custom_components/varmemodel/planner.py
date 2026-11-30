@@ -763,10 +763,12 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
         flow = flow_for(model, pw, target) if p > 0 else None
         # COP for den varme, huset får: i rimvejr skal varmepumpen lave mere, end huset får (faktoren)
         cop = _cop(model, h.t_out, pw, target) * fg[i] if p > 0 else None
+        # COP, hvis varmepumpen varmer i timen (0.53.0, til varmeprisen): planens effekt, ellers dens laveste
+        cop_ref = cop if cop else _cop(model, h.t_out, model.p_min, target) * fg[i]
         e_el = p / cop if cop else 0.0
         plan.hours.append({"ts": h.ts, "heat_kw": p, "flow": flow,
                            "price": round(h.price, 3), "t_out": round(h.t_out, 1), "blocked": h.blocked, **({"est": True} if h.est else {}),
-                           "cop": round(cop, 2) if cop else None, "cost": round(e_el * h.price, 2),
+                           "cop": round(cop, 2) if cop else None, "cop_ref": round(cop_ref, 2), "cost": round(e_el * h.price, 2),
                            "preload": round(pq[i], 2), **({"free": round(fr[i], 2)} if 0 < fr[i] < 1 else {}),
                            **({"dhw": round(1 - av[i] / fr[i], 2)} if fr[i] > 0 and av[i] < fr[i] - 1e-9 else {}),
                            **({"frost": round(fg[i], 3)} if abs(fg[i] - 1) >= 0.005 else {}),

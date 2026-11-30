@@ -271,6 +271,35 @@
       },
       "dhw_heater_energy": {
         "name": "Elpatron el"
+      },
+      "heat_flow_power": {
+        "name": "Varmeeffekt (flow × ΔT)"
+      },
+      "heat_flow_energy": {
+        "name": "Varme leveret (flow × ΔT)"
+      },
+      "dhw_flow": {
+        "name": "Fremløb ved varmt vand"
+      },
+      "dhw_flow_over_tank": {
+        "name": "Fremløb over tank"
+      },
+      "heat_price": {
+        "name": "Varmepris"
+      },
+      "defrosts_today": {
+        "name": "Afrimninger i dag"
+      },
+      "airing": {
+        "name": "Udluftning",
+        "state": {
+          "ukendt": "Ukendt",
+          "luftet": "Luftet ud",
+          "luft_ud": "Luft ud",
+          "vent": "Vent",
+          "fugtig_ude": "Fugtigt ude",
+          "ok": "OK"
+        }
       }
     },
     "button": {
@@ -534,7 +563,9 @@
             "pipe_hp_out": "Rørføler: varmepumpen ud (valgfri)",
             "pipe_hp_in": "Rørføler: varmepumpen ind (valgfri)",
             "dhw_heater": "Elpatronen kører (valgfri)",
-            "dhw_heater_power": "Elpatronens effekt (valgfri)"
+            "dhw_heater_power": "Elpatronens effekt (valgfri)",
+            "flow_rate": "Vandets flow gennem varmepumpen (valgfri)",
+            "pump_running": "Cirkulationspumpen kører (valgfri)"
           },
           "data_description": {
             "heat_energy": "Uden den kan COP, varmetab og gulvets afgivelse ikke regnes ud.",
@@ -555,7 +586,9 @@
             "pipe_hp_out": "Valgfri. En rørføler på vandet ud af varmepumpen, før et T-stykke eller en buffer. Varmemodel holder den over korte udfald, viser den sammen med fordelerens følere og giver varmepumpens ΔT og hvor meget fremløbet blandes ned.",
             "pipe_hp_in": "Valgfri. En rørføler på vandet tilbage ind i varmepumpen. Giver varmepumpens ΔT og hvor meget returen blandes.",
             "dhw_heater": "En binær føler, der er on, mens elpatronen i tanken kører. Så kører en opvarmning med elpatronen alene færdig til målet, og dens el tæller med i prisen pr. grad.",
-            "dhw_heater_power": "Dens effekt i W eller kW. Uden den regnes med tallet »Elpatronens effekt«, mens den kører."
+            "dhw_heater_power": "Dens effekt i W eller kW. Uden den regnes med tallet »Elpatronens effekt«, mens den kører.",
+            "flow_rate": "L/min, L/h eller m³/h. Med flow og fremløb/retur regner Varmemodel selv varmen (flow × ΔT × 4,186) – uden varmemåler eller skabelon.",
+            "pump_running": "On, mens varmepumpen cirkulerer vand. Uden den afgør flowet alene."
           }
         },
         "air_air": {
@@ -607,7 +640,8 @@
             "heat_source": "Varmekilde",
             "extra_sources": "Andre varmekilder",
             "maximum": "Maks.-temperatur (loft)",
-            "thermostat": "Termostat (valgfri)"
+            "thermostat": "Termostat (valgfri)",
+            "humidity": "Fugtføler (valgfri)"
           },
           "data_description": {
             "minimum_entity": "Fx en input_number med rummets laveste komforttemperatur.",
@@ -618,7 +652,8 @@
             "heat_source": "Den varmekilde, som rummets termostat eller telestat styrer, og som varmer rummet direkte. Tom = rummet lærer af alle kilder.",
             "extra_sources": "Kilder der også varmer rummet direkte. Rummet lærer kun af sin egen og disse kilder – varme der kommer fra andre rum, læres via nabozoner. Kilder der kører på samme tider kan ikke skilles ad af data alene.",
             "maximum": "Luft-luft-planen varmer aldrig rummet over dette.",
-            "thermostat": "Rummets termostat. Med »Varmemodel styrer termostaterne« on sættes den til gulv + bånd, mens varmepumpen varmer, åbnes, mens den er slukket, og lukkes, når cirkulationen ikke giver mere."
+            "thermostat": "Rummets termostat. Med »Varmemodel styrer termostaterne« on sættes den til gulv + bånd, mens varmepumpen varmer, åbnes, mens den er slukket, og lukkes, når cirkulationen ikke giver mere.",
+            "humidity": "Rummets relative luftfugtighed – til udluftningsrådet."
           }
         },
         "reconfigure": {
@@ -636,7 +671,8 @@
             "heat_source": "Varmekilde",
             "extra_sources": "Andre varmekilder",
             "maximum": "Maks.-temperatur (loft)",
-            "thermostat": "Termostat (valgfri)"
+            "thermostat": "Termostat (valgfri)",
+            "humidity": "Fugtføler (valgfri)"
           },
           "data_description": {
             "minimum_entity": "Fx en input_number med rummets laveste komforttemperatur.",
@@ -647,7 +683,8 @@
             "heat_source": "Den varmekilde, som rummets termostat eller telestat styrer, og som varmer rummet direkte. Tom = rummet lærer af alle kilder.",
             "extra_sources": "Kilder der også varmer rummet direkte. Rummet lærer kun af sin egen og disse kilder – varme der kommer fra andre rum, læres via nabozoner. Kilder der kører på samme tider kan ikke skilles ad af data alene.",
             "maximum": "Luft-luft-planen varmer aldrig rummet over dette.",
-            "thermostat": "Rummets termostat. Med »Varmemodel styrer termostaterne« on sættes den til gulv + bånd, mens varmepumpen varmer, åbnes, mens den er slukket, og lukkes, når cirkulationen ikke giver mere."
+            "thermostat": "Rummets termostat. Med »Varmemodel styrer termostaterne« on sættes den til gulv + bånd, mens varmepumpen varmer, åbnes, mens den er slukket, og lukkes, når cirkulationen ikke giver mere.",
+            "humidity": "Rummets relative luftfugtighed – til udluftningsrådet."
           }
         }
       },

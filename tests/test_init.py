@@ -4194,6 +4194,93 @@ async def test_air_ladder_learns_power_per_fan_and_setpoint_also_right_after_a_s
     assert "venter på data" in wait or ("forbruget er ikke målt på" in wait and "powerful 20,5" not in wait)
 
 
+async def test_varmemodel_stands_alone_heat_from_flow_hot_water_flow_and_heat_price(ha: HomeAssistant) -> None:
+    """0.53.0 (brugeren 30/11-2026: »selve varmemodellen skal kunne stå af sig selv, kun tilføjet data og entities«): varmen af
+    flow × ΔT, fremløbet ved varmt vand og over tanken og varmeprisen regner Varmemodel selv – uden husets skabeloner."""
+    for e, v in (("sensor.flow", "15.6"), ("sensor.frem", "33.0"), ("sensor.tank", "38.0")):
+        ha.states.async_set(e, v, {"unit_of_measurement": "L/min" if e == "sensor.flow" else "°C"})
+    ha.states.async_set("binary_sensor.pumpe", "on")
+    ha.states.async_set("binary_sensor.vv", "off")
+    c, s = await _lv_entry(ha, extra_source={"flow_rate": "sensor.flow", "pump_running": "binary_sensor.pumpe", "flow_temp": "sensor.frem",
+                                             "dhw": "binary_sensor.vv", "dhw_temp": "sensor.tank"})
+
+    def val(suffix: str):
+        return next(x for x in ha.states.async_all("sensor") if x.entity_id.endswith(suffix))
+
+    # 15,6 L/min × (33,0 − 21,5) K × 4,186 / 60 = 12,52 kW varme
+    assert float(val("heat_output").state) == round(15.6 / 60 * 4.186 * 11.5, 2)
+    ha.states.async_set("binary_sensor.pumpe", "off")
+    await ha.async_block_till_done()
+    assert float(val("heat_output").state) == 0.0  # pumpen står: ingen varme
+    # tælleren: venstre sum, højst 5 min. pr. skridt (et hul tæller ikke som drift)
+    st = c.air[f"heatflow:{s.sid}"]
+    st.update(t=1000.0, kw=6.0, total=10.0)
+    c.heat_tick(s, now=1000.0 + 600)
+    assert abs(c.heat_flow_state(s)["total"] - (10.0 + 6.0 * 300 / 3600)) < 1e-6
+    # varmt vand: fremløbet og fremløbet over tanken under kørslen – og de sidste tal bagefter
+    ha.states.async_set("binary_sensor.vv", "on")
+    await ha.async_block_till_done()
+    ha.states.async_set("sensor.frem", "47.5", {"unit_of_measurement": "°C"})
+    await ha.async_block_till_done()
+    assert float(val("flow_at_hot_water").state) == 47.5 and float(val("flow_above_tank").state) == 9.5
+    ha.states.async_set("binary_sensor.vv", "off")
+    await ha.async_block_till_done()
+    ha.states.async_set("sensor.frem", "30.0", {"unit_of_measurement": "°C"})
+    await ha.async_block_till_done()
+    a = val("flow_at_hot_water").attributes
+    assert float(val("flow_at_hot_water").state) == 47.5 and a["højeste"] == 47.5 and a["slut"] and not a["i_gang"]
+    assert val("flow_above_tank").attributes["unit_of_measurement"] == "K"
+    # varmeprisen: timens elpris ÷ planens COP for timen (også timer uden varme – ved den laveste effekt)
+    await c.async_replan()
+    await ha.async_block_till_done()
+    hp = val("heat_price")
+    rows = hp.attributes["timer"]
+    assert rows and all(abs(r["varme"] - r["el"] / r["cop"]) < 0.002 for r in rows) and float(hp.state) == rows[0]["varme"]
+    assert all(h.get("cop_ref") for h in c.plans[s.sid]["hours"])
+
+
+def test_airing_advice_and_humidity() -> None:
+    """Udluftningsrådet (0.53.0) – samme regler som husets skabelon: fugtigt inde og tørrere ude → luft ud; i rød vent, når et
+    rum er tæt på gulvet; lige luftet → luftet; fugtigt ude → hjælper ikke; ellers ok."""
+    from custom_components.varmemodel.derived import abs_humidity, airing_advice, flow_lpm
+
+    assert abs(abs_humidity(20.0, 50.0) - 8.63) < 0.05 and abs(abs_humidity(0.0, 100.0) - 4.85) < 0.05
+    assert flow_lpm(60.0, "L/h") == 1.0 and flow_lpm(0.9, "m³/h") == 15.0 and flow_lpm(15.6, None) == 15.6
+    assert airing_advice(None, 3.0, 999, False, 1.0) == "ukendt"
+    assert airing_advice(72, 2.5, 999, False, 1.0) == "luft_ud"
+    assert airing_advice(72, 2.5, 30, False, 1.0) == "luftet"
+    assert airing_advice(68, 3.5, 999, True, 0.3) == "vent" and airing_advice(68, 3.5, 999, True, 1.0) == "luft_ud"
+    assert airing_advice(68, 1.0, 999, False, 1.0) == "fugtig_ude" and airing_advice(55, 4.0, 999, False, 1.0) == "ok"
+
+
+async def test_air_defrosts_today_and_airing_sensor(ha: HomeAssistant) -> None:
+    """Luft-luft-enhedens afrimninger i dag af effekten, og udluftningsrådet som sensor, når rummene har fugtfølere (0.53.0)."""
+    from homeassistant.config_entries import ConfigSubentry
+
+    c, s, air = await _air_ref_entry(ha)
+    now = time.time()
+    midnight = dt_util.start_of_local_day().timestamp()
+    c.air.setdefault(air, {})["defrost"] = {"n": 3, "list": [[midnight - 3600, midnight - 3500, 110], [now - 7200, now - 7080, 105],
+                                                            [now - 600, now - 480, 104]]}
+    src = c.sources[air]
+    d = c.air_defrosts_today(src, now)
+    assert d["n"] == 2 and len(d["tider"]) == 2  # kun dem siden midnat
+    # udluftningsrådet: rum med fugtføler, udeluften fra vejrudsigten
+    ha.states.async_set("weather.hjem", "cloudy", {"temperature": 2.0, "humidity": 80})
+    ha.config_entries.async_update_entry(c.entry, data={**c.entry.data, "weather": "weather.hjem"})
+    for i, (t, h) in enumerate(((21.0, 72.0), (20.5, 60.0), (21.5, 58.0))):
+        ha.states.async_set(f"sensor.rum_f{i}", str(t), {"state_class": "measurement"})
+        ha.states.async_set(f"sensor.fugt_{i}", str(h), {"device_class": "humidity"})
+        ha.config_entries.async_add_subentry(c.entry, ConfigSubentry(data={"name": f"Rum {i}", "temperature": f"sensor.rum_f{i}",
+                                                                           "humidity": f"sensor.fugt_{i}", "in_plan": False},
+                                                                     subentry_type="room", title=f"Rum {i}", unique_id=None))
+    await ha.async_block_till_done()
+    c = next(iter(ha.config_entries.async_entries("varmemodel"))).runtime_data
+    c.airing_tick(now)
+    st = c.air["airing"]
+    assert st["rum"] == "Rum 0" and st["rh"] == 72 and st["raad"] == "luft_ud" and "Luft ud" in st["tekst"] and st["rum_med_fugt"] == 3
+
+
 async def test_pipe_sensors_hold_dropouts_and_give_the_differences(ha: HomeAssistant) -> None:
     """Rørfølerne, som Varmemodel læser dem (0.51.0): et kort udfald og en urimelig værdi (85 °C) holdes med den sidst
     gyldige, og ΔT og blandingerne regnes af de holdte værdier – så kort og grafer ikke behøver egne skabeloner."""

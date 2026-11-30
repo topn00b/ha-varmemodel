@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.52.0';
+  const VERSION = '0.53.0';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -233,8 +233,20 @@
     }).catch(() => {});
   };
 
+  // Kortenes egne valg huskes i browserfanen (0.53.0 – brugeren 30/11-2026: »fanerne hopper tilbage når man navigerer rundt«):
+  // Home Assistant bygger kortene forfra, når dashboardet genindlæses, og så stod knapperne og afsnittene tilbage på start
+  const hashStr = (x) => { let n = 0; for (let i = 0; i < x.length; i++) n = (n * 31 + x.charCodeAt(i)) | 0; return (n >>> 0).toString(36); };
   class Base extends HTMLElement {
-    setConfig(c) { this._c = c || {}; this._open = this._open || new Set(); if (this._h) this._draw(); }
+    setConfig(c) { this._c = c || {}; this._open = this._open || new Set(); this._restore(); if (this._h) this._draw(); }
+    _sk() { return `vmcard:${this.localName}:${hashStr(JSON.stringify(this._c || {}))}`; }
+    _restore() {
+      try {
+        const v = JSON.parse(sessionStorage.getItem(this._sk()) || 'null');
+        if (v && Array.isArray(v.open)) for (const id of v.open) this._open.add(id);
+        if (v && v.k != null && this._k == null) this._k = v.k;
+      } catch (e) { /* ingen lager i browseren: kortet virker uden */ }
+    }
+    _persist() { try { sessionStorage.setItem(this._sk(), JSON.stringify({ k: this._k ?? null, open: [...this._open] })); } catch (e) { /* ingen lager */ } }
     set hass(h) {
       this._h = h;
       const t = Date.now();
@@ -269,7 +281,7 @@
           else if (svc === 'set_value') data.value = +el.value;
           this._h.callService(dom, svc, data); el.blur();
         });
-        r.addEventListener('toggle', (ev) => { const d = ev.target; if (d && d.id) { if (d.open) this._open.add(d.id); else this._open.delete(d.id); } }, true);
+        r.addEventListener('toggle', (ev) => { const d = ev.target; if (d && d.id) { if (d.open) this._open.add(d.id); else this._open.delete(d.id); this._persist(); } }, true);
         // Mobil (0.52.0 – brugeren 30/11-2026: »Hvorfor kan jeg ikke holde på timerne og se prisen på mobil? På pc kan jeg
         // mouse hover«): en telefon viser ikke hover-teksten (title). Tryk eller hold på et felt – en time, en søjle, et
         // punkt – og teksten står over fingeren; glid hen over timerne for at se dem efter hinanden. Musen bruger stadig hover.
@@ -656,7 +668,7 @@
 
   class PlanCard extends Base {
     static getStubConfig() { return { floors: [{ name: 'Stueplan', width: 700, height: 500, rooms: [{ name: 'Stue', rect: [0, 0, 400, 300] }] }] }; }
-    _setK(k) { this._k = +k || 0; this._draw(true); }
+    _setK(k) { this._k = +k || 0; this._persist(); this._draw(true); }
     body(h, vm) {
       const c = this._c; const k = this._k || 0; const hrs = c.hours || [0, 3, 6, 12];
       let o = `<div class="sm" style="margin:2px 0 8px">${hrs.map((x) => `<span class="pill${x === k ? ' on' : ''}" data-k="${x}">${x === 0 ? 'nu' : `om ${x} t`}</span>`).join(' ')}</div>`;
@@ -1231,7 +1243,8 @@
       const onMin = compOn ? (Date.now() - runStart) / 60e3 : 0;
       const defr = isOn(h, f.defrost), dhw = isOn(h, f.dhw);
       const clim = cfg.climate ? st(h, cfg.climate) : null;
-      const hpk = kW(h, cfg.heat_power), ep = kW(h, cfg.el_power);
+      const hpE = cfg.heat_power || main.e('heat_flow_power');  // varmeeffekten: kortets valg, ellers Varmemodels egen (0.53.0)
+      const hpk = kW(h, hpE), ep = kW(h, cfg.el_power);
       const steady = compOn && onMin >= 10 && !defr && !dhw && hpk !== null && ep !== null && ep > 0.15;
       const live = steady ? hpk / ep : null;
       const sa = at(h, main.e('cop_steady')); const tout = sv(h, D.outdoor);
@@ -1272,7 +1285,9 @@
       const zDa = { green: 'grøn', yellow: 'gul', red: 'rød' }[zl] || z;
       const zone = `<div class="b zb" style="background:${bg};border-color:${bg}"><div class="z">${z ? `${ico} ${esc(zDa.toUpperCase())} · ` : ''}${fmt(price, 2)} kr/kWh el</div>`
         + `<div class="sub">Plan: ${esc(plan)}${this.dry(h, vm) ? ' (styrer ikke endnu)' : ''}${flags.length ? ' · ' + esc(flags.join(' · ')) : ''}</div></div>`;
-      const notes = (c.notes || []).map((n) => { const v = n.attribute ? at(h, n.entity)[n.attribute] : (st(h, n.entity) || {}).state; return v ? `<div>${esc(v).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>')}</div>` : ''; }).join('');
+      // Noter i båndet: kortets valg, ellers Varmemodels udluftningsråd (0.53.0)
+      const airE = vm.e('airing');
+      const notes = (c.notes || (airE ? [{ entity: airE, attribute: 'tekst' }] : [])).map((n) => { const v = n.attribute ? at(h, n.entity)[n.attribute] : (st(h, n.entity) || {}).state; return v ? `<div>${esc(v).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>')}</div>` : ''; }).join('');
       // Bred skærm med vandbåren kilde: knapperne står i diagrammets øverste række (se wideSvg)
       const svgActs = !!main && !(this._tall ?? ((this.clientWidth || 1000) < 700));
       const acts = svgActs ? '' : (c.actions || []).map((a) => {
@@ -1422,7 +1437,7 @@
       const fsx = at(h, main.e('command')).flow_search;
       const mål = tg != null && (fsx || running) ? fmt(tg, 0) : (D.pst === 'heat' && pa.flow != null ? fmt(pa.flow) : null);
       p.ud = [`ud ${fmt(D.flow)} °C${mål != null ? ' · mål ' + mål : ''}`, tgE || f.flow_temp];
-      p.cop = [D.steady ? `${fmt(D.hpk)} kW · COP ${fmt(D.live)} / ${fmt(D.exp)}` : `${fmt(D.hpk)} kW · COP –`, cfg.heat_power || f.heat_energy, { bg: D.lowMin >= 30 ? YE : null }];
+      p.cop = [D.steady ? `${fmt(D.hpk)} kW · COP ${fmt(D.live)} / ${fmt(D.exp)}` : `${fmt(D.hpk)} kW · COP –`, cfg.heat_power || main.e('heat_flow_power') || f.heat_energy, { bg: D.lowMin >= 30 ? YE : null }];
       const fr = sv(h, cfg.flow_rate);
       p.flow = [`${fr === null ? '–' : fmt(fr)} L/min · ΔT ${D.flow !== null && D.ret !== null ? fmt(D.flow - D.ret) : '–'} K`, cfg.flow_rate || f.flow_temp];
       p.tank = cfg.tank ? [`${fmt(sv(h, cfg.tank))} °C`, cfg.tank] : null;
@@ -1631,7 +1646,7 @@
       g += this.legend(300, Math.max(main ? 590 : 740, H - 90), 4, air.length) + TX(300, Math.max(main ? 650 : 806, H - 30), 'Tryk på en værdi for detaljer og historik', 'm');
       return { w: 1500, h: H, g };
     }
-    _setK(k) { this._k = +k || 0; this._draw(true); }
+    _setK(k) { this._k = +k || 0; this._persist(); this._draw(true); }
     // Styrer Varmemodel? En luft-luft-kilde siger det selv (kontakten »Varmemodel styrer«); ellers kortets dry_run
     dry(h, vm) {
       const air = vm.sources.length === 1 && vm.sources[0].kind !== 'hydronic' ? vm.sources[0] : null;
@@ -1738,7 +1753,9 @@
         + `<div class="pvs"><span class="dot" style="background:${unit === 'heat' ? OR : unit === 'defrost' ? BL : '#9aa0a6'}"></span><span class="v" data-e="${esc(sc.climate || '')}">${UT[unit]}`
         + `${cl && cl.attributes.temperature != null ? ` · setpunkt ${fmt(num(cl.attributes.temperature))} °C` : ''}${cl && cl.attributes.fan_mode ? ` · blæser ${esc(cl.attributes.fan_mode)}` : ''}</span></div>`
         + `<div class="sm" style="margin:2px 0 6px">${esc(this.airPlan(h, s))}</div>`;
-      const stats = (c.stats || []).map((x) => {
+      // Rækkerne under enheden: kortets valg, ellers Varmemodels egne (afrimninger i dag, læst af effekten – 0.53.0)
+      const defE = s.e('defrosts_today');
+      const stats = (c.stats || (defE ? [{ name: 'Afrimninger i dag', entity: defE }] : [])).map((x) => {
         const v = x.attribute ? at(h, x.entity)[x.attribute] : (st(h, x.entity) || {}).state;
         const nv = num(v); const txt = v === undefined || v === null ? '–' : v === 'on' ? 'on' : v === 'off' ? 'off' : nv !== null && x.digits !== undefined ? fmt(nv, x.digits) : String(v);
         return `<div>${esc(x.name || x.entity)}</div><div><span class="v" data-e="${esc(x.entity)}">${esc(txt)}${x.unit ? ' ' + esc(x.unit) : ''}</span></div>`;

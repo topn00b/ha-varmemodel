@@ -29,6 +29,11 @@ from .const import (
     CONF_LOOP_RETURN,
     CONF_LOOP_SUPPLY,
     CONF_PRICE_ENTITY,
+    CONF_EL_POWER,
+    CONF_FLOW,
+    CONF_FLOW_RATE,
+    CONF_PUMP_RUNNING,
+    CONF_RETURN,
     FIT_KEYS,
     SOURCE_HYDRONIC,
 )
@@ -50,6 +55,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: VarmemodelConfigEntry, a
     if c.conf.get(CONF_PRICE_ENTITY):
         async_add_entities([PriceZoneSensor(c)])
     async_add_entities([SeasonSensor(c), OutdoorMeanSensor(c)])
+    if any(r.get("humidity") for r in c.rooms_cfg):
+        async_add_entities([AiringSensor(c)])  # udluftningsrådet (0.53.0), når mindst ét rum har en fugtføler
     for sid, s in c.sources.items():
         ents: list[SensorEntity] = []
         if s.kind == SOURCE_HYDRONIC:
@@ -66,6 +73,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: VarmemodelConfigEntry, a
                 ents.append(DhwEnergySensor(c, s, "dhw_energy"))
             if s.eid(CONF_DHW_HEATER):
                 ents.append(DhwEnergySensor(c, s, "dhw_heater_energy"))
+            # Varmemodels egne målinger (0.53.0): varmen af flow × ΔT, varmt vands fremløb og varmeprisen
+            if s.eid(CONF_FLOW_RATE) and s.eid(CONF_FLOW) and s.eid(CONF_RETURN):
+                ents += [HeatFlowPowerSensor(c, s), HeatFlowEnergySensor(c, s)]
+            if s.eid(CONF_DHW) and s.eid(CONF_FLOW):
+                ents.append(DhwFlowSensor(c, s, "dhw_flow"))
+                if s.eid(CONF_DHW_TEMP):
+                    ents.append(DhwFlowSensor(c, s, "dhw_flow_over_tank"))
+            ents.append(HeatPriceSensor(c, s))
             if s.eid(CONF_LOOP_SUPPLY) and s.eid(CONF_LOOP_RETURN):
                 ents.append(NeutralReturnSensor(c, s))
                 if s.eid(CONF_HEAT):
@@ -78,6 +93,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: VarmemodelConfigEntry, a
                      PlanNowSensor(c, s), CommandSensor(c, s), PlanCostSensor(c, s)]
             if c.air_climate(s):
                 ents.append(AirStepSensor(c, s))
+            if s.eid(CONF_EL_POWER) and not s.eid(CONF_DEFROST):
+                ents.append(AirDefrostsTodaySensor(c, s))  # afrimningerne i dag, læst af effekten (0.53.0)
         async_add_entities(ents, config_subentry_id=sid)
     for r in c.rooms_cfg:
         rents: list[SensorEntity] = [RoomSensor(c, r), RoomForecastSensor(c, r)]
@@ -336,6 +353,168 @@ class DhwEnergySensor(SourceEntity, SensorEntity):
     def native_value(self) -> float:
         e = self.coordinator.dhw_energy(self.src)
         return round(e["heater"] if self._heater_only else e["vp"] + e["heater"], 3)
+
+
+class HeatFlowPowerSensor(SourceEntity, SensorEntity):
+    """Varmeeffekten af flow × ΔT (0.53.0): flow (L/min) ÷ 60 × 4,186 × (fremløb − retur) – 0, når pumpen står. Uden egen
+    skabelon; regnes ved hvert skift af flowet, temperaturerne og pumpen."""
+
+    _attr_device_class = SensorDeviceClass.POWER
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = "kW"
+    _attr_suggested_display_precision = 2
+
+    def __init__(self, coordinator: VarmemodelCoordinator, s: SourceState) -> None:
+        super().__init__(coordinator, s, "heat_flow_power")
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+
+        @callback
+        def _changed(_ev: Any) -> None:
+            self.coordinator.heat_tick(self.src)
+            self.async_write_ha_state()
+
+        eids = [e for k in (CONF_FLOW_RATE, CONF_FLOW, CONF_RETURN, CONF_PUMP_RUNNING) if (e := self.src.eid(k))]
+        self.async_on_remove(async_track_state_change_event(self.hass, eids, _changed))
+        self.coordinator.heat_tick(self.src)
+
+    @property
+    def native_value(self) -> float | None:
+        v = self.coordinator.heat_kw_now(self.src)
+        return None if v is None else round(v, 2)
+
+
+class HeatFlowEnergySensor(SourceEntity, SensorEntity):
+    """Varmen af flow × ΔT som tæller (kWh varme, 0.53.0) – lagt sammen som Home Assistants integrationshjælper (venstre
+    sum, mindst hvert 5. min.). Kan falde lidt under en afrimning (varmen tages fra vandet), derfor »total«."""
+
+    _attr_device_class = SensorDeviceClass.ENERGY
+    _attr_state_class = SensorStateClass.TOTAL
+    _attr_native_unit_of_measurement = "kWh"
+    _attr_suggested_display_precision = 2
+
+    def __init__(self, coordinator: VarmemodelCoordinator, s: SourceState) -> None:
+        super().__init__(coordinator, s, "heat_flow_energy")
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+
+        @callback
+        def _changed(_ev: Any) -> None:
+            self.async_write_ha_state()
+
+        eids = [e for k in (CONF_FLOW_RATE, CONF_FLOW, CONF_RETURN) if (e := self.src.eid(k))]
+        self.async_on_remove(async_track_state_change_event(self.hass, eids, _changed))
+
+    @property
+    def native_value(self) -> float:
+        return round(self.coordinator.heat_flow_state(self.src)["total"], 3)
+
+
+class DhwFlowSensor(SourceEntity, SensorEntity):
+    """Den seneste varmtvandskørsel (0.53.0): »Fremløb ved varmt vand« (°C) og »Fremløb over tank« (K) – mens varmepumpen
+    laver varmt vand, og bagefter de sidste tal. Med start, slut, højeste fremløb, tallene ved slut og varmt vands mål."""
+
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_suggested_display_precision = 1
+
+    def __init__(self, coordinator: VarmemodelCoordinator, s: SourceState, key: str) -> None:
+        super().__init__(coordinator, s, key)
+        self._over = key == "dhw_flow_over_tank"
+        if self._over:
+            self._attr_native_unit_of_measurement = "K"
+        else:
+            self._attr_device_class = SensorDeviceClass.TEMPERATURE
+            self._attr_native_unit_of_measurement = "°C"
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+
+        @callback
+        def _changed(_ev: Any) -> None:
+            self.coordinator.dhw_flow_tick(self.src)
+            self.async_write_ha_state()
+
+        eids = [e for k in (CONF_DHW, CONF_FLOW, CONF_DHW_TEMP) if (e := self.src.eid(k))]
+        self.async_on_remove(async_track_state_change_event(self.hass, eids, _changed))
+        self.coordinator.dhw_flow_tick(self.src)
+
+    @property
+    def native_value(self) -> float | None:
+        return self.coordinator.dhw_flow_state(self.src).get("over" if self._over else "flow")
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        st = self.coordinator.dhw_flow_state(self.src)
+        return {k: st.get(k) for k in ("tank", "højeste", "start", "slut", "fremløb_ved_slut", "tank_ved_slut", "mål")} | {"i_gang": bool(st.get("on"))}
+
+
+class HeatPriceSensor(SourceEntity, SensorEntity):
+    """Varmeprisen (0.53.0): kr pr. kWh varme = timens elpris ÷ Varmemodels lærte COP for timen. Timerne frem står i
+    ``timer`` (el, ude, cop, varme) – uden egen COP-model eller skabelon."""
+
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_suggested_display_precision = 2
+    _attr_icon = "mdi:cash-clock"
+
+    def __init__(self, coordinator: VarmemodelCoordinator, s: SourceState) -> None:
+        super().__init__(coordinator, s, "heat_price")
+        pe = coordinator.conf.get(CONF_PRICE_ENTITY)
+        st = coordinator.hass.states.get(pe) if pe else None
+        unit = str((st.attributes.get("unit_of_measurement") if st else None) or "DKK/kWh")
+        self._attr_native_unit_of_measurement = unit if unit.endswith("/kWh") else "DKK/kWh"
+
+    @property
+    def native_value(self) -> float | None:
+        return self.coordinator.heat_price(self.src)["now"]
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        return {"timer": self.coordinator.heat_price(self.src)["timer"],
+                "model": "Varmemodels lærte COP (udetemperatur, fremløb og effekt, med rimens faktor) – planens egen",
+                "enhed": "kr pr. kWh varme = elpris (kr pr. kWh el) ÷ COP. Felterne: el = kr/kWh el, varme = kr/kWh varme"}
+
+
+class AirDefrostsTodaySensor(SourceEntity, SensorEntity):
+    """Luft-luft-enhedens afrimninger i dag (0.53.0), læst af effekten – et kort dyk midt i driften (``power_defrosts``)."""
+
+    _attr_state_class = SensorStateClass.TOTAL_INCREASING
+    _attr_icon = "mdi:snowflake-melt"
+
+    def __init__(self, coordinator: VarmemodelCoordinator, s: SourceState) -> None:
+        super().__init__(coordinator, s, "defrosts_today")
+
+    @property
+    def native_value(self) -> int | None:
+        return self.coordinator.air_defrosts_today(self.src)["n"]
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        d = self.coordinator.air_defrosts_today(self.src)
+        return {"tider": d["tider"], "seneste": d["seneste"], "kilde": "effekten (et kort dyk midt i driften)"}
+
+
+class AiringSensor(VarmemodelEntity, SensorEntity):
+    """Udluftningsrådet (0.53.0): luft ud, vent (rød pris og et rum tæt på gulvet), luftet, fugtig ude, ok eller ukendt – af
+    rummenes fugt, udeluftens fugt, gulvene, rød pris og varmeprisen. ``tekst`` er rådet til kortet."""
+
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = ["ukendt", "luftet", "luft_ud", "vent", "fugtig_ude", "ok"]
+    _attr_icon = "mdi:window-open-variant"
+
+    def __init__(self, coordinator: VarmemodelCoordinator) -> None:
+        super().__init__(coordinator, "airing")
+
+    @property
+    def native_value(self) -> str | None:
+        return (self.coordinator.air.get("airing") or {}).get("raad")
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        st = self.coordinator.air.get("airing") or {}
+        return {k: st.get(k) for k in ("tekst", "sidst", "rh", "rum", "inde_g", "ude_g", "gevinst", "kwh", "kr", "laveste_rum",
+                                        "laveste_margen", "rum_med_fugt", "hist")}
 
 
 class NeutralReturnSensor(SourceEntity, SensorEntity):
