@@ -24,6 +24,7 @@ from .calibration import (
     Hour,
     RoomHour,
     Slot,
+    blocks_ready_at,
     calibrate,
     daily_cop,
     daily_el,
@@ -33,13 +34,16 @@ from .calibration import (
     fit_lift,
     fit_room,
     guard,
+    share_ready_at,
     steady_slots,
     sun_factor,
     validate_room,
 )
-from .common import SourceState, _day_base, _num, _ts
+from .common import SourceState, _day_base, _num, _ts, _ts_local_iso
 from .const import (
     BACKFILL_DAYS,
+    CALIBRATION_HOUR,
+    CALIBRATION_MINUTE,
     CALIB_VERSION,
     COLLECT_KEEP_DAYS,
     CONF_COMFORT_OFFSET,
@@ -339,10 +343,53 @@ class Learning:
         else:
             self.status = "frozen" if self.mode == MODE_FROZEN else ("ok" if n_ok == n_all else "partial" if n_ok else "insufficient")
             self.status_note = f"{n_ok} af {n_all} tal kunne regnes ud af {n_hours} timer"
-        self.runs.append({"at": now, "hours": n_hours, "fitted": n_ok, "limited": changed})
+        try:
+            self.waiting = self._waiting(results, room_fits, now)
+        except Exception:  # noqa: BLE001 – en visning må aldrig vælte kalibreringen
+            _LOGGER.debug("Hvad der mangler kunne ikke regnes", exc_info=True)
+            self.waiting = []
+        ends = [x["ventes_ts"] for x in self.waiting]
+        if self.status == "partial" and ends and all(ends):
+            self.status_note += f" – alt er lært ca. {dt_util.as_local(dt_util.utc_from_timestamp(max(ends))).strftime('%-d/%-m')}"
+        self.runs.append({"at": now, "hours": n_hours, "fitted": n_ok, "limited": changed, "status": self.status, "note": self.status_note})
         self._sw_cal = getattr(self, "_sw", "")  # tallene er nu regnet med denne udgave
         await self._save()
         self._notify()
+
+    def _next_calibration(self, t: float) -> float:
+        """Den første natlige kalibrering på eller efter ``t`` (lokal tid)."""
+        d = dt_util.as_local(dt_util.utc_from_timestamp(t))
+        c = d.replace(hour=CALIBRATION_HOUR, minute=CALIBRATION_MINUTE, second=0, microsecond=0)
+        if c.timestamp() < t:
+            c = (c + timedelta(days=1)).replace(hour=CALIBRATION_HOUR, minute=CALIBRATION_MINUTE)
+        return c.timestamp()
+
+    def _waiting(self, results: dict[str, dict[str, Fit]], room_fits: dict[str, Fit], now: float) -> list[dict[str, Any]]:
+        """Hvad mangler, og hvornår ventes det (0.48.0, brugeren 30/11-2026: »hvor længe der forventes at gå, inden alt er i
+        synk«): varmekildernes tal, der ikke kunne regnes ud endnu, og rummenes sol. Tidspunktet er den natlige kalibrering,
+        der første gang har data nok – regnet af tallenes egne krav, når data kommer som hidtil."""
+        out: list[dict[str, Any]] = []
+        for sid, s in self.sources.items():
+            for key, f in (results.get(sid) or {}).items():
+                if f.source == "fit":
+                    continue
+                w = (f.extra or {}).get("wait") or {}
+                t = (self._next_calibration(blocks_ready_at(int(w["have"]), int(w["need"]), int(w["block_hours"]), w.get("last"), now))
+                     if w.get("need") else None)
+                out.append({"kilde": s.name, "tal": key, "mangler": f.note or None,
+                            **({"har": w["have"], "af": w["need"], "enhed": f"blokke à {w['block_hours']} t"} if w.get("need") else {}),
+                            "ventes": _ts_local_iso(t) if t else None, "ventes_ts": t})
+        # Rummenes sol: med i rummodellen, når over halvdelen af rummets timer har vejrdata
+        sun = [(int(f.extra["sun_hours"]), int(f.extra["room_hours"])) for f in room_fits.values()
+               if f.value is not None and (f.extra or {}).get("sun_k_per_clear_hour") is None and f.extra.get("room_hours")
+               and f.extra.get("sun_hours") is not None and f.extra["sun_hours"] <= 0.5 * f.extra["room_hours"]]
+        if sun:
+            ts = [x for x in (share_ready_at(h, n, int(self.conf.get(CONF_WINDOW_DAYS) or DEFAULT_WINDOW_DAYS) * 24, now) for h, n in sun) if x]
+            t = self._next_calibration(max(ts)) if ts else None
+            out.append({"kilde": "rum", "tal": "sun", "mangler": "vejrdata i for få af rummenes timer", "rum": len(sun),
+                        "har": round(100 * min(h / n for h, n in sun)), "af": 50, "enhed": "% af timerne",
+                        "ventes": _ts_local_iso(t) if t else None, "ventes_ts": t})
+        return out
 
     def _accept(self, s: SourceState, key: str, fit: Fit, now: float) -> None:
         prev = s.accepted.get(key)

@@ -628,8 +628,9 @@ async def test_air_ladder_shadow_and_control(ha: HomeAssistant) -> None:
     await c.async_replan()
     await ha.async_block_till_done()
     step = next(s for s in ha.states.async_all("sensor") if s.entity_id.endswith("ladder_step") or s.entity_id.endswith("air_step"))
-    # en start begynder på højeste blæser (trin 3 = High på den laveste temperatur); quiet + 3 blæsere på hver af 7 temperaturer
-    assert step.state == "3" and len(step.attributes["trin_liste"]) == (1 + 3) * 7
+    # en start begynder på højeste blæser (trin 1 = High på den laveste temperatur); få niveauer (0.48.0): quiet og højeste
+    # blæser på hver af 4 temperaturer i hele grader
+    assert step.state == "1" and len(step.attributes["trin_liste"]) == 2 * 4
     assert not calls  # kun anbefaling, så længe kontakten er slået fra
     # Afrimninger uden afrimningsføler læses af el-effekten hvert kvarter og står på trin-føleren
     assert "afrimninger_24t" not in step.attributes
@@ -3122,18 +3123,18 @@ async def test_air_priority_min_fan_and_shared_steps(ha: HomeAssistant) -> None:
     c.settings.pop(f"{air}.air_economy")
     step = lambda: next(x for x in ha.states.async_all("sensor") if x.entity_id.endswith("ladder_step") or x.entity_id.endswith("air_step"))  # noqa: E731
     assert step().attributes["prioritet"] == "economy" and step().attributes["min_blæser"] is None
-    assert len(step().attributes["trin_liste"]) == (1 + 3) * 7  # quiet + 3 blæsere på hver af 7 temperaturer
+    assert len(step().attributes["trin_liste"]) == 2 * 4  # få niveauer (0.48.0): quiet + højeste blæser på 4 temperaturer
     # min. blæser: »quiet« og de lave blæsere udgår
     mf = sel("min_fan")
     assert mf.state == "quiet" and mf.attributes["options"] == ["quiet", "Low", "Mid", "High"]
     await ha.services.async_call("select", "select_option", {"entity_id": mf.entity_id, "option": "Mid"}, blocking=True)
     await ha.async_block_till_done()
     lst = step().attributes["trin_liste"]
-    assert [(x["blæser"], x["setpunkt"]) for x in lst[:3]] == [("Mid", 19.5), ("High", 19.5), ("Mid", 20.0)]
-    assert len(lst) == 2 * 7 and step().attributes["min_blæser"] == "Mid"
+    assert [(x["blæser"], x["setpunkt"]) for x in lst[:3]] == [("Mid", 19.5), ("High", 19.5), ("Mid", 20.5)]
+    assert len(lst) == 2 * 4 and step().attributes["min_blæser"] == "Mid"
     # det, der er lært med en anden blæser, deles: forbrug og virkning på samme setpunkt over gulvet – og starttrinnet
-    c.air[air]["w"] = {"Mid +0.5": 300, "Mid +2.0": 600}
-    c.air[air]["eff"] = {"Mid +0.5": [5.0, 10.0, 12], "Mid +2.0": [3.0, 10.0, 12]}
+    c.air[air]["w"] = {"Mid +1.0": 300, "Mid +3.0": 600}
+    c.air[air]["eff"] = {"Mid +1.0": [5.0, 10.0, 12], "Mid +3.0": [3.0, 10.0, 12]}
     c.air[air]["start"] = {"0": "Mid +1.0"}
     c.air[air]["on"], c.air[air]["step"] = False, None
     c.settings[f"{air}.air_priority"] = "comfort"
@@ -3141,9 +3142,9 @@ async def test_air_priority_min_fan_and_shared_steps(ha: HomeAssistant) -> None:
     await ha.async_block_till_done()
     a = step().attributes
     by = {(x["blæser"], x["setpunkt"]): x for x in a["trin_liste"]}
-    assert (by[("High", 20.0)]["w"], by[("High", 20.0)]["w_kilde"]) == (300, "delt") and by[("High", 20.0)]["virkning_kilde"] == "delt"
-    assert by[("High", 20.0)]["grader_pr_kwh_el"] == 0.5 and by[("High", 20.0)]["målinger"] == 12
-    assert (by[("High", 20.5)]["w"], by[("High", 20.5)]["w_kilde"]) == (400, "skøn") and by[("High", 20.5)]["virkning_kilde"] == "skøn"
+    assert (by[("High", 20.5)]["w"], by[("High", 20.5)]["w_kilde"]) == (300, "delt") and by[("High", 20.5)]["virkning_kilde"] == "delt"
+    assert by[("High", 20.5)]["grader_pr_kwh_el"] == 0.5 and by[("High", 20.5)]["målinger"] == 12
+    assert (by[("High", 21.5)]["w"], by[("High", 21.5)]["w_kilde"]) == (450, "skøn") and by[("High", 21.5)]["virkning_kilde"] == "skøn"
     assert a["starttrin"] == {"0": "Mid +1.0"}
     if c.commands[air].get("on"):  # planen varmer (rummet er under gulvet): starter på den lærte temperatur, højeste blæser
         assert a["trin"] == next(k for k, x in enumerate(a["trin_liste"]) if (x["blæser"], x["setpunkt"]) == ("High", 20.5))
@@ -3436,51 +3437,48 @@ async def test_air_ladder_is_measured_from_the_sensor_at_the_unit(ha: HomeAssist
     t = time.time()
     d = c._air_step(s, "climate.ll", p, cold, True, False, t)  # noqa: SLF001
     v = c.air[air]["view"]
-    # føleren 21,0 °C → laveste trin 19,5 °C; toppen er rummets gulv + 3 °C; 7 temperaturer × 3 blæsere
+    # føleren 21,0 °C → laveste trin 19,5 °C; toppen er rummets gulv + 3 °C; få niveauer (0.48.0): 4 temperaturer i hele
+    # grader × laveste og højeste blæser
     assert v["føler"] == "enheden" and v["føler_temp"] == 21.0 and v["laveste_under_føleren"] == 1.5 and v["top"] == 22.5
-    assert [(x["blæser"], x["setpunkt"], x["niveau"]) for x in v["trin_liste"][:4]] == [("Mid", 19.5, -1.5), ("HighMid", 19.5, -1.5),
-                                                                                       ("High", 19.5, -1.5), ("Mid", 20.0, -1.0)]
-    assert len(v["trin_liste"]) == 21 and v["trin_liste"][-1]["setpunkt"] == 22.5 and v["trin_liste"][-1]["niveau"] == 1.5
+    assert [(x["blæser"], x["setpunkt"], x["niveau"]) for x in v["trin_liste"][:4]] == [("Mid", 19.5, -1.5), ("High", 19.5, -1.5),
+                                                                                       ("Mid", 20.5, -0.5), ("High", 20.5, -0.5)]
+    assert len(v["trin_liste"]) == 8 and v["trin_liste"][-1]["setpunkt"] == 22.5 and v["trin_liste"][-1]["niveau"] == 1.5
     # en start begynder på højeste blæser
-    assert d["step"] == 2 and (d["fan_mode"], d["setpoint"]) == ("High", 19.5) and c.air[air]["rung"] == "High +-1.5"
+    assert d["step"] == 1 and (d["fan_mode"], d["setpoint"]) == ("High", 19.5) and c.air[air]["rung"] == "High +-1.5"
     # op fra en lav blæser: blæseren først …
     c.air[air].update(rung="Mid +-1.5", changed=t)
     seq = []
-    for k in range(1, 4):
+    for k in range(1, 3):
         d = c._air_step(s, "climate.ll", p, cold, True, False, t + k * UP_EVERY)  # noqa: SLF001
         seq.append((d["fan_mode"], d["setpoint"]))
     # … og fra højeste blæser den næste temperatur – stadig på højeste blæser
-    assert seq == [("HighMid", 19.5), ("High", 19.5), ("High", 20.0)]
-    assert "højeste blæser" in c.air[air]["view"]["grund"] and c.air[air]["not_enough"] == "High +-1.5" and c.air[air]["view"]["ikke_nok"] == 2
+    assert seq == [("High", 19.5), ("High", 20.5)]
+    assert "højeste blæser" in c.air[air]["view"]["grund"] and c.air[air]["not_enough"] == "High +-1.5" and c.air[air]["view"]["ikke_nok"] == 1
     # varmepumpen står nu, som stigen satte den, og føleren stiger: trinnet er det samme, setpunktet følger føleren
-    t += 3 * UP_EVERY
-    ha.states.async_set("climate.ll", "heat", {**LL_ATTRS, "current_temperature": 21.3, "temperature": 20.0, "fan_mode": "High"})
+    t += 2 * UP_EVERY
+    ha.states.async_set("climate.ll", "heat", {**LL_ATTRS, "current_temperature": 21.3, "temperature": 20.5, "fan_mode": "High"})
     d = c._air_step(s, "climate.ll", p, cold, True, False, t + 60)  # noqa: SLF001
-    assert d["setpoint"] == 20.0 and c.air[air]["view"]["kører_nu"] == "High +-1.0"  # 0,3 °C: inden for afrundingen
-    ha.states.async_set("climate.ll", "heat", {**LL_ATTRS, "current_temperature": 21.6, "temperature": 20.0, "fan_mode": "High"})
+    assert d["setpoint"] == 20.5 and c.air[air]["view"]["kører_nu"] == "High +-0.5"  # 0,3 °C: inden for afrundingen
+    ha.states.async_set("climate.ll", "heat", {**LL_ATTRS, "current_temperature": 21.6, "temperature": 20.5, "fan_mode": "High"})
     d = c._air_step(s, "climate.ll", p, cold, True, False, t + 120)  # noqa: SLF001
     v = c.air[air]["view"]
-    assert (d["fan_mode"], d["setpoint"]) == ("High", 20.5) and c.air[air]["rung"] == "High +-1.0" and v["kører_nu"] == "High +-1.0"
-    assert v["trin_liste"][0]["setpunkt"] == 20.0 and len(v["trin_liste"]) == 18  # stigen er flyttet en halv grad op; toppen står fast
-    ha.states.async_set("climate.ll", "heat", {**LL_ATTRS, "current_temperature": 21.6, "temperature": 20.5, "fan_mode": "High"})
+    assert (d["fan_mode"], d["setpoint"]) == ("High", 21.0) and c.air[air]["rung"] == "High +-0.5" and v["kører_nu"] == "High +-0.5"
+    assert v["trin_liste"][0]["setpunkt"] == 20.0 and len(v["trin_liste"]) == 8  # stigen er flyttet en halv grad op; toppen står fast
+    ha.states.async_set("climate.ll", "heat", {**LL_ATTRS, "current_temperature": 21.6, "temperature": 21.0, "fan_mode": "High"})
     # ned, når rummet har overskud: først blæseren på samme temperatur …
     c._air_step(s, "climate.ll", p, warm, True, False, t + 180)  # noqa: SLF001 – overskuddet begynder
     d = c._air_step(s, "climate.ll", p, warm, True, False, t + DOWN_GAP + 60)  # noqa: SLF001
-    assert (d["fan_mode"], d["setpoint"]) == ("HighMid", 20.5)
+    assert (d["fan_mode"], d["setpoint"]) == ("Mid", 21.0)
+    # … og trinnet under (højeste blæser på temperaturen under) var ikke nok for lidt siden: det prøves ikke med det samme
     t2 = t + DOWN_GAP + 60
-    ha.states.async_set("climate.ll", "heat", {**LL_ATTRS, "current_temperature": 21.6, "temperature": 20.5, "fan_mode": "HighMid"})
+    ha.states.async_set("climate.ll", "heat", {**LL_ATTRS, "current_temperature": 21.6, "temperature": 21.0, "fan_mode": "Mid"})
     c._air_step(s, "climate.ll", p, warm, True, False, t2 + 60)  # noqa: SLF001
     d = c._air_step(s, "climate.ll", p, warm, True, False, t2 + DOWN_GAP)  # noqa: SLF001
-    assert (d["fan_mode"], d["setpoint"]) == ("Mid", 20.5)
-    # … og trinnet under (højeste blæser på temperaturen under) var ikke nok for lidt siden: det prøves ikke med det samme
-    t3 = t2 + DOWN_GAP
-    c._air_step(s, "climate.ll", p, warm, True, False, t3 + 60)  # noqa: SLF001
-    d = c._air_step(s, "climate.ll", p, warm, True, False, t3 + DOWN_GAP)  # noqa: SLF001
-    assert (d["fan_mode"], d["setpoint"]) == ("Mid", 20.5) and "ikke nok" in c.air[air]["view"]["grund"]
-    d = c._air_step(s, "climate.ll", p, warm, True, False, t3 + 2 * DOWN_GAP)  # noqa: SLF001 – overskuddet blev ved
+    assert (d["fan_mode"], d["setpoint"]) == ("Mid", 21.0) and "ikke nok" in c.air[air]["view"]["grund"]
+    d = c._air_step(s, "climate.ll", p, warm, True, False, t2 + 2 * DOWN_GAP)  # noqa: SLF001 – overskuddet blev ved
     assert (d["fan_mode"], d["setpoint"]) == ("High", 20.0) and c.air[air]["not_enough"] is None
     # slukket: hukommelsen nulstilles, og næste start begynder forfra
-    c._air_step(s, "climate.ll", p, warm, False, False, t3 + 2 * DOWN_GAP + 60)  # noqa: SLF001
+    c._air_step(s, "climate.ll", p, warm, False, False, t2 + 2 * DOWN_GAP + 60)  # noqa: SLF001
     assert c.air[air]["on"] is False and c.air[air]["not_enough"] is None
 
 
@@ -3517,7 +3515,7 @@ async def test_air_ladder_sensor_and_top_are_choices(ha: HomeAssistant) -> None:
     await ha.async_block_till_done()
     c._air_step(s, "climate.ll", p, cold, True, False, time.time())  # noqa: SLF001
     v = c.air[air]["view"]
-    assert v["top"] == 21.0 and v["trin_liste"][-1]["setpunkt"] == 21.0 and len(v["trin_liste"]) == 4 * 3
+    assert v["top"] == 21.0 and v["trin_liste"][-1]["setpunkt"] == 21.0 and len(v["trin_liste"]) == 3 * 2  # 19,5 / 20,5 / toppen
     # uden nogen føler ved enheden: fra rummenes gulv
     ha.states.async_set("climate.ll", "off", {**LL_ATTRS, "temperature": 20, "fan_mode": "Mid"})
     c.settings[f"{air}.air_ref"] = "enheden"
@@ -3802,3 +3800,109 @@ async def test_thermostat_found_from_the_valve_device(ha: HomeAssistant) -> None
     s = next(iter(c.sources.values()))
     assert c.thermostat_rooms(s) == [r]
     assert any(x.entity_id.endswith("controls_the_thermostats") for x in ha.states.async_all("switch"))
+
+
+async def test_reserve_lag_gets_no_extra_command(ha: HomeAssistant) -> None:
+    """0.48.0: efter Varmemodels eget skift står den primære som ønsket, mens reserven (producentens sky) først viser det
+    nogle minutter senere – den får ingen ekstra kommando i den tid (30/11-2026: et unødigt »tænd« til skyen ca. 2 min. efter
+    hver start). Viser reserven stadig det modsatte efter RESERVE_LAG_S, får den kommandoen."""
+    from custom_components.varmemodel.const import RESERVE_LAG_S
+
+    h0 = int(time.time() // 3600 * 3600)
+    ha.states.async_set("sensor.pris", "1.0", {"timer": _price_items(h0)})
+    ha.states.async_set("sensor.ude", "-2.0", {"state_class": "measurement"})
+    ha.states.async_set("climate.vp_lokal", "off", {})
+    ha.states.async_set("climate.vp_sky", "off", {})
+    e = MockConfigEntry(domain=DOMAIN, title="Hus", version=2, data={**HOUSE, "price_entity": "sensor.pris"},
+                        subentries_data=[_sub({**HYD, "onoff_target": "climate.vp_lokal", "onoff_fallback": "climate.vp_sky"}, "source")])
+    e.add_to_hass(ha)
+    calls: list = []
+    ha.services.async_register("climate", "set_hvac_mode", lambda call: calls.append((call.data["entity_id"], call.data["hvac_mode"])))
+    assert await ha.config_entries.async_setup(e.entry_id)
+    await ha.async_block_till_done()
+    c = e.runtime_data
+    sid = next(iter(c.sources))
+    s = c.sources[sid]
+    c.settings[f"{sid}.hydro_control"] = True
+    await c._hydro_apply(s, True, False, [])  # noqa: SLF001
+    assert calls == [("climate.vp_lokal", "heat")]
+    c._hydro_pending.pop(sid)()  # noqa: SLF001
+    ha.states.async_set("climate.vp_lokal", "heat", {})  # Modbus viser tændt med det samme – skyen halter
+    calls.clear()
+    await c._hydro_apply(s, True, False, [])  # noqa: SLF001 – næste gennemregning
+    await c._hydro_apply(s, True, False, [], recheck=True)  # noqa: SLF001 – tjekket efter 3 min.
+    assert calls == [] and c.air[f"hydro:{sid}"]["recheck_n"] == 0
+    c.air[f"hydro:{sid}"]["last"]["t"] -= RESERVE_LAG_S + 1  # skyen viser stadig slukket efter 10 min.
+    await c._hydro_apply(s, True, False, [])  # noqa: SLF001
+    assert calls == [("climate.vp_sky", "heat")] and c.air[f"hydro:{sid}"]["flips"] == 1
+    c._hydro_pending.pop(sid)()  # noqa: SLF001
+
+
+async def test_flow_goes_down_no_sooner_than_the_hold_after_a_raise(ha: HomeAssistant) -> None:
+    """0.48.0: efter et løft går fremløbsmålet tidligst FLOW_DOWN_HOLD_S efter ned igen (værn og søgning vippede ±1 °C inden
+    for få minutter); op går med det samme, og et ned efter et ned venter ikke."""
+    from custom_components.varmemodel.const import FLOW_DOWN_HOLD_S
+
+    c, s = await _lv_entry(ha)
+    c.flow_mode = lambda _s: "plan"
+    calls: list = []
+    ha.services.async_register("climate", "set_temperature", lambda call: calls.append(call.data["temperature"]))
+
+    async def apply(flow: float, shows: float) -> None:
+        ha.states.async_set("climate.vp_flow", "heat", {"temperature": shows, "min_temp": 20, "max_temp": 45})
+        c.commands[s.sid] = {}
+        await c._flow_apply(s, [{"flow": flow, "blocked": False}], False)  # noqa: SLF001
+
+    await apply(30.0, 28)
+    assert calls == [30.0]
+    await apply(28.0, 30)
+    assert calls == [30.0]  # lige efter løftet: venter
+    await apply(32.0, 30)
+    assert calls == [30.0, 32.0]  # op: med det samme
+    c.air[f"flow:{s.sid}"]["last"]["t"] -= FLOW_DOWN_HOLD_S + 1
+    await apply(30.0, 32)
+    assert calls[-1] == 30.0
+    await apply(29.0, 30)
+    assert calls[-1] == 29.0  # ned efter ned: med det samme
+
+
+async def test_floor_control_follows_the_plans_hold_hours(ha: HomeAssistant) -> None:
+    """0.48.0: på balance og komfort varmer den vandbårne kilde i planens hold-timer, selvom timen er blokeret (gulvet er
+    langsomt, så planen begynder, før et rum når grænsen) – og »red_hold« fortæller Rød vagt, at det er tilladt. Aldrig på
+    økonomi og aldrig i et kvarter over prisloftet."""
+    c, s = await _lv_entry(ha)
+    now = time.time()
+    cur = {"ts": int(now // 3600 * 3600), "heat_kw": 2.0, "flow": 30.0, "blocked": True, "hold": True}
+    await c.async_set_priority("economy")
+    assert not c._plan_hold(cur, now) and c._hydro_blocked(s, cur, now)  # noqa: SLF001 – økonomi
+    await c.async_set_priority("balance")
+    assert c._plan_hold(cur, now) and not c._hydro_blocked(s, cur, now)  # noqa: SLF001
+    c.over_cap_q = {int(now // 900 * 900)}
+    assert not c._plan_hold(cur, now) and c._hydro_blocked(s, cur, now)  # noqa: SLF001 – kvarteret er over prisloftet
+    c.over_cap_q = set()
+    await c._control_hydro(s, [cur], now, cur["ts"])  # noqa: SLF001
+    assert c.commands[s.sid]["red_hold"] is True and c.commands[s.sid]["on"] is True
+
+
+async def test_waiting_tells_what_is_missing_and_when(ha: HomeAssistant) -> None:
+    """0.48.0 (brugeren 30/11-2026: »hvor længe der forventes at gå, inden alt er i synk«): de tal, der ikke kunne regnes ud
+    endnu, og rummenes sol – med det, de mangler, og den natlige kalibrering, hvor de ventes."""
+    from custom_components.varmemodel.calibration import Fit
+
+    c, s = await _lv_entry(ha)
+    b = 48 * 3600
+    now = time.time()
+    cur = int(now // b)
+    fits = {"wind_effect": Fit(None, 10, note="samler vejrdata – kræver 15 blokke à 48 t",
+                               extra={"wait": {"have": 10, "need": 15, "block_hours": 48, "last": [cur * b, int((now - cur * b) // 3600)]}}),
+            "heat_loss": Fit(70.0, 21, source="fit")}
+    room = Fit(0.5, 120, source="fit", extra={"sun_hours": 545, "room_hours": 1440, "sun_k_per_clear_hour": None})
+    w = c._waiting({s.sid: fits}, {"sensor.rum_1": room}, now)  # noqa: SLF001
+    wind = next(x for x in w if x["tal"] == "wind_effect")
+    end = (cur + 5) * b
+    assert wind["har"] == 10 and wind["af"] == 15 and end <= wind["ventes_ts"] < end + 86400
+    t = dt_util.as_local(dt_util.utc_from_timestamp(wind["ventes_ts"]))
+    assert (t.hour, t.minute) == (3, 17) and wind["ventes"].startswith(t.date().isoformat())
+    sun = next(x for x in w if x["tal"] == "sun")
+    assert sun["har"] == 38 and sun["rum"] == 1 and now + 176 * 3600 <= sun["ventes_ts"] < now + 176 * 3600 + 86400
+    assert all(x["tal"] != "heat_loss" for x in w)

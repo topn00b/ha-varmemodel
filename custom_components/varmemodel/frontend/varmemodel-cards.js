@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.47.1';
+  const VERSION = '0.48.0';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -72,6 +72,10 @@
     return day ?? d.toLocaleDateString('da-DK', { day: 'numeric', month: 'numeric' }) + ' ';
   };
   // »kl. 10« på hele timer, »kl. 10:15« midt i en time (rød og starttider følger kvartererne)
+  // Navnene på de tal, der kan mangle (sensor.*_status → venter)
+  const WAIT_NAMES = { wind_effect: 'vind og sol for huset', sun: 'sol i rummene', heat_loss: 'husets varmetab', emission: 'gulvenes afgivelse',
+    max_power: 'største effekt', min_power: 'laveste effekt', flow_learned: 'lært fremløb', defrost: 'afrimning', cooling: 'husets afkøling',
+    cop_steady: 'COP i stabil drift', cop_loss: 'ekstra el ved start og stop' };
   const when = (iso) => { const d = new Date(iso); return isNaN(d) ? '–' : `${dayTxt(d)}kl. ${hh(d.getHours())}${d.getMinutes() ? ':' + hh(d.getMinutes()) : ''}`; };
   const whenM = (iso) => { const d = new Date(iso); return isNaN(d) ? '–' : `${dayTxt(d)}kl. ${hh(d.getHours())}:${hh(d.getMinutes())}`; };
   const kW = (h, e) => { const v = sv(h, e); if (v === null) return null; return String(at(h, e).unit_of_measurement || '').toLowerCase() === 'w' ? v / 1000 : v; };
@@ -1239,6 +1243,13 @@
       const w = []; const now = Date.now();
       const sa = at(h, vm.status); const sst = (st(h, vm.status) || {}).state;
       if (!['ok', 'frozen'].includes(sst)) w.push([sst === 'partial' ? 'ℹ️' : '❗', `Varmemodel: ${STATUS[sst] || sst || 'mangler'}${sa.note ? ' – ' + sa.note : ''}`]);
+      // Hvad mangler, og hvornår ventes det (0.48.0): tallene, der endnu ikke kunne regnes ud, og rummenes sol
+      for (const x of sa.venter || []) {
+        const navn = WAIT_NAMES[x.tal] || x.tal;
+        const har = x.har == null ? (x.mangler || 'mangler data')
+          : x.enhed === '% af timerne' ? `vejrdata i ${x.har} % af timerne (kræver over ${x.af} %)` : `${x.har} af ${x.af} ${x.enhed}`;
+        w.push(['ℹ️', `Mangler: ${navn}${x.rum ? ` (${x.rum} rum)` : ''} – ${har}${x.ventes ? ` – ventes ${when(x.ventes)}` : ''}`]);
+      }
       const lc = sa.seneste_kalibrering ? Date.parse(sa.seneste_kalibrering) : 0;
       if (!lc || now - lc > 26 * 3600e3) w.push(['❗', 'Varmemodel er ikke kalibreret i 26 timer']);
       for (const s of vm.sources.filter((x) => x.kind === 'hydronic')) {

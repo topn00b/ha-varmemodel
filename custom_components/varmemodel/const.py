@@ -284,6 +284,9 @@ AIR_SP_TOP = "air_sp_top"  # stigens højeste setpunkt (°C) – standard: rumme
 AIR_SP_LOW = "air_sp_low"  # stigens laveste setpunkt (°C) – aldrig under rummenes højeste gulv: der skal mindst være så varmt ved enheden, som de rum, den betjener, skal holde
 AIR_ANCHOR_BELOW = 1.5  # stigens laveste trin ligger så langt under føleren ved enheden: varmepumpen kører på sin laveste effekt (længere nede stopper og starter den selv)
 AIR_ANCHOR_HYST = 0.1  # ankeret flytter først, når føleren er så langt forbi afrundingens grænse (ellers skifter setpunktet frem og tilbage)
+# Stigen med få niveauer (0.48.0): temperaturerne i hele grader – halve grader gav næsten samme effekt (29/11-2026: forbruget
+# pr. trin lå mellem 322 og 1160 W uden orden, og kun powerful gav mærkbart mere) – og kun laveste og højeste blæser (+ powerful)
+AIR_LADDER_SP_STEP = 1.0
 AIR_SPAN = 3.0  # stigens temperaturer: fra laveste trin og så mange °C op (højst til stigens top)
 AIR_LADDER_VERSION = 2  # stigens opbygning: ændres den, skifter trinenes navne betydning, og det lærte samles forfra
 AIR_PRIORITY = "air_priority"  # luft-luft-kildens prioritet: økonomi – balance – komfort (afløser »Opstart« rolig/hurtig)
@@ -297,6 +300,12 @@ AIR_BOOST = "air_boost"
 CONF_FLOW_TARGET = "flow_target"  # vandbåren: entiteten Varmemodel skriver fremløbsmålet til (climate eller number)
 FLOW_SWITCH = "flow_control"  # vandbåren: Varmemodel styrer fremløbet (tænd/sluk og termostater styres stadig andetsteds)
 FLOW_MAX_WRITES = 96  # sikring mod en løbsk løkke; justering af fremløbet skåner ikke noget – tænd/sluk gør
+# Efter et løft af fremløbsmålet går det tidligst så længe efter ned igen (0.48.0). Værn og søgning vippede målet ±1 °C
+# inden for få minutter (30/11-2026: 10 af de seneste 40 skrivninger vendte inden for 10 min.). Op går stadig med det samme
+FLOW_DOWN_HOLD_S = 600
+# Reserven til tænd/sluk (fx producentens sky) viser et skift først nogle minutter efter den primære (LG's sky hvert 5. min.).
+# Så længe efter Varmemodels eget skift skrives der ikke til reserven, når den primære står som ønsket (0.48.0)
+RESERVE_LAG_S = 600
 CONF_ONOFF_TARGET = "onoff_target"  # vandbåren: entiteten Varmemodel tænder (varme) og slukker (fx varmepumpens climate)
 CONF_ONOFF_FALLBACK = "onoff_fallback"  # vandbåren: reserve for tænd/sluk (fx producentens sky, når den primære er lokal – eller omvendt)
 HYDRO_SWITCH = "hydro_control"  # vandbåren: Varmemodel styrer tænd/sluk og fremløb

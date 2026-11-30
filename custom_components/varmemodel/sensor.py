@@ -415,6 +415,8 @@ class StatusSensor(VarmemodelEntity, SensorEntity):
         hrs = sorted(int(k) for k in c.collected)
         return {
             "note": c.status_note or None,
+            # Hvad mangler, og hvornår ventes det (0.48.0): tal, der ikke kunne regnes ud endnu, og rummenes sol
+            "venter": [{k: v for k, v in x.items() if k != "ventes_ts"} for x in c.waiting] or None,
             "tilstand": c.mode,
             "varmekilder": [s.name for s in c.sources.values()],
             "rum": [r["name"] or r["key"] for r in c.rooms_cfg],

@@ -80,6 +80,7 @@ from .const import (
     CONF_RETURN,
     DHW_AFTER_S,
     DHW_SHIFT_S,
+    FLOW_DOWN_HOLD_S,
     FLOW_MAX_WRITES,
     FLOW_SWITCH,
     HYDRO_MAX_FLIPS,
@@ -99,6 +100,7 @@ from .const import (
     NODELTA_MAX_K,
     NODELTA_S,
     RED_HOLD_HYST,
+    RESERVE_LAG_S,
     SOFT_FLOOR,
     SOFT_OVER_RETURN_K,
     SOFT_STEP_K,
@@ -283,10 +285,19 @@ class HydroControl:
 
     def _hydro_blocked(self, s: SourceState, cur: dict[str, Any] | None, now: float | None = None) -> bool:
         """Blokeret lige nu for den vandbårne kilde – men ikke, mens »jeg fryser« gælder: den manuelle tilsidesættelse varmer
-        også i rød og over prisloftet (0.45.0). Og ikke, mens kilden holder rummene i rød på balance/komfort (0.46.0)."""
-        if (self.plans.get(s.sid) or {}).get("boost") or self.red_hold_on(s):
+        også i rød og over prisloftet (0.45.0). Og ikke, mens kilden holder rummene i rød på balance/komfort (0.46.0) – målt
+        eller efter planens hold-time (0.48.0)."""
+        if (self.plans.get(s.sid) or {}).get("boost") or self.red_hold_on(s) or self._plan_hold(cur, now):
             return False
         return self._blocked_now(cur, now)
+
+    def _plan_hold(self, cur: dict[str, Any] | None, now: float | None = None) -> bool:
+        """Timen nu er en af planens hold-timer (0.48.0): planen varmer i en blokeret time for at holde rummene – kun på
+        balance og komfort og aldrig i et kvarter over prisloftet. Gulvet er langsomt, så planen begynder, før et rum når
+        grænsen; den målte regel (``_red_hold``) er stadig med som reserve."""
+        now = time.time() if now is None else now
+        return bool(cur and cur.get("hold") and (cur.get("heat_kw") or 0) > 0 and self.priority() != "economy"
+                    and int(now // 900 * 900) not in self.over_cap_q)
 
     def _blocked_now(self, cur: dict[str, Any] | None, now: float | None = None) -> bool:
         """Blokeret lige nu for en vandbåren kilde: timen er blokeret i planen, »Blokering lige nu« siger det, eller klokken
@@ -467,6 +478,12 @@ class HydroControl:
             f["day"], f["writes"] = day, 0
         if cur is not None and abs(cur - want) < 1.0:
             return
+        last, loft = f.get("last") or {}, _num(hs.get("low_loft"))
+        if (cur is not None and want < cur and not pre_start and last.get("up")
+                and not (loft is not None and cur > loft + 0.25)  # over loftet: ned med det samme
+                and time.time() - float(last.get("t") or 0.0) < FLOW_DOWN_HOLD_S):
+            # 0.48.0: et løft (værn, opstart, et rum under gulvet) står mindst FLOW_DOWN_HOLD_S, før målet går ned igen
+            return
         if f["writes"] >= FLOW_MAX_WRITES:
             _LOGGER.warning("%s: over %s skrivninger af fremløbet i dag – Varmemodel holder pause", s.name, FLOW_MAX_WRITES)
             return
@@ -476,7 +493,7 @@ class HydroControl:
             else:
                 await self.hass.services.async_call(dom, "set_value", {"entity_id": eid, "value": want}, blocking=True)
             f["writes"] += 1
-            f["last"] = {"t": time.time(), "flow": want}
+            f["last"] = {"t": time.time(), "flow": want, "up": cur is not None and want > cur}
             f["hist"] = (f.get("hist") or [])[-39:] + [[round(time.time()), want]]  # målet på et givent tidspunkt (korte kørsler)
             self._notify()  # »seneste« på kontakten med det samme – ellers ser vagten et nyt mål mod en gammel skrivning
         except Exception:  # noqa: BLE001
@@ -505,7 +522,8 @@ class HydroControl:
         blocked = self._hydro_blocked(s, cur, now) or not season
         cmd = step(Command.load(self.commands.get(sid)), now, dt_util.now().date().isoformat(),
                    bool(cur and cur["heat_kw"] > 0) or hold, (round(cur["flow"]) if cur and cur.get("flow") is not None else None), blocked)
-        self.commands[sid] = {**cmd.dump(), "red_hold": hold}
+        # »red_hold« fortæller en vagt udefra (fx Rød vagt), at varmen i rød er tilladt: målt eller efter planens hold-time
+        self.commands[sid] = {**cmd.dump(), "red_hold": bool(hold or (season and self._plan_hold(cur, now)))}
         full = bool(s.conf.get(CONF_ONOFF_TARGET) and self.settings.get(f"{sid}.{HYDRO_SWITCH}"))
         if full:
             await self._hydro_apply(s, cmd.on, blocked, hours)
@@ -580,6 +598,15 @@ class HydroControl:
                 self._drift_clear(f"onoff:{s.sid}")
             return
         eid, is_on = next(iter(states.items()))  # den primære, hvis den svarer – ellers reserven
+        if (eid not in wrong and not blocked and len(states) > 1
+                and time.time() - float((h.get("last") or {}).get("t") or 0.0) < RESERVE_LAG_S):
+            # 0.48.0: den primære står som ønsket, og reserven (fx producentens sky) viser først skiftet nogle minutter
+            # senere – ingen ekstra kommando dertil (30/11-2026: skyen fik et unødigt »tænd« ca. 2 min. efter hver start).
+            # I en blokering skrives der stadig ad alle veje, så en vagt, der læser reserven, ser det med det samme
+            if recheck:
+                h["recheck_n"] = 0
+                self._drift_clear(f"onoff:{s.sid}")
+            return
         if recheck or is_on == want_on:
             # Kommandoen er givet, men en af entiteterne viser stadig det modsatte (fx nåede skyen ikke varmepumpen):
             # skriv direkte til den. Det er ikke et nyt skift – ingen ny start og intet nyt skift i dagens tælling.

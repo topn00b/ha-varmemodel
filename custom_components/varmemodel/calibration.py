@@ -22,7 +22,7 @@ sidste gode værdi eller en standard.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from math import sqrt
+from math import floor, sqrt
 from statistics import median
 from typing import Any
 
@@ -1049,7 +1049,12 @@ def fit_weather(hours: list[Hour], block_hours: int = 48, min_blocks: int = 15, 
         touts += [h.t_out for h in hs]
     lo, hi = _range(touts)
     if len(rows) < min_blocks:
-        return Fit(None, len(rows), t_out_min=lo, t_out_max=hi, note=f"samler vejrdata – kræver {min_blocks} blokke à {block_hours} t")
+        # Til »hvornår ventes det« (0.48.0): blokkene ligger fast i tiden, og den seneste kan være i gang
+        last = max(blocks) if blocks else None
+        wait = {"have": len(rows), "need": min_blocks, "block_hours": block_hours,
+                "last": [last * block_hours * 3600, len(blocks[last])] if last is not None else None}
+        return Fit(None, len(rows), t_out_min=lo, t_out_max=hi, note=f"samler vejrdata – kræver {min_blocks} blokke à {block_hours} t",
+                   extra={"wait": wait})
     mw = sum(winds) / len(winds)
     sd = sqrt(sum((w - mw) ** 2 for w in winds) / len(winds))
     if sd < min_wind_sd:
@@ -1068,6 +1073,31 @@ def fit_weather(hours: list[Hour], block_hours: int = 48, min_blocks: int = 15, 
          "sun_kw_clear": round(sg, 2), "sun_kw_se": round(se_s, 2), "gains_w": round(g * 1000, 0),
          "wind_mean_ms": round(mw, 1), "sun_mean": round(sum(suns) / len(suns), 3), "value_is": "% ekstra varmetab pr. m/s vind"},
     )
+
+
+def blocks_ready_at(have: int, need: int, block_hours: int, last: list[int] | tuple[int, int] | None, now: float,
+                    share: float = 0.9) -> float:
+    """Hvornår de manglende blokke er samlet (0.48.0). Blokkene ligger fast i tiden (fra 1970 i UTC), og en blok tæller, når
+    mindst ``share`` af dens timer har data. Den igangværende blok tæller med, medmindre den allerede mangler for meget.
+    ``last``: (start, timer med data) for den seneste blok. Giver slutningen af den sidste blok, der mangler."""
+    if have >= need:
+        return now
+    b = block_hours * 3600
+    cur = int(now // b)
+    got = int(last[1]) if last and int(last[0]) // b == cur else 0
+    lost = (now - cur * b) / 3600 - got > block_hours * (1 - share) + 1
+    return float((cur + (1 if lost else 0) + need - have) * b)
+
+
+def share_ready_at(have: int, total: int, window_h: int, now: float, share: float = 0.5) -> float | None:
+    """Hvornår mere end ``share`` af rummets timer har vejrdata (0.48.0). Der kommer én time med data til pr. time; er
+    vinduet fuldt (``window_h``), falder den ældste time samtidig ud – ellers vokser vinduet med."""
+    if total <= 0:
+        return None
+    if have > share * total:
+        return now
+    x = (floor(share * total) + 1 - have) if total >= window_h - 24 else (floor((share * total - have) / (1 - share)) + 1)
+    return now + max(1, x) * 3600
 
 
 def fit_wind_sectors(hours: list[Hour], min_hours: int = 6) -> dict[str, Any]:
@@ -1151,7 +1181,8 @@ def fit_room(hours: list[RoomHour], block: int = 6, step: int = 3, min_blocks: i
     cover = {k: sum(1 for cur, prev in cands if all(_inp(h, k) is not None for h in cur + prev)) / max(1, len(cands)) for k in keys}
     dense = [k for k in keys if cover[k] >= min_coverage]
     sparse = sorted((k for k in keys if k not in dense and cover[k] > 0), key=lambda k: -cover[k])
-    use_sun = sum(1 for h in hs if h.sun is not None) > len(hs) * 0.5
+    n_sun = sum(1 for h in hs if h.sun is not None)
+    use_sun = n_sun > len(hs) * 0.5
     nkeys = sorted({k for h in hs for k in (h.neighbours or {})})
     ncover = {k: sum(1 for cur, _ in cands if all((h.neighbours or {}).get(k) is not None for h in cur)) / max(1, len(cands)) for k in nkeys}
     ndense = [k for k in nkeys if ncover[k] >= min_coverage]
@@ -1243,7 +1274,8 @@ def fit_room(hours: list[RoomHour], block: int = 6, step: int = 3, min_blocks: i
     use = (best or {}).get("use", [])
     nuse = (best or {}).get("nuse", [])
     skipped = [k for k in keys if k not in use]
-    base_extra = {"aired_blocks_skipped": aired_blocks, "sources_too_little_data": skipped}
+    # Timer med vejrdata (solen kommer først med, når over halvdelen af rummets timer har dem) – til »hvornår« (0.48.0)
+    base_extra = {"aired_blocks_skipped": aired_blocks, "sources_too_little_data": skipped, "sun_hours": n_sun, "room_hours": len(hs)}
     if best is None:
         return Fit(None, 0, note="for få blokke à 6 timer endnu" if keys else "ingen varmekilde", extra=base_extra)
     beta, se, rmse = best["beta"], best["se"], best["rmse"]
@@ -1284,6 +1316,7 @@ def fit_room(hours: list[RoomHour], block: int = 6, step: int = 3, min_blocks: i
          "wind_mean_ms": None if wm is None or bw is None else round(wm, 2),
          "accuracy_6h_k": rmse and round(rmse, 2),
          "aired_blocks_skipped": aired_blocks, "outliers_skipped": best["outliers"], "sources_too_little_data": skipped or None,
+         "sun_hours": n_sun, "room_hours": len(hs),
          "value_is": "°C pr. time rummet falder ved 20 graders forskel mellem inde og ude"},
     )
 

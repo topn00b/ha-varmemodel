@@ -951,3 +951,25 @@ def test_build_hours_estimates_missing_prices_from_the_day_before() -> None:
     # uden anslag (est_hours=0) slutter planen ved midnat som før
     hours, _ = build_hours(h0, prices, {}, blocks, 5.0, 48, est_hours=0)
     assert len(hours) == 16
+
+
+def test_floor_plan_holds_rooms_in_blocked_hours_on_balance() -> None:
+    """0.48.0: luft-vands plan har samme hold-timer som luft-luft-planen: på balance og komfort lægges varme i blokerede
+    timer, når et rum ellers kom mere end »røde timer«-tallet under gulvet – kun det nødvendige. På økonomi aldrig, og
+    timer uden for ``hold_hours`` (fx over prisloftet) aldrig."""
+    import time as _t
+
+    hs = hours(12, t_out=lambda i: -8.0, blocked=lambda i: i >= 1)
+    room = PlanRoom("Stue", t_now=20.1, t_min=20.0, heat_now=0.05, heat_delayed=0.05, cool_per_hk=0.01, margin=0.1)
+    hold = [h.ts for h in hs if h.blocked]
+    eco = make_plan(hs, M, [room], 20.5, red_allowance=1.0, hold_hours=hold)  # økonomi (standard)
+    assert all(h["heat_kw"] == 0 for h in eco.hours if h["blocked"]) and min(eco.rooms["Stue"]) < 19.0 - 0.05
+    t0 = _t.perf_counter()
+    bal = make_plan(hs, M, [room], 20.5, red_allowance=1.0, hold_hours=hold, priority="balance")
+    assert _t.perf_counter() - t0 < 2.0
+    held = [h for h in bal.hours if h.get("hold")]
+    assert held and all(h["blocked"] and h["heat_kw"] >= M.p_min - 1e-9 for h in held)
+    assert min(bal.rooms["Stue"]) >= 19.0 - 0.05 - 1e-6 and min(bal.rooms["Stue"]) < 19.6  # ved grænsen, ikke ved gulvet
+    assert "blokerede timer" in bal.reason and bal.cost_kr > eco.cost_kr and not bal.problems
+    none = make_plan(hs, M, [room], 20.5, red_allowance=1.0, hold_hours=[], priority="balance")
+    assert all(h["heat_kw"] == 0 for h in none.hours if h["blocked"])

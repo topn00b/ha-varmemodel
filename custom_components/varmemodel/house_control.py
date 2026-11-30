@@ -234,8 +234,8 @@ class HouseControl:
             for x in self.thermostat_plan(s):
                 if self._stopped:
                     return
-                if x["mål"] is None or (x["står"] is not None and abs(x["står"] - x["mål"]) < 0.25):
-                    continue
+                if x["mål"] is None or x["står"] is None or abs(x["står"] - x["mål"]) < 0.25:
+                    continue  # står den ikke på noget kendt (fx slukket), skrives der ikke i blinde (0.48.0)
                 n = int((w.get("n") or {}).get(x["e"]) or 0)
                 if n >= THERMO_MAX_WRITES:
                     continue

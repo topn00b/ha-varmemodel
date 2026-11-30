@@ -58,14 +58,17 @@ def fan_options(fan_modes: list[str] | None) -> list[str]:
 
 
 def build_ladder(fans: list[str], cap: str | None, sp_min: float, sp_max: float, sp_step: float,
-                 quiet: bool = False, floor: str | None = None) -> list[Step]:
+                 quiet: bool = False, floor: str | None = None, few: bool = False) -> list[Step]:
     """Trinene: for hver temperatur fra ``sp_min`` til ``sp_max`` alle blæsere fra laveste (evt. »quiet«) til ``cap``.
 
     ``cap`` = »powerful«: alle blæsere og øverst på hver temperatur højeste blæser med varmepumpens »powerful« – den
     bruges kun på vej op (``choose_step`` springer den over på vej ned: den larmer).
 
     ``floor``: den laveste blæser, stigen må bruge (min. blæser). Blæserne under den – og »quiet« – udgår. Ligger den over
-    ``cap`` (fx om natten), vinder ``cap``: støjgrænsen er brugerens udtrykkelige valg, og stigen er så kun temperaturer."""
+    ``cap`` (fx om natten), vinder ``cap``: støjgrænsen er brugerens udtrykkelige valg, og stigen er så kun temperaturer.
+
+    ``few`` (0.48.0, stigen med få niveauer): kun den laveste og den højeste blæser (+ powerful) på hver temperatur, og
+    toppen (``sp_max``) er altid med, også når spændet ikke går op i trinnet."""
     pw = cap == POWERFUL and bool(fans)
     if cap in fans:
         fans = fans[: fans.index(cap) + 1]
@@ -74,6 +77,8 @@ def build_ladder(fans: list[str], cap: str | None, sp_min: float, sp_max: float,
     elif floor is not None and floor != "quiet" and fans:
         fans, quiet = fans[-1:], False  # min. blæser ligger over maks.: kun maks.
     row: list[tuple[str | None, str | None]] = ([(None, "quiet")] if quiet else []) + [(f, None) for f in fans]
+    if few and len(row) > 2:
+        row = [row[0], row[-1]]  # laveste og højeste blæser – de mellemste gav næsten samme effekt
     if pw:
         row.append((fans[-1], POWERFUL))
     if not row:
@@ -82,6 +87,8 @@ def build_ladder(fans: list[str], cap: str | None, sp_min: float, sp_max: float,
     while sp + step <= sp_max + 1e-6:
         sp = round(sp + step, 2)
         sps.append(sp)
+    if few and sps[-1] < sp_max - 1e-6:
+        sps.append(round(sp_max, 2))  # toppen er altid med
     return [Step(f, x, p) for x in sps for f, p in row]
 
 

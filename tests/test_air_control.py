@@ -304,3 +304,17 @@ def test_powerful_is_the_top_fan_on_the_way_up_only() -> None:
     assert down_from(lad, 8) == 7 and down_from(lad, 6) == 4 and down_from(lad, 3) == 1
     # uden powerful som maks.: som før
     assert all(x.preset is None for x in build_ladder(["Low", "Mid", "High"], "High", 20.0, 21.0, 0.5))
+
+
+def test_build_ladder_with_few_levels() -> None:
+    """0.48.0: stigen med få niveauer – laveste og højeste blæser (+ powerful) på hver temperatur, temperaturerne i hele
+    grader, og toppen er altid med, også når spændet ikke går op i trinnet."""
+    from custom_components.varmemodel.air_control import POWERFUL
+
+    lad = build_ladder(["Low", "Mid", "HighMid", "High"], POWERFUL, 20.0, 22.0, 1.0, floor="HighMid", few=True)
+    assert [(x.fan, x.preset, x.setpoint) for x in lad] == [
+        (f, p, sp) for sp in (20.0, 21.0, 22.0) for f, p in (("HighMid", None), ("High", None), ("High", POWERFUL))]
+    lad = build_ladder(["Low", "Mid", "HighMid", "High"], "High", 20.5, 22.0, 1.0, few=True)
+    assert [(x.fan, x.setpoint) for x in lad] == [("Low", 20.5), ("High", 20.5), ("Low", 21.5), ("High", 21.5), ("Low", 22.0), ("High", 22.0)]
+    # uden få niveauer er alt som før
+    assert len(build_ladder(["Low", "Mid", "HighMid", "High"], "High", 20.0, 22.0, 0.5)) == 4 * 5

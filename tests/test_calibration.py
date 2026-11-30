@@ -714,3 +714,27 @@ def test_room_model_learns_its_own_wind() -> None:
     assert wind_terms(big)[0] == 0.04 / 20 and abs(wind_terms(big, 0.2)[0] - 0.5 * 0.2 / 4.0 / 20) < 1e-12
     assert wind_terms(ex, f.value)[0] == wk  # et normalt led røres ikke
 
+
+
+def test_blocks_ready_at_counts_fixed_48_hour_blocks() -> None:
+    """0.48.0: hvornår de manglende 48-timers blokke er samlet – den igangværende blok tæller med, medmindre den allerede
+    mangler mere end ca. 10 % af sine timer."""
+    from custom_components.varmemodel.calibration import blocks_ready_at
+
+    b = 48 * 3600
+    now = 10393 * b + 33.5 * 3600  # 33,5 timer inde i en blok
+    assert blocks_ready_at(10, 15, 48, [10393 * b, 33], now) == (10393 + 5) * b
+    assert blocks_ready_at(10, 15, 48, [10393 * b, 20], now) == (10393 + 6) * b  # blokken når det ikke
+    assert blocks_ready_at(10, 15, 48, None, 10393 * b + 1800) == (10393 + 5) * b  # lige begyndt: tæller med
+    assert blocks_ready_at(15, 15, 48, None, now) == now
+
+
+def test_share_ready_at_for_sun_in_the_rooms() -> None:
+    """0.48.0: solen kommer med i rummodellen, når over halvdelen af rummets timer har vejrdata."""
+    from custom_components.varmemodel.calibration import share_ready_at
+
+    now = 1_000_000.0
+    assert share_ready_at(545, 1440, 1440, now) == now + 176 * 3600  # fuldt vindue: 721 − 545 timer
+    assert share_ready_at(100, 300, 1440, now) == now + 101 * 3600  # voksende vindue: (100 + x) / (300 + x) > 0,5
+    assert share_ready_at(800, 1440, 1440, now) == now
+    assert share_ready_at(0, 0, 1440, now) is None

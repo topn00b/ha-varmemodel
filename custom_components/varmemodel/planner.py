@@ -334,7 +334,8 @@ def make_plan(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom], 
               red_allowance: float = 0.0, preload: float = 0.0, flow_margin: float | None = None, comfort: float = 0.0,
               economy: float = 0.0, flow_raise_max: int = FLOW_BOOST_MAX,
               red_spans: list[tuple[int, int]] | None = None, running: bool | None = None,
-              priority: str = "economy", flow_raise_free: int = 0, busy: list[float] | None = None) -> Plan:
+              priority: str = "economy", flow_raise_free: int = 0, busy: list[float] | None = None,
+              hold_hours: list[int] | set[int] | None = None) -> Plan:
     """Planen. Forudsiger modellen, at et rum kommer under planens grænse, fordi fremløbsgrænsen holder varmen nede,
     regnes planen igennem med grænsen hævet 1 °C ad gangen (højst ``flow_raise_max``, som kalderen sætter efter det,
     varmepumpen kan yde) – i god tid, da gulvet er langsomt. ``priority`` (økonomi – balance – komfort) afgør, hvilken
@@ -345,18 +346,21 @@ def make_plan(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom], 
     ``running``: varmekilden kører lige nu (afgør, om en delvist fri første time kan fortsætte kørslen); None = ukendt, så
     bruges den målte varme i timen før.
     ``busy``: den del af hver time (0–1), varmekilden bruger på andet end rumvarme – varmt vand. Timen rummer så tilsvarende
-    mindre rumvarme (ved samme effekt), men er ellers en almindelig time."""
+    mindre rumvarme (ved samme effekt), men er ellers en almindelig time.
+    ``hold_hours`` (0.48.0): de blokerede timer, hvor der må varmes for at holde rummene (ikke over prisloftet). Bruges kun
+    på balance og komfort – samme regel som styringen og luft-luft-planen."""
     args = (hours, model, rooms, target, max_pause, past_q, label, boost, boost_hours, red_allowance, preload, comfort, economy)
+    hold = set(hold_hours) if hold_hours and priority in ("balance", "comfort") else None
     _once = _plan_once
     if busy and any(busy):
         def _once(*a: Any, **k: Any) -> Plan:  # noqa: ANN401
             return _plan_once(*a, busy=busy, **k)
-    base = _once(*args, flow_margin, red_spans=red_spans, running=running)
+    base = _once(*args, flow_margin, red_spans=red_spans, running=running, hold_hours=hold)
     if flow_margin is None or base.deficit <= 0.05 or flow_raise_max <= 0:
         return base
     plans = [base]
     for k in range(1, flow_raise_max + 1):
-        p = _once(*args, flow_margin + k, red_spans=red_spans, running=running)
+        p = _once(*args, flow_margin + k, red_spans=red_spans, running=running, hold_hours=hold)
         plans.append(p)
         if p.deficit <= 0.05:
             break  # alle rum holder: flere grader giver intet
@@ -515,7 +519,7 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
               label: Callable[[int], str] | None = None, boost: float = 0.0, boost_hours: int = 0,
               red_allowance: float = 0.0, preload: float = 0.0, comfort: float = 0.0, economy: float = 0.0,
               flow_margin: float | None = None, red_spans: list[tuple[int, int]] | None = None,
-              running: bool | None = None, busy: list[float] | None = None) -> Plan:
+              running: bool | None = None, busy: list[float] | None = None, hold_hours: set[int] | None = None) -> Plan:
     """Planen for de givne timer. ``target`` er den indetemperatur behovet regnes ud fra.
 
     ``boost`` (»jeg fryser«) hæver målet og rummenes min. i de første ``boost_hours`` timer.
@@ -693,6 +697,35 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
     for i in orphans():  # sikkerhedsnet: en delvist fri time står aldrig alene
         q[i] = 0.0
 
+    # 3c) Hold i blokerede timer (0.48.0 – balance og komfort, samme regel som styringen og luft-luft-planen): forudsiges et
+    #     rum under grænsen (gulvet minus »røde timer«) i en blokeret time, hvor der må varmes, lægges varmepumpens laveste
+    #     effekt i timen selv – eller i den nærmeste tilladte blokerede time før den, så gulvet når at give varmen. Det kommer
+    #     efter forvarmningen: varme før en blokering er billigere end varme i den.
+    held: set[int] = set()
+    if hold_hours and rooms:
+        sim = simulate_rooms(rooms, hours, q, past_q)
+        for _ in range(12 * n):
+            bad = min((i for r in rooms for i, t in enumerate(sim[r.name])
+                       if hours[i].blocked and hours[i].ts in hold_hours and t < limit(r, i)), default=None)
+            if bad is None:
+                break
+            j = bad
+            while j >= 0 and hours[j].blocked and (hours[j].ts not in hold_hours or q[j] >= model.p_max - 1e-9):
+                j -= 1
+            if j < 0 or not hours[j].blocked:
+                break
+            old, old_fr, old_av = q[j], fr[j], av[j]
+            if old <= 0:
+                fr[j] = 1.0
+                av[j] = 1.0 - min(0.9, max(0.0, busy[j])) if busy and j < len(busy) else 1.0
+            q[j] = min(model.p_max, old + (max(STEP, model.p_min) if old <= 0 else 2 * STEP))
+            sim2 = simulate_rooms(rooms, hours, q, past_q)
+            if min(sim2[r.name][bad] - sim[r.name][bad] for r in rooms if sim[r.name][bad] < limit(r, bad)) < 0.005:
+                q[j], fr[j], av[j] = old, old_fr, old_av  # varmen når ikke rummet: intet at hente i rød
+                break
+            sim = sim2
+            held.add(j)
+
     # 5) resultat time for time. Der advares kun, når et rum ventes under selve min. (ikke min. + usikkerhed).
     plan.rooms = simulate_rooms(rooms, hours, q, past_q)
     lab = label or (lambda ts: f"om {(ts - hours[0].ts) // 3600} t")
@@ -723,7 +756,7 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
                            "preload": round(pq[i], 2), **({"free": round(fr[i], 2)} if 0 < fr[i] < 1 else {}),
                            **({"dhw": round(1 - av[i] / fr[i], 2)} if fr[i] > 0 and av[i] < fr[i] - 1e-9 else {}),
                            **({"frost": round(fg[i], 3)} if abs(fg[i] - 1) >= 0.005 else {}),
-                           **_wind_out(h)})
+                           **({"hold": True} if i in held else {}), **_wind_out(h)})
         plan.heat_kwh += p
         plan.el_kwh += e_el
         plan.cost_kr += e_el * h.price
@@ -735,6 +768,9 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
         notes.append(pre_txt)
     if plan.trimmed_kwh >= 0.5:
         notes.append(f"{plan.trimmed_kwh:.1f} kWh varme mindre end husets behov – rummene forudsiges at holde uden")
+    if held:
+        notes.append(f"varmer i {len(held)} blokerede timer, så rummene højst går {allowance(economy, red_allowance, True):.1f} °C "
+                     "under gulvet")
     plan.reason = (f"{on} timer, {plan.heat_kwh} kWh varme for ca. {plan.cost_kr} kr" + "".join(" – " + x for x in notes)
                    + (" – " + "; ".join(plan.warnings) if plan.warnings else ""))
     return plan
@@ -925,8 +961,9 @@ def plan_input_dump(hours: list[PlanHour], model: SourceModel, rooms: list[PlanR
         "model": asdict(model),
         "rooms": [{**asdict(r), "name": f"rum_{i + 1}"} for i, r in enumerate(rooms)],
         "target": target,
-        "kw": {**{k: v for k, v in kw.items() if k not in ("label", "red_spans")},
-               "red_spans": [[a - t0, b - t0] for a, b in spans] if spans else None},
+        "kw": {**{k: v for k, v in kw.items() if k not in ("label", "red_spans", "hold_hours")},
+               "red_spans": [[a - t0, b - t0] for a, b in spans] if spans else None,
+               **({"hold_hours": sorted(x - t0 for x in kw["hold_hours"])} if kw.get("hold_hours") else {})},
     }
 
 

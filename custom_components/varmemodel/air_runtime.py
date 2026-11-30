@@ -56,6 +56,7 @@ from .const import (
     AIR_EFF_AIRING_DROP,
     AIR_EFF_BACKFILL_DAYS,
     AIR_EFF_BF_VERSION,
+    AIR_LADDER_SP_STEP,
     AIR_LADDER_VERSION,
     AIR_PRIORITY,
     AIR_REF,
@@ -428,7 +429,7 @@ class AirControl:
         sp_min = round(min(max(lo, base), top), 2)
         sp_max = max(sp_min, min(top, base + AIR_SPAN))
         fmin = self.air_setting(s, "air_fan_min")
-        ladder = build_ladder(fans, cap, sp_min, sp_max, stp, quiet, fmin if fmin in fans else None)
+        ladder = build_ladder(fans, cap, sp_min, sp_max, max(stp, AIR_LADDER_SP_STEP), quiet, fmin if fmin in fans else None, few=True)
         prio = self.air_setting(s, AIR_PRIORITY)
         prio = prio if prio in PRIORITIES else PRIORITY_DEFAULT
         # Trin navngives efter blæser og niveau: setpunktets afstand til føleren ved enheden (laveste trin = −AIR_ANCHOR_BELOW).

@@ -193,6 +193,7 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
         self.mode: str = MODE_CALIBRATED
         self.status: str = "waiting"
         self.status_note: str = ""
+        self.waiting: list[dict[str, Any]] = []  # tal og sol, der endnu ikke er lært, og hvornår de ventes (0.48.0)
         self._room_t: dict[int, dict[str, float | None]] = {}
         self.plans: dict[str, dict[str, Any]] = {}
         self.plan_inputs: dict[str, tuple] = {}  # seneste input til planen pr. vandbåren kilde (til diagnostikken)
@@ -372,6 +373,7 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
         self._sw_cal = str(data.get("sw") or "") if data else self._sw
         updated = bool(data) and self._sw_cal != self._sw
         self.plan_stats = data.get("plan_stats", {})
+        self.waiting = data.get("waiting") or []
         self.last_known = data.get("last_known", {})
         for sid, s in self.sources.items():
             s.load((data.get("sources") or {}).get(sid, {}))
@@ -422,6 +424,9 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
             self._unsubs.append(async_call_later(self.hass, 120, self._on_start_delay))
         else:
             self.status = "ok" if any(s.accepted for s in self.sources.values()) else "waiting"
+            # Seneste kalibrerings status og tekst gælder stadig (0.48.0: »delvis – 9 af 10 tal …« forsvandt ved en genstart)
+            if self.runs and self.runs[-1].get("status") in ("ok", "partial", "insufficient", "frozen"):
+                self.status, self.status_note = self.runs[-1]["status"], self.runs[-1].get("note") or ""
 
     def _migrate_store_v1(self, data: dict[str, Any]) -> dict[str, Any]:
         """Version 1 havde én varmepumpe: dens opsamlede felter og tal flyttes til den overførte varmekilde."""
@@ -461,7 +466,7 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
                 "rooms": self.rooms, "room_heat": self.room_heat, "settings": self.settings, "plan_log": self.plan_log,
                 "fc_log": self.fc_log, "yesterday": self.yesterday, "measures": self.measures,
                 "commands": self.commands, "plan_stats": self.plan_stats, "last_known": self.last_known, "air": self.air,
-                "plant_week": self.plant_week}
+                "plant_week": self.plant_week, "waiting": self.waiting}
 
     async def _save(self, force: bool = False) -> None:
         if self._stopped and not force:
@@ -1304,7 +1309,10 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
                     busy = [float(bz.get(h.ts, 0.0)) for h in hh]
             except Exception:  # noqa: BLE001 – varmt vand må aldrig vælte varmeplanen
                 _LOGGER.exception("%s: planen for varmt vand fejlede", s.name)
+            # Blokerede timer, hvor der må varmes for at holde rummene på balance og komfort – ikke over prisloftet (0.48.0)
+            cap_h = {int(x // 3600 * 3600) for x in self.over_cap_q}
             plan_kw = {"past_q": past_q, "boost": boost, "boost_hours": boost_h, "red_allowance": self.setting(CONF_RED_ALLOWANCE),
+                       "hold_hours": [h.ts for h in hh if h.blocked and h.ts not in cap_h],
                        "economy": self.economy_for(s), "comfort": offset, "flow_margin": fm, "red_spans": self.red_spans,
                        "running": running, "priority": self.priority(), "flow_raise_free": raise_free,
                        **({"flow_raise_max": raise_max} if raise_max is not None else {}), **({"busy": busy} if busy else {})}
