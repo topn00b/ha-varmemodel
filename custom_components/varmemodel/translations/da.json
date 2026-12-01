@@ -123,8 +123,8 @@
           "waiting": "Venter",
           "ok": "OK",
           "partial": "Delvis",
-          "insufficient": "For få data",
-          "frozen": "Fastfrosset",
+          "insufficient": "For lidt data",
+          "frozen": "Frosset",
           "error": "Fejl"
         }
       },
@@ -318,7 +318,7 @@
         "name": "Tilstand",
         "state": {
           "calibrated": "Lærer løbende",
-          "frozen": "Fastfrosset"
+          "frozen": "Frosset"
         }
       },
       "priority": {
@@ -411,7 +411,7 @@
         "name": "Må gå under gulvet i røde timer med"
       },
       "cold_caution": {
-        "name": "Forsigtighed ved kulde"
+        "name": "Ekstra varmetab, når det er koldere end målt"
       },
       "economy": {
         "name": "Økonomi: må gå under gulvet i røde timer med"

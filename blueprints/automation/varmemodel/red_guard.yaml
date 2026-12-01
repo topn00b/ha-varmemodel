@@ -1,0 +1,231 @@
+blueprint:
+  name: Varmemodel – red guard (no heat in red hours)
+  description: >-
+    A safety net that lives outside Varmemodel and watches one heat source. If the heat source has heated for 5 minutes in a
+    red hour without "I'm cold" being on, it is switched off on every climate entity you choose (e.g. both its cloud and its
+    local entity), "Varmemodel controls" is switched off for the source (the guard blueprint gives it back after 30 minutes),
+    and one message is sent. On the priorities balance and comfort Varmemodel may heat in red itself when a room is more
+    than the red-hours allowance below its floor (the attribute red_hold on "Recommended control") – the guard leaves that
+    alone. It also checks every 5 minutes, so a failed switch-off or a restart in the middle of red is caught too.
+  domain: automation
+  source_url: https://github.com/topn00b/ha-varmemodel/blob/main/blueprints/automation/varmemodel/red_guard.yaml
+  input:
+    source:
+      name: Heat source
+      collapsed: false
+      input:
+        source_name:
+          name: Name in messages
+          default: Heat pump
+          selector:
+            text: {}
+        climates:
+          name: Climate entities of the heat source
+          description: All of them are switched off. The first one also decides whether the source heats.
+          selector:
+            entity:
+              multiple: true
+              filter:
+                - domain: climate
+        heating_sensor:
+          name: Heats – local sensor (optional)
+          description: A binary sensor that is on while the heat pump heats (e.g. its Modbus heating mode), so a cloud that is down cannot hide it.
+          default: []
+          selector:
+            entity:
+              filter:
+                - domain: binary_sensor
+        heating_modes:
+          name: Modes that count as heating
+          default: [heat, auto, heat_cool]
+          selector:
+            select:
+              multiple: true
+              custom_value: true
+              options: [heat, auto, heat_cool]
+    varmemodel:
+      name: Varmemodel
+      input:
+        zone_sensor:
+          name: Price zone
+          selector:
+            entity:
+              filter:
+                - domain: sensor
+        red_state:
+          name: Red state
+          default: red
+          selector:
+            text: {}
+        im_cold:
+          name: I'm cold (optional) – may heat in red
+          default: []
+          selector:
+            entity:
+              filter:
+                - domain: [switch, input_boolean]
+        priority_select:
+          name: Priority (optional) – on balance and comfort Varmemodel may hold the rooms in red
+          default: []
+          selector:
+            entity:
+              filter:
+                - domain: select
+        recommended_sensor:
+          name: Recommended control (optional) – its attribute red_hold
+          default: []
+          selector:
+            entity:
+              filter:
+                - domain: sensor
+        control_switches:
+          name: Varmemodel's control switches for the source (optional) – switched off on a breach
+          default: []
+          selector:
+            entity:
+              multiple: true
+              filter:
+                - domain: switch
+        state_helper:
+          name: Guard state (optional text helper, the same as the guard blueprint's) – gets a fault text on a breach
+          default: []
+          selector:
+            entity:
+              filter:
+                - domain: input_text
+    messages:
+      name: Messages
+      input:
+        notify_service:
+          name: Notify service (optional, e.g. notify.mobile_app_phone)
+          default: ""
+          selector:
+            text: {}
+        notify_url:
+          name: Page the message opens (optional)
+          default: ""
+          selector:
+            text: {}
+        language:
+          name: Language of the messages
+          default: en
+          selector:
+            select:
+              options:
+                - label: English
+                  value: en
+                - label: Dansk
+                  value: da
+
+mode: queued
+max: 3
+
+trigger_variables:
+  t_zone: !input zone_sensor
+  t_red: !input red_state
+  t_clims: !input climates
+  t_hs: !input heating_sensor
+  t_modes: !input heating_modes
+  t_cold: !input im_cold
+  t_prio: !input priority_select
+  t_rec: !input recommended_sensor
+
+triggers:
+  - trigger: template
+    id: brud
+    value_template: >-
+      {% set cl = [t_clims] if t_clims is string else t_clims | list %}
+      {% set heats = (cl | length > 0 and states(cl[0]) in t_modes) or (t_hs not in [none, '', []] and is_state(t_hs, 'on')) %}
+      {% set cold = t_cold not in [none, '', []] and is_state(t_cold, 'on') %}
+      {% set hold = t_prio not in [none, '', []] and t_rec not in [none, '', []] and states(t_prio) in ['balance', 'comfort']
+         and is_state_attr(t_rec, 'red_hold', true) %}
+      {{ is_state(t_zone, t_red) and heats and not cold and not hold }}
+    for: "00:05:00"
+  - trigger: time_pattern
+    minutes: /5
+    id: tjek
+
+conditions:
+  - condition: template
+    value_template: "{{ is_state(t_zone, t_red) }}"
+
+variables:
+  name: !input source_name
+  switches: !input control_switches
+  state_e: !input state_helper
+  notify_svc: !input notify_service
+  notify_url: !input notify_url
+  lang: !input language
+  da: "{{ lang == 'da' }}"
+  cl: "{{ [t_clims] if t_clims is string else t_clims | list }}"
+  rod_5min: "{{ (now() - states[t_zone].last_changed).total_seconds() >= 300 }}"
+  brud: >-
+    {% set c = states[cl[0]] if cl | length > 0 else none %}
+    {% set m = states[t_hs] if t_hs not in [none, '', []] else none %}
+    {% set f = states[t_cold] if t_cold not in [none, '', []] else none %}
+    {% set sky = c is not none and c.state in t_modes %}
+    {% set lokal = m is not none and m.state == 'on' %}
+    {% set sky5 = sky and (now() - c.last_changed).total_seconds() >= 300 %}
+    {% set lokal5 = lokal and (now() - m.last_changed).total_seconds() >= 300 %}
+    {% set cold = f is not none and f.state == 'on' %}
+    {% set hold = t_prio not in [none, '', []] and t_rec not in [none, '', []] and states(t_prio) in ['balance', 'comfort']
+       and is_state_attr(t_rec, 'red_hold', true) %}
+    {{ (sky or lokal) and not cold and not hold
+       and (trigger.id == 'brud' or (rod_5min and (sky5 or lokal5) and (f is none or (now() - f.last_changed).total_seconds() >= 300))) }}
+
+actions:
+  - condition: template
+    value_template: "{{ brud }}"
+  - repeat:
+      for_each: "{{ cl }}"
+      sequence:
+        - if:
+            - condition: template
+              value_template: "{{ states(repeat.item) not in ['off', 'unknown', 'unavailable'] }}"
+          then:
+            - action: climate.set_hvac_mode
+              continue_on_error: true
+              target:
+                entity_id: "{{ repeat.item }}"
+              data:
+                hvac_mode: "off"
+  - if:
+      - condition: template
+        value_template: "{{ switches | length > 0 and states((switches | list)[0]) == 'on' }}"
+    then:
+      - action: switch.turn_off
+        continue_on_error: true
+        target:
+          entity_id: "{{ switches }}"
+      - if:
+          - condition: template
+            value_template: "{{ state_e not in [none, '', []] }}"
+        then:
+          - action: input_text.set_value
+            continue_on_error: true
+            target:
+              entity_id: "{{ state_e }}"
+            data:
+              value: "{{ ('fejl: ' ~ name ~ ' varmede i rød') if da else ('fault: ' ~ name ~ ' heated in red') }}"
+  - action: persistent_notification.create
+    data:
+      notification_id: "varmemodel_red_guard_{{ name | slugify }}"
+      title: "{{ 'Rød vagt' if da else 'Red guard' }}"
+      message: >-
+        {% if da %}{{ now().strftime('%H:%M') }}: {{ name }} varmede i rød uden »Jeg fryser« – den er slukket.
+        {% else %}{{ now().strftime('%H:%M') }}: {{ name }} heated in a red hour without "I'm cold" – it has been switched off.{% endif %}
+  - if:
+      - condition: template
+        value_template: "{{ notify_svc | length > 0 }}"
+    then:
+      - action: "{{ notify_svc }}"
+        continue_on_error: true
+        data:
+          title: "{{ 'Rød vagt' if da else 'Red guard' }}"
+          message: >-
+            {% if da %}{{ name }} varmede i rød uden »Jeg fryser« – den er slukket. Varmemodel holder pause i mindst 30 min.
+            {% else %}{{ name }} heated in red without "I'm cold" – it has been switched off. Varmemodel pauses for at least 30 minutes.{% endif %}
+          data:
+            tag: "varmemodel_red_guard_{{ name | slugify }}"
+            clickAction: "{{ notify_url }}"
+            url: "{{ notify_url }}"

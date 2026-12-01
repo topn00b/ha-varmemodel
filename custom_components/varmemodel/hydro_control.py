@@ -1405,6 +1405,9 @@ class HydroControl:
             text = f"Holder {f(low)} °C. {exp_txt}."
         if k and not off:
             text = f"Forvarmer: {f(goal_full)} °C (søgningens {f(low)} °C + {k:.0f} °C) – ellers holder rummene ikke gennem næste blokering. " + text
+        if ap_on and text.startswith("Holder "):
+            # opvarmningen holder det skrevne mål lavere: »Holder 35 °C« passer ikke, mens varmepumpen kører 30 (gennemgang 1/12-2026)
+            text = "Søgningens mål " + text[len("Holder "):]
         if ap_on:
             trim = f" (heraf +{ap['trim']} °C: effekten lå under den laveste stabile)" if ap.get("trim") else ""
             text = (f"Opvarmning ({PRIORITY_NAMES.get(ap.get('trin'), ap.get('trin'))}): retur + {_k_txt(ap['løft'] + (ap.get('trim') or 0))} °C"

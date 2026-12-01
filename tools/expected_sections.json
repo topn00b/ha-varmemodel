@@ -21,7 +21,7 @@
   "planens begrundelse",
   "°C i rummene pr. kWh el for hver blæser"
  ],
- "custom:varmemodel-hus-card": ["Huset", "Plan", "Planens begrundelse", "Planens indstillinger"],
+ "custom:varmemodel-hus-card": ["Huset", "Plan", "Planens indstillinger"],
  "custom:varmemodel-kilde-card": ["Anlæg", "Bygning", "COP pr. døgn", "Effektivitet", "Tegnforklaring"],
  "custom:varmemodel-plan-card": ["Planens begrundelse", "plan"],
  "custom:varmemodel-rum-card": ["Tegnforklaring", "luft-luft", "vandbåren"],

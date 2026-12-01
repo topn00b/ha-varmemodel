@@ -103,9 +103,13 @@ blueprint:
       name: Emergency mode
       input:
         emergency_climate:
-          name: Climate entity to run in emergency mode
+          name: Climate entities to run in emergency mode
+          description: >-
+            One or more, e.g. the heat pump's cloud entity and its local (Modbus) entity – all of them are set, so one that
+            is down cannot keep the heat running in red hours.
           selector:
             entity:
+              multiple: true
               filter:
                 - domain: climate
         emergency_temperature:
@@ -155,6 +159,16 @@ blueprint:
           default: ""
           selector:
             text: {}
+        language:
+          name: Language of the messages
+          default: en
+          selector:
+            select:
+              options:
+                - label: English
+                  value: en
+                - label: Dansk
+                  value: da
 
 mode: queued
 max: 3
@@ -179,7 +193,9 @@ variables:
   outdoor_e: !input outdoor_sensor
   below: !input heating_below
   cold_e: !input im_cold
-  clim: !input emergency_climate
+  clim_in: !input emergency_climate
+  clims: "{{ [clim_in] if clim_in is string else (clim_in | list) }}"
+  lang: !input language
   fixed_t: !input emergency_temperature
   em_sensor: !input emergency_sensor
   em_min: !input emergency_min
@@ -203,7 +219,8 @@ actions:
         {{ is_state(zone_e, red_state) if zone_ok else now().hour in [17, 18, 19, 20] }}
       season_ok: "{{ season_e not in [none, '', []] and has_value(season_e) }}"
       fyring: >-
-        {{ is_state(season_e, 'heating') if season_ok else (states(outdoor_e) | float(0) < below | float(16)) }}
+        {% if season_ok %}{{ state_attr(season_e, 'varmer') if state_attr(season_e, 'varmer') in [true, false] else is_state(season_e, 'heating') }}
+        {% else %}{{ states(outdoor_e) | float(0) < below | float(16) }}{% endif %}
       fryser: "{{ cold_e not in [none, '', []] and is_state(cold_e, 'on') }}"
       retur: "{{ states(count_e) | int(0) }}"
       t: "{{ states(state_e) }}"
@@ -225,7 +242,10 @@ actions:
       retur_ok: "{{ fejl and sw == 'off' and frisk and fyring and siden >= 1800 and retur < 3 }}"
       laas: "{{ fejl and sw == 'off' and frisk and fyring and siden >= 1800 and retur >= 3 and '(låst)' not in t and '(locked)' not in t }}"
       nod: "{{ fyring and (ind_fejl or (fejl and sw != 'on' and not retur_ok)) }}"
-      grund: "{{ 'the plan sensor does not answer' if vaek else 'the plan is more than 45 minutes old' }}"
+      da: "{{ lang == 'da' }}"
+      grund: >-
+        {% if da %}{{ 'Varmemodels plan-sensor svarer ikke' if vaek else 'planen er over 45 min. gammel' }}
+        {% else %}{{ 'the plan sensor does not answer' if vaek else 'the plan is more than 45 minutes old' }}{% endif %}
       temp: >-
         {% if em_sensor not in [none, '', []] and has_value(em_sensor) %}
           {{ [[states(em_sensor) | float(fixed_t) | round(0), em_min | float] | max, em_max | float] | min }}
@@ -242,14 +262,16 @@ actions:
         target:
           entity_id: "{{ state_e }}"
         data:
-          value: "fault: {{ grund }}"
+          value: "{{ ('fejl: ' if da else 'fault: ') ~ grund }}"
       - action: persistent_notification.create
         data:
           notification_id: "varmemodel_guard_{{ name | slugify }}"
-          title: "Heating: emergency mode ({{ name }})"
+          title: "{{ ('Varme: nøddrift (' if da else 'Heating: emergency mode (') ~ name ~ ')' }}"
           message: >-
-            {{ now().strftime('%H:%M') }}: {{ grund | capitalize }}. Emergency mode for {{ name }}: heating outside red hours at
-            {{ temp }} °C. Varmemodel takes over again when the plan has been fresh for 30 minutes.
+            {% if da %}{{ now().strftime('%H:%M') }}: {{ grund | capitalize }}. Nøddrift for {{ name }}: varmer uden for rød på
+            {{ temp }} °C. Varmemodel overtager igen, når planen har været frisk i 30 min.
+            {% else %}{{ now().strftime('%H:%M') }}: {{ grund | capitalize }}. Emergency mode for {{ name }}: heating outside red hours at
+            {{ temp }} °C. Varmemodel takes over again when the plan has been fresh for 30 minutes.{% endif %}
       - if:
           - condition: template
             value_template: "{{ notify_svc | length > 0 }}"
@@ -257,8 +279,9 @@ actions:
           - action: "{{ notify_svc }}"
             continue_on_error: true
             data:
-              title: "Heating: emergency mode"
-              message: "{{ grund | capitalize }} ({{ name }}). Varmemodel takes over again by itself."
+              title: "{{ 'Varme: nøddrift' if da else 'Heating: emergency mode' }}"
+              message: >-
+                {{ grund | capitalize }} ({{ name }}). {{ 'Varmemodel overtager selv igen.' if da else 'Varmemodel takes over again by itself.' }}
               data:
                 tag: "varmemodel_guard_{{ name | slugify }}"
                 clickAction: "{{ notify_url }}"
@@ -284,8 +307,8 @@ actions:
       - action: persistent_notification.create
         data:
           notification_id: "varmemodel_guard_{{ name | slugify }}"
-          title: "Heating: normal control again ({{ name }})"
-          message: "{{ now().strftime('%H:%M') }}: Varmemodel controls {{ name }} again."
+          title: "{{ ('Varme: normal styring igen (' if da else 'Heating: normal control again (') ~ name ~ ')' }}"
+          message: "{{ now().strftime('%H:%M') }}: {{ ('Varmemodel styrer ' ~ name ~ ' igen.') if da else ('Varmemodel controls ' ~ name ~ ' again.') }}"
   - if:
       - condition: template
         value_template: "{{ ok_igen }}"
@@ -303,56 +326,61 @@ actions:
         target:
           entity_id: "{{ state_e }}"
         data:
-          value: "{{ (t ~ ' (locked)')[:120] }}"
+          value: "{{ (t ~ (' (låst)' if da else ' (locked)'))[:120] }}"
       - action: persistent_notification.create
         data:
           notification_id: "varmemodel_guard_{{ name | slugify }}"
-          title: "Heating: emergency mode stays ({{ name }})"
+          title: "{{ ('Varme: nøddriften bliver (' if da else 'Heating: emergency mode stays (') ~ name ~ ')' }}"
           message: >-
-            Varmemodel has been switched on again 3 times today and fell out again. Emergency mode stays until you switch
-            "Varmemodel controls" on yourself.
+            {% if da %}Varmemodel er slået til igen 3 gange i dag og faldt ud igen. Nøddriften bliver, til du selv slår
+            »Varmemodel styrer« til.{% else %}Varmemodel has been switched on again 3 times today and fell out again. Emergency mode stays until you switch
+            "Varmemodel controls" on yourself.{% endif %}
   - if:
       - condition: template
         value_template: "{{ nod }}"
     then:
-      - variables:
-          mode_now: "{{ states(clim) }}"
-      - choose:
-          - conditions:
-              - condition: template
-                value_template: "{{ rod and not fryser }}"
-            sequence:
-              - if:
-                  - condition: template
-                    value_template: "{{ mode_now in ['heat', 'heat_cool', 'auto'] }}"
-                then:
-                  - action: climate.set_hvac_mode
-                    continue_on_error: true
-                    target:
-                      entity_id: "{{ clim }}"
-                    data:
-                      hvac_mode: "off"
-          - conditions:
-              - condition: template
-                value_template: "{{ mode_now not in ['unknown', 'unavailable', 'cool', 'dry', 'fan_only'] }}"
-            sequence:
-              - if:
-                  - condition: template
-                    value_template: "{{ mode_now != 'heat' }}"
-                then:
-                  - action: climate.set_hvac_mode
-                    continue_on_error: true
-                    target:
-                      entity_id: "{{ clim }}"
-                    data:
-                      hvac_mode: heat
-              - if:
-                  - condition: template
-                    value_template: "{{ (state_attr(clim, 'temperature') | float(0)) != temp | float }}"
-                then:
-                  - action: climate.set_temperature
-                    continue_on_error: true
-                    target:
-                      entity_id: "{{ clim }}"
-                    data:
-                      temperature: "{{ temp | float }}"
+      - repeat:
+          for_each: "{{ clims }}"
+          sequence:
+            - variables:
+                clim: "{{ repeat.item }}"
+                mode_now: "{{ states(repeat.item) }}"
+            - choose:
+                - conditions:
+                    - condition: template
+                      value_template: "{{ rod and not fryser }}"
+                  sequence:
+                    - if:
+                        - condition: template
+                          value_template: "{{ mode_now in ['heat', 'heat_cool', 'auto'] }}"
+                      then:
+                        - action: climate.set_hvac_mode
+                          continue_on_error: true
+                          target:
+                            entity_id: "{{ clim }}"
+                          data:
+                            hvac_mode: "off"
+                - conditions:
+                    - condition: template
+                      value_template: "{{ mode_now not in ['unknown', 'unavailable', 'cool', 'dry', 'fan_only'] }}"
+                  sequence:
+                    - if:
+                        - condition: template
+                          value_template: "{{ mode_now != 'heat' }}"
+                      then:
+                        - action: climate.set_hvac_mode
+                          continue_on_error: true
+                          target:
+                            entity_id: "{{ clim }}"
+                          data:
+                            hvac_mode: heat
+                    - if:
+                        - condition: template
+                          value_template: "{{ (state_attr(clim, 'temperature') | float(0)) != temp | float }}"
+                      then:
+                        - action: climate.set_temperature
+                          continue_on_error: true
+                          target:
+                            entity_id: "{{ clim }}"
+                          data:
+                            temperature: "{{ temp | float }}"

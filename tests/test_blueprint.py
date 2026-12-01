@@ -8,7 +8,7 @@ from homeassistant.components.blueprint import models, schemas
 from homeassistant.util.yaml import load_yaml
 from homeassistant.util.yaml.objects import Input
 
-BP = Path(__file__).parent.parent / "blueprints" / "automation" / "varmemodel" / "guard.yaml"
+BPS = Path(__file__).parent.parent / "blueprints" / "automation" / "varmemodel"
 
 
 def _inputs(o):  # noqa: ANN001, ANN202
@@ -22,10 +22,14 @@ def _inputs(o):  # noqa: ANN001, ANN202
             yield from _inputs(v)
 
 
-def test_guard_blueprint_is_valid() -> None:
-    data = load_yaml(str(BP))
+import pytest
+
+
+@pytest.mark.parametrize("name", ["guard.yaml", "red_guard.yaml"])
+def test_guard_blueprint_is_valid(name: str) -> None:
+    data = load_yaml(str(BPS / name))
     bp = models.Blueprint(data, expected_domain="automation", schema=schemas.BLUEPRINT_SCHEMA)
     declared = set(bp.inputs)
     used = set(_inputs({k: v for k, v in data.items() if k != "blueprint"}))
     assert used and used <= declared and declared <= used
-    assert bp.metadata["source_url"].endswith("guard.yaml")
+    assert bp.metadata["source_url"].endswith(name)

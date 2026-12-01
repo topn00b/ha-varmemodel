@@ -426,7 +426,7 @@ class Learning:
                 t = (self._next_calibration(blocks_ready_at(int(w["have"]), int(w["need"]), int(w["block_hours"]), w.get("last"), now))
                      if w.get("need") else None)
                 out.append({"kilde": s.name, "tal": key, "mangler": f.note or None,
-                            **({"har": w["have"], "af": w["need"], "enhed": f"blokke à {w['block_hours']} t"} if w.get("need") else {}),
+                            **({"har": w["have"], "af": w["need"], "enhed": (f"perioder à {w['block_hours'] // 24} døgn" if w['block_hours'] % 24 == 0 else f"perioder à {w['block_hours']} t")} if w.get("need") else {}),
                             "ventes": _ts_local_iso(t) if t else None, "ventes_ts": t})
         # Rummenes sol: med i rummodellen, når over halvdelen af rummets timer har vejrdata
         sun = [(int(f.extra["sun_hours"]), int(f.extra["room_hours"])) for f in room_fits.values()
