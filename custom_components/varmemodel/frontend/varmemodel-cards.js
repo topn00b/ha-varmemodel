@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.57.0';
+  const VERSION = '0.57.1';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -1487,6 +1487,11 @@
           : fv !== null ? [`flow ≈ ${fmt(fv, 1)} L/min`, fe, { bg: BL }]
           : [fa.seneste ? `flow sidst ${fmt(fa.seneste.flow, 1)} L/min` : 'flow –', fe, { cls: 'usikker' }];
         if (fa.kilde === 'varmemåler' && mt && mt.dt != null) p.dthus = [`ΔT hus ${fmt(mt.dt)} K`, fe, { cls: D.pumpOn === false ? 'usikker' : '' }];
+        // Varmemålerens egne følere (hele grader) ved fordelerens fremløb (B) og retur (C) – 0.57.1
+        if (fa.kilde === 'varmemåler' && mt) {
+          if (mt.ind != null) p.mb = [`måler ${fmt(mt.ind, 0)} °C`, fe, { bg: BL }];
+          if (mt.retur != null) p.mc = [`måler ${fmt(mt.retur, 0)} °C`, fe, { bg: BL }];
+        }
       }
       return p;
     }
@@ -1603,6 +1608,8 @@
         if (p.b) g += SEN(840, 260, 'B') + TX(840, 188, 'manifold ind', 'm c') + P(840, 214, 96, p.b);
         if (p.d) g += SEN(380, 470, 'D') + P(380, 516, 96, p.d) + TX(380, 550, 'VP ind', 'm c');
         if (p.c) g += SEN(840, 470, 'C') + P(840, 516, 96, p.c) + TX(840, 550, 'manifold retur', 'm c');
+        if (p.mb) g += P(840, 306, 110, p.mb, 24);
+        if (p.mc) g += P(840, 424, 110, p.mc, 24);
         g += BOX(930, 140, 170, 420, sc.manifold_name || 'Manifold', 'gulvvarme');
         g += P(1015, 222, 150, p.dthus) + P(1015, 290, 150, p.ab) + P(1015, 358, 150, p.dc);
         if (p.ab || p.dc) g += TX(1015, 406, p.balTxt, 'm c', D.bal ? ` style="fill:${GR};font-weight:700"` : '');
@@ -2056,6 +2063,8 @@
         if (p.b) g += SEN(440, 715, 'B') + TX(385, 691, 'manifold ind', 'm c') + P(385, 715, 74, p.b);
         if (p.d) g += SEN(80, 405, 'D') + TX(135, 381, 'VP ind', 'm c') + P(135, 405, 74, p.d);
         if (p.c) g += SEN(80, 715, 'C') + TX(135, 691, 'manifold retur', 'm c') + P(135, 715, 74, p.c);
+        if (p.mb) g += P(385, 748, 110, p.mb, 22);
+        if (p.mc) g += P(135, 748, 110, p.mc, 22);
         g += BOX(10, 780, 500, 120, `${sc.manifold_name || 'Manifold'} · gulvvarme`);
         g += P(95, 846, 160, p.dthus) + P(260, 846, 150, p.ab) + P(425, 846, 150, p.dc);
         if (p.ab || p.dc) g += TX(260, 886, p.balTxt, 'm c', D.bal ? ` style="fill:${GR};font-weight:700"` : '');

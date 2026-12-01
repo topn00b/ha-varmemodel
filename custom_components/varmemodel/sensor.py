@@ -570,6 +570,18 @@ class FloorLoopSensor(SourceEntity, SensorEntity):
     def _v(self) -> dict[str, Any]:
         return self.coordinator.history_view.get(self.src.sid) or {}
 
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        if ids := self.coordinator.loop_meter_ids(self.src):
+            # Varmemålerens telegrammer opdaterer sensoren med det samme – ikke først ved næste runde (0.57.1)
+            from homeassistant.helpers.event import async_track_state_change_event  # noqa: PLC0415
+
+            @callback
+            def _meter_changed(_event: Any) -> None:
+                self.async_write_ha_state()
+
+            self.async_on_remove(async_track_state_change_event(self.hass, ids, _meter_changed))
+
     def _meter(self) -> dict[str, Any] | None:
         m = self.coordinator.loop_meter(self.src)
         return m if m and not m.get("gammel") and m.get("flow") is not None else None
@@ -587,7 +599,8 @@ class FloorLoopSensor(SourceEntity, SensorEntity):
         pump = self.coordinator.pump_state(self.src)
         return {
             "kilde": "varmemåler" if m else "varmebalance",
-            "målt": {"flow": raw.get("flow"), "kw": raw.get("kw"), "dt": raw.get("dt"), "kl": _ts_local(raw.get("t")),
+            "målt": {"flow": raw.get("flow"), "kw": raw.get("kw"), "dt": raw.get("dt"), "ind": raw.get("ind"), "retur": raw.get("retur"),
+                     "kl": _ts_local(raw.get("t")),
                      "gammel": raw.get("gammel")} if raw else None,
             "pumpe": pump or None,
             "mønster": (v.get("nu") or {}).get("mønster"), "tid": (v.get("nu") or {}).get("tid"), "seneste": v.get("seneste"),

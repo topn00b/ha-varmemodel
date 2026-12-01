@@ -72,6 +72,8 @@ from .const import (
     CONF_HEAT,
     CONF_LOOP_METER_FLOW,
     CONF_LOOP_METER_POWER,
+    CONF_LOOP_METER_RETURN,
+    CONF_LOOP_METER_SUPPLY,
     CONF_LOOP_PUMP,
     CONF_LOOP_PUMP_SWITCH,
     CONF_LOOP_RETURN,
@@ -1561,8 +1563,13 @@ class HydroControl:
                 if v is not None:
                     kw = v / 1000.0 if str(ps.attributes.get("unit_of_measurement") or "").strip() == "W" else v
         dt = kw / (flow * WATER_KJ_PER_L_K / 60.0) if kw is not None and flow and flow > 0.5 else None
+        tmp = {k: (_num(z.state) if (z := self.hass.states.get(e)) is not None else None) if (e := s.eid(c)) else None
+               for k, c in (("ind", CONF_LOOP_METER_SUPPLY), ("retur", CONF_LOOP_METER_RETURN))}
         return {"flow": round(flow, 2) if flow is not None else None, "kw": round(kw, 2) if kw is not None else None,
-                "dt": round(dt, 2) if dt is not None else None, "t": round(t), "gammel": time.time() - t > LOOP_METER_FRESH_S}
+                "dt": round(dt, 2) if dt is not None else None, **tmp, "t": round(t), "gammel": time.time() - t > LOOP_METER_FRESH_S}
+
+    def loop_meter_ids(self, s: SourceState) -> list[str]:
+        return [e for c in (CONF_LOOP_METER_FLOW, CONF_LOOP_METER_POWER, CONF_LOOP_METER_SUPPLY, CONF_LOOP_METER_RETURN) if (e := s.eid(c))]
 
     def loop_pump(self, s: SourceState) -> tuple[bool | None, float | None]:
         """Gulvkredsens pumpe (0.47.0): den valgte føler – ellers, når kildens rum har telestater, kører den, når mindst én er
