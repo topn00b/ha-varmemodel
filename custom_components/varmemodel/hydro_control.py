@@ -70,7 +70,10 @@ from .const import (
     CONF_FLOW,
     CONF_FLOW_TARGET,
     CONF_HEAT,
+    CONF_LOOP_METER_FLOW,
+    CONF_LOOP_METER_POWER,
     CONF_LOOP_PUMP,
+    CONF_LOOP_PUMP_SWITCH,
     CONF_LOOP_RETURN,
     CONF_LOOP_SUPPLY,
     CONF_ONOFF_FALLBACK,
@@ -93,6 +96,7 @@ from .const import (
     HYDRO_SWITCH,
     LIVE_RETURN_K,
     LOOP_ALERT_S,
+    LOOP_METER_FRESH_S,
     LOW_DOWN_HOLD,
     LOW_DOWN_MARGIN,
     LOW_LEARN_HOLD,
@@ -115,6 +119,7 @@ from .const import (
     START_K_DECAY,
     START_K_MAX,
     START_PHASE_S,
+    WATER_KJ_PER_L_K,
 )
 from .planner import FLOW_MAX as FLOW_MAX_C, PRIORITY_NAMES, PlanHour, SourceModel
 
@@ -334,7 +339,7 @@ class HydroControl:
             hs = self.air.setdefault(f"hydro:{s.sid}", {})
             kick = False
             self._neutral_sample(s, hs, now)
-            if eid in (s.eid(CONF_LOOP_SUPPLY), s.eid(CONF_LOOP_RETURN), s.eid(CONF_LOOP_PUMP)):
+            if eid in (s.eid(CONF_LOOP_SUPPLY), s.eid(CONF_LOOP_RETURN), s.eid(CONF_LOOP_PUMP), s.eid(CONF_LOOP_PUMP_SWITCH)):
                 continue
             if eid == s.eid(CONF_COMPRESSOR):
                 hs["comp_on_t" if new.state == "on" else "comp_off_t"] = now
@@ -1535,10 +1540,34 @@ class HydroControl:
         lk = self.last_known.get(eid)
         return float(lk[0]) if lk and now - float(lk[1]) <= HOLD_S else None
 
+    def loop_meter(self, s: SourceState) -> dict[str, Any] | None:
+        """Gulvkredsens varmemåler (0.57.0): flow (L/min), effekt (kW) og ΔT regnet af dem (effekt ÷ (flow × 4,186/60)), når
+        målingen er højst LOOP_METER_FRESH_S gammel. None uden måler; {"gammel": True, ...} med den sidste måling, når den er
+        for gammel."""
+        fe = s.eid(CONF_LOOP_METER_FLOW)
+        if not fe:
+            return None
+        from .derived import flow_lpm  # noqa: PLC0415
+        fs = self.hass.states.get(fe)
+        if fs is None or fs.state in ("unavailable", "unknown"):
+            return {"gammel": True}
+        flow = flow_lpm(_num(fs.state), fs.attributes.get("unit_of_measurement"))
+        t = max(fs.last_reported.timestamp() if getattr(fs, "last_reported", None) else 0.0, fs.last_updated.timestamp())
+        kw = None
+        if pe := s.eid(CONF_LOOP_METER_POWER):
+            ps = self.hass.states.get(pe)
+            if ps is not None:
+                v = _num(ps.state)
+                if v is not None:
+                    kw = v / 1000.0 if str(ps.attributes.get("unit_of_measurement") or "").strip() == "W" else v
+        dt = kw / (flow * WATER_KJ_PER_L_K / 60.0) if kw is not None and flow and flow > 0.5 else None
+        return {"flow": round(flow, 2) if flow is not None else None, "kw": round(kw, 2) if kw is not None else None,
+                "dt": round(dt, 2) if dt is not None else None, "t": round(t), "gammel": time.time() - t > LOOP_METER_FRESH_S}
+
     def loop_pump(self, s: SourceState) -> tuple[bool | None, float | None]:
         """Gulvkredsens pumpe (0.47.0): den valgte føler – ellers, når kildens rum har telestater, kører den, når mindst én er
         åben (en pumpe, der stopper, når alle kredse er lukket). Giver (kører, siden); (None, None) uden noget at gå efter."""
-        if pe := s.eid(CONF_LOOP_PUMP):
+        if pe := s.eid(CONF_LOOP_PUMP) or s.eid(CONF_LOOP_PUMP_SWITCH):
             ps = self.hass.states.get(pe)
             if ps is None or ps.state in ("unavailable", "unknown"):
                 return None, None

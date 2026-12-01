@@ -55,3 +55,19 @@ def test_thermostat_targets() -> None:
     assert thermostat_target(20.0, True, False, False, **args) == 20.0  # uden for fyringssæsonen: gulvet
     assert thermostat_target(27.0, False, False, True, **args) == 30.0
     assert thermostat_target(19.3, True, False, True, **args) == 20.5
+
+
+def test_pump_wanted_follows_compressor_runon_and_circulation():
+    from custom_components.varmemodel.house_control import pump_wanted
+
+    now = 100_000.0
+    assert pump_wanted("on", now - 5, True, {}, True, now) == (True, "kompressoren kører")
+    assert pump_wanted("off", now - 300, True, {}, True, now)[0] is True  # efterløb
+    assert pump_wanted("off", now - 900, True, {}, True, now) == (False, "ingen varme at fordele")
+    # varmepumpen slukket af planen: cirkulation efter stop, til den er slut
+    assert pump_wanted("off", now - 900, False, {"off_since": now - 900}, True, now) == (True, "cirkulation efter stop")
+    assert pump_wanted("off", now - 900, False, {"stopped": True}, True, now)[0] is False
+    assert pump_wanted("off", now - 900, False, {}, False, now)[0] is False  # cirkulation slået fra
+    # ukendt kompressor: den sikre side
+    assert pump_wanted("unavailable", None, None, None, True, now) == (True, "kompressor ukendt")
+    assert pump_wanted(None, None, None, None, True, now)[0] is True

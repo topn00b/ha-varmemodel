@@ -99,6 +99,7 @@ from .const import (
     CONF_INDOOR,
     CONF_LEGACY_IDS,
     CONF_LOOP_PUMP,
+    CONF_LOOP_PUMP_SWITCH,
     CONF_LOOP_RETURN,
     CONF_LOOP_SUPPLY,
     CONF_MAX_PAUSE,
@@ -114,6 +115,7 @@ from .const import (
     CONF_RED_ALLOWANCE,
     CONF_ROOM_ALWAYS_OPEN,
     CONF_ROOM_EXTRA_SOURCES,
+    CONF_ROOM_HUMIDITY,
     CONF_ROOM_IN_PLAN,
     CONF_ROOM_MAX,
     CONF_ROOM_MIN,
@@ -122,7 +124,6 @@ from .const import (
     CONF_ROOM_NEIGHBOURS,
     CONF_ROOM_SOURCE,
     CONF_ROOM_TEMP,
-    CONF_ROOM_HUMIDITY,
     CONF_ROOM_THERMOSTAT,
     CONF_ROOM_VALVE,
     CONF_ROOM_WEIGHT,
@@ -407,12 +408,14 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
             self._unsubs.append(async_track_state_change_event(self.hass, [beid], self._on_block_now))
         hyd_ids = sorted({e for s in self.sources.values() if s.conf.get(CONF_FLOW_TARGET)
                           for e in (s.eid(CONF_COMPRESSOR), s.eid(CONF_DEFROST), s.eid(CONF_DHW), s.eid(CONF_FLOW),
-                                    s.eid(CONF_LOOP_SUPPLY), s.eid(CONF_LOOP_RETURN), s.eid(CONF_LOOP_PUMP)) if e})
+                                    s.eid(CONF_LOOP_SUPPLY), s.eid(CONF_LOOP_RETURN), s.eid(CONF_LOOP_PUMP), s.eid(CONF_LOOP_PUMP_SWITCH)) if e})
         if hyd_ids:
             # Opstart, afrimning og stop: skriv fremløbsmålet straks (før varmepumpen genstarter) – ikke først ved næste kvarter
             self._unsubs.append(async_track_state_change_event(self.hass, hyd_ids, self._on_hydro_state))
         onoff_ids = sorted({e for s in self.sources.values() if s.kind == SOURCE_HYDRONIC
-                            for e in (s.conf.get(CONF_ONOFF_TARGET), s.conf.get(CONF_ONOFF_FALLBACK)) if e})
+                            for e in (s.conf.get(CONF_ONOFF_TARGET), s.conf.get(CONF_ONOFF_FALLBACK),
+                                      # gulvkredsens pumpe følger kompressoren (0.57.0)
+                                      s.eid(CONF_COMPRESSOR) if s.eid(CONF_LOOP_PUMP_SWITCH) else None) if e})
         if onoff_ids:
             # Varmepumpen tænder/slukker: termostater og cirkulation (0.47.0)
             self._unsubs.append(async_track_state_change_event(self.hass, onoff_ids, self._on_onoff))
@@ -563,7 +566,7 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
             for x in lst:
                 rows.setdefault(int(_ts(x["start"])), {})[stat_id] = x
         pump_min: dict[int, float] = {}
-        if pe := s.eid(CONF_LOOP_PUMP):
+        if pe := s.eid(CONF_LOOP_PUMP) or s.eid(CONF_LOOP_PUMP_SWITCH):
             a = max(start, end - timedelta(days=BACKFILL_DAYS))
             res = history.get_significant_states(self.hass, a, end, [pe], include_start_time_state=True, significant_changes_only=False)
             ch = [(x.last_changed.timestamp(), x.state == "on") for x in res.get(pe, []) if isinstance(x, State)

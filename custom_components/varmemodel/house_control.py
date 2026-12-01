@@ -8,6 +8,8 @@ følere: rummenes termostater (climate), fordelerens fremløb og retur og varmep
   gulvkredsens pumpe kan cirkulere vandet. Når cirkulationen ikke giver mere, lukkes de (termostatens laveste).
 - **Cirkulation efter stop:** varmepumpen slukket i mindst 30 min., og fordelerens ind − retur under grænsen i et stykke
   tid (gulvet giver ikke mere) – eller den længste tid er gået: så er cirkulationen slut.
+- **Gulvkredsens pumpe (0.57.0, valgfri kontakt):** kører, mens kompressoren kører og 10 min. efter (restvarmen ud i
+  gulvet), og under cirkulation efter et stop – ellers slukket. Ukendt kompressor: pumpen tændes (den sikre side).
 - **Fyringssæsonen:** døgnets middeltemperatur i vejrudsigten under »fyringssæson under« giver fyringssæson, over
   »… over« ingen – og et skift skal have stået et døgn. »Drift« kan låse den (varme, slukket, køling). Uden for
   fyringssæsonen varmer Varmemodel ikke: varmepumperne slukkes én gang, og termostaterne står på gulvet.
@@ -26,9 +28,13 @@ from .const import (
     AIR_SWITCH,
     CIRC_SWITCH,
     CONF_COMFORT_OFFSET,
+    CONF_COMPRESSOR,
+    CONF_LOOP_PUMP_SWITCH,
     CONF_LOOP_RETURN,
     CONF_LOOP_SUPPLY,
+    HYDRO_SWITCH,
     IM_COLD,
+    LOOP_PUMP_RUN_ON_S,
     OPERATING_MODE,
     OPERATING_MODES,
     SEASON_DEBOUNCE_S,
@@ -95,6 +101,22 @@ def circulation_step(st: dict[str, Any], on: bool | None, dt: float | None, stop
             st["stopped"], st["stopped_at"] = True, round(now)
             st["why"] = "max" if not (low is not None and now - float(low) >= stop_s) else "dt"
     return st
+
+
+def pump_wanted(comp: str | None, comp_since: float | None, source_on: bool | None, circ: dict[str, Any] | None,
+                circ_on: bool, now: float, run_on_s: float = LOOP_PUMP_RUN_ON_S) -> tuple[bool, str]:
+    """Skal gulvkredsens pumpe køre? Giver (kør, hvorfor). Kompressoren kører → ja; stoppet for under ``run_on_s`` → ja
+    (restvarmen); varmepumpen slukket og cirkulationen efter stoppet ikke slut → ja; ukendt kompressor → ja (den sikre
+    side); ellers nej."""
+    if comp not in ("on", "off"):
+        return True, "kompressor ukendt"
+    if comp == "on":
+        return True, "kompressoren kører"
+    if comp_since is not None and now - comp_since < run_on_s:
+        return True, "efterløb"
+    if circ_on and source_on is False and not (circ or {}).get("stopped"):
+        return True, "cirkulation efter stop"
+    return False, "ingen varme at fordele"
 
 
 def thermostat_target(floor: float, on: bool, stopped: bool, heating: bool, band: float, boost: float, open_k: float,
@@ -251,6 +273,35 @@ class HouseControl:
 
         self._thermo_tasks[s.sid] = self.hass.async_create_background_task(_run(), f"varmemodel_thermostats_{s.sid}")
 
+    def pump_state(self, s: Any) -> dict[str, Any]:
+        return self.air.get(f"pump:{s.sid}") or {}
+
+    async def _pump_apply(self, s: Any, now: float | None = None) -> None:
+        """Gulvkredsens pumpe (0.57.0): tænd/sluk kontakten efter ``pump_wanted`` – kun med »Varmemodel styrer
+        varmepumpen« slået til, og kun når kontakten svarer."""
+        sw = s.eid(CONF_LOOP_PUMP_SWITCH)
+        if not sw:
+            return
+        now = time.time() if now is None else now
+        cst = self.hass.states.get(s.eid(CONF_COMPRESSOR) or "")
+        comp = cst.state if cst is not None else None
+        since = cst.last_changed.timestamp() if cst is not None else None
+        circ_on = bool(self.settings.get(f"{s.sid}.{CIRC_SWITCH}", True)) and bool(s.eid(CONF_LOOP_SUPPLY) and s.eid(CONF_LOOP_RETURN))
+        want, why = pump_wanted(comp, since, self.source_on(s), self.circulation(s), circ_on, now)
+        st = self.hass.states.get(sw)
+        cur = st.state if st is not None else None
+        ctl = bool(self.settings.get(f"{s.sid}.{HYDRO_SWITCH}"))
+        prev = self.pump_state(s)
+        rec = {"ønsket": want, "hvorfor": why, "står": cur, "styrer": ctl, "skrevet": prev.get("skrevet")}
+        if ctl and cur in ("on", "off") and (cur == "on") != want:
+            try:
+                await self.hass.services.async_call(sw.split(".")[0], "turn_on" if want else "turn_off", {"entity_id": sw}, blocking=True)
+                rec["skrevet"] = {"t": round(now), "til": "on" if want else "off", "hvorfor": why}
+                _LOGGER.info("%s: gulvkredsens pumpe %s (%s)", s.name, "tændt" if want else "slukket", why)
+            except Exception:  # noqa: BLE001
+                _LOGGER.warning("%s: gulvkredsens pumpe %s kunne ikke %s", s.name, sw, "tændes" if want else "slukkes")
+        self.air[f"pump:{s.sid}"] = rec
+
     async def _house_tick(self, now: float | None = None) -> None:
         """Hvert 5. minut og ved varmepumpens tænd/sluk: cirkulationen og termostaterne for hver vandbåren kilde."""
         now = time.time() if now is None else now
@@ -260,6 +311,7 @@ class HouseControl:
             try:
                 self._circ_update(s, now)
                 await self._thermostats_apply(s)
+                await self._pump_apply(s, now)
             except Exception:  # noqa: BLE001 – huset omkring må aldrig vælte planen
                 _LOGGER.exception("%s: termostater/cirkulation fejlede", s.name)
         if getattr(self, "_season_ended", False):

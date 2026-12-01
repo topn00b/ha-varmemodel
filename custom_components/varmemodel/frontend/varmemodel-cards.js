@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.56.0';
+  const VERSION = '0.57.0';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -1480,9 +1480,13 @@
       // Gulvkredsens flow ved pumpen (0.43.0): regnet af varmen og fordelerens ΔT i den seneste rolige time – klik viser historikken
       const fe = main.e && main.e('floor_loop'); const fs0 = st(h, fe);
       if (fs0) {
-        const fv = num(fs0.state); const fa = fs0.attributes || {};
-        p.loopflow = fv !== null ? [`flow ≈ ${fmt(fv, 1)} L/min`, fe, { bg: BL }]
+        const fv = num(fs0.state); const fa = fs0.attributes || {}; const mt = fa['målt'];
+        // Varmemåler (0.57.0): målt flow og effekt; er målingen for gammel, vises skønnet som før
+        p.loopflow = fa.kilde === 'varmemåler' && fv !== null
+          ? [`målt ${fmt(fv, 1)} L/min${mt && mt.kw != null ? ' · ' + fmt(mt.kw, 1) + ' kW' : ''}`, fe, { bg: BL }]
+          : fv !== null ? [`flow ≈ ${fmt(fv, 1)} L/min`, fe, { bg: BL }]
           : [fa.seneste ? `flow sidst ${fmt(fa.seneste.flow, 1)} L/min` : 'flow –', fe, { cls: 'usikker' }];
+        if (fa.kilde === 'varmemåler' && mt && mt.dt != null) p.dthus = [`ΔT hus ${fmt(mt.dt)} K`, fe, { cls: D.pumpOn === false ? 'usikker' : '' }];
       }
       return p;
     }
