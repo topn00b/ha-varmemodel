@@ -28,6 +28,7 @@ CONF_DHW_TARGET = "dhw_target"  # varmt vands måltemperatur på varmepumpen (ti
 CONF_DHW_BOOST = "dhw_boost"  # »bad nu«: varmt vand til »højt« med det samme, også i en blokeret time
 CONF_DHW_HEATER = "dhw_heater"  # valgfri: elpatronen i tanken kører (binær føler) – en opvarmning kan være elpatronen alene (0.47.0)
 CONF_DHW_HEATER_POWER = "dhw_heater_power"  # valgfri: elpatronens effekt (W); uden den regnes med »Elpatronens effekt«
+CONF_WATER_METER = "water_meter"  # valgfri: husets vandmåler (tæller op) – tankens tab læres kun, mens den står stille (0.56.0)
 CONF_DHW_FALLBACK = "dhw_fallback"  # reserve for varmt vand til/fra og mål (fx producentens sky, når den primære er lokal)
 DHW_CONTROL = "dhw_control"  # kontakt: Varmemodel styrer varmt vand (fra = kun anbefaling)
 DHW_PRIORITY = "dhw_priority"  # varmt vands egen prioritet: økonomi – balance – komfort

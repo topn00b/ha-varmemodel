@@ -27,6 +27,7 @@ from .const import (
     CONF_DHW_FALLBACK,
     CONF_DHW_HEATER,
     CONF_DHW_HEATER_POWER,
+    CONF_WATER_METER,
     CONF_DHW_SWITCH,
     CONF_DHW_TARGET,
     CONF_DHW_TEMP,
@@ -70,16 +71,17 @@ class DhwControl:
         """Tankens model lært af de seneste ti døgns målinger (``dhw.learn_tank``): tanktemperaturen, varmepumpens
         opvarmninger, målet i varmepumpen og elmåleren."""
         tank, dhw, tgt, el, comp = (s.eid(k) for k in (CONF_DHW_TEMP, CONF_DHW, CONF_DHW_TARGET, CONF_ELECTRICITY, CONF_COMPRESSOR))
-        heat_e, heat_p = s.eid(CONF_DHW_HEATER), s.eid(CONF_DHW_HEATER_POWER)
+        heat_e, heat_p, wm = s.eid(CONF_DHW_HEATER), s.eid(CONF_DHW_HEATER_POWER), s.eid(CONF_WATER_METER)
         if not tank:
             return None
         end = dt_util.utcnow()
         start = end - timedelta(days=10)
-        ids = [e for e in (tank, dhw, tgt, comp, heat_e, heat_p) if e]
+        ids = [e for e in (tank, dhw, tgt, comp, heat_e, heat_p, wm) if e]
         res = history.get_significant_states(self.hass, start, end, ids, include_start_time_state=True, significant_changes_only=False)
         temps = [(z.last_updated.timestamp(), v) for z in res.get(tank, []) if isinstance(z, State) and (v := _num(z.state)) is not None]
         ch = [(z.last_changed.timestamp(), z.state == "on") for z in res.get(dhw, []) if isinstance(z, State) and z.state not in ("unknown", "unavailable")] if dhw else []
         hp_runs = agg.intervals(ch, end.timestamp()) if ch else []
+        water = [(z.last_changed.timestamp(), v) for z in res.get(wm, []) if isinstance(z, State) and (v := _num(z.state)) is not None] if wm else []
         runs = hp_runs
         h_on: list[tuple[float, bool]] = []
         if heat_e:
@@ -112,7 +114,7 @@ class DhwControl:
         prev = (self.air.get(f"dhw:{s.sid}") or {}).get("model")
         m = learn_tank(temps, runs, lambda ts: dt_util.as_local(dt_util.utc_from_timestamp(ts)).hour, plant if plant is not None else 20.0,
                        targets=targets or None, el=cum or None, prev=TankModel.from_dict(prev) if prev else None,
-                       gap_runs=hp_runs if heat_e else None)
+                       gap_runs=hp_runs if heat_e else None, water=water or None)
         if comp and runs:
             # Pausen i rumvarmen, når en opvarmning slutter (kompressoren står ved skiftet tilbage)
             cc = [(z.last_changed.timestamp(), z.state == "on") for z in res.get(comp, []) if isinstance(z, State) and z.state not in ("unknown", "unavailable")]

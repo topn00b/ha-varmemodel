@@ -627,7 +627,7 @@ class HotWaterSensor(SourceEntity, SensorEntity):
             "mindst": lim.get("min"), "normalt": lim.get("normal"), "højt": lim.get("high"),
             "prioritet": d.get("priority"), "bad_nu": d.get("boost"),
             "varmepumpen_nu": act.get("state"), "varmepumpens_mål": act.get("target"), "enig": d.get("agree"),
-            "tank_model": ({"tab_pct_pr_time": round(100 * float(m.get("loss") or 0), 2), "omgivelser": m.get("amb"), "forbrug_pr_time": m.get("draw"),
+            "tank_model": ({"tab_pct_pr_time": round(100 * float(m.get("loss") or 0), 2), "tab_uden_vandforbrug": m.get("dry") or 0, "omgivelser": m.get("amb"), "forbrug_pr_time": m.get("draw"),
                             "opvarmning_grader_pr_min": m.get("heat"), "kwh_el_pr_grad": m.get("el"), "startgrænse": m.get("gap"),
                             "pause_min": m.get("pause"),
                             "lært_af_timer": m.get("hours"), "lært_af_opvarmninger": m.get("runs"), "lært": _ts_local(m.get("t"))} if m else None),

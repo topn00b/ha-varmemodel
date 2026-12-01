@@ -37,6 +37,7 @@ class TankModel:
     pause: float = 10.0  # minutter uden rumvarme omkring en opvarmning (kompressoren står ved skiftet til og fra varmt vand)
     hours: int = 0  # timer i ro, tab og forbrug er lært af
     runs: int = 0  # opvarmninger, opvarmning, el og startgrænse er lært af
+    dry: int = 0  # rolige vinduer uden vandforbrug ifølge vandmåleren, tabet er lært af (0 = uden vandmåler, 0.56.0)
 
     def use(self) -> list[bool]:
         """Brugstiden: de timer på døgnet, hvor der bruges varmt vand (lært af tankens fald). Før noget er lært: alle."""
@@ -50,7 +51,7 @@ class TankModel:
     @classmethod
     def from_dict(cls, d: dict[str, Any] | None) -> TankModel:
         d = d or {}
-        m = cls(**{k: d[k] for k in ("loss", "amb", "heat", "el", "gap", "gap_t", "pause", "hours", "runs") if d.get(k) is not None})
+        m = cls(**{k: d[k] for k in ("loss", "amb", "heat", "el", "gap", "gap_t", "pause", "hours", "runs", "dry") if d.get(k) is not None})
         if isinstance(d.get("draw"), list) and len(d["draw"]) == 24:
             m.draw = [float(x) for x in d["draw"]]
         return m
@@ -68,14 +69,19 @@ def _at(series: list[tuple[float, float]], t: float) -> float | None:
 
 def learn_tank(temps: list[tuple[float, float]], runs: list[tuple[float, float]], hour_of: Any, amb: float = 20.0,
                targets: list[tuple[float, float]] | None = None, el: list[tuple[float, float]] | None = None,
-               prev: TankModel | None = None, gap_runs: list[tuple[float, float]] | None = None) -> TankModel:
+               prev: TankModel | None = None, gap_runs: list[tuple[float, float]] | None = None,
+               water: list[tuple[float, float]] | None = None) -> TankModel:
     """Tankens model ud fra målinger.
 
     ``temps``: (tidspunkt, tanktemperatur) i tidsrækkefølge. ``runs``: (start, slut) for varmepumpens opvarmninger.
     ``hour_of``: funktion fra tidspunkt til lokal time på døgnet (0–23). ``targets``: (tidspunkt, mål) når målet ændres.
     ``el``: (tidspunkt, kWh) fra en elmåler, der tæller op. ``prev``: den forrige model – det, der ikke kan læres nu, beholdes.
     ``gap_runs``: de opvarmninger, varmepumpen selv startede (startgrænsen læres kun af dem – en elpatron kan gå i gang tæt
-    på målet); uden dem gælder ``runs``.
+    på målet); uden dem gælder ``runs``. ``water``: (tidspunkt, samlet forbrug) fra husets vandmåler, der tæller op.
+
+    Med en vandmåler (0.56.0) tæller kun timer, hvor måleren stod stille i timen og timen før (koldt vand, der er løbet
+    ind, når først føleren lidt efter), med i tabets vinduer, og tabet er medianen af dem: vinduerne er rolige, så den
+    laveste fjerdedel ville undervurdere tabet. Står måleren stille i hele perioden, er den formentlig død og bruges ikke.
 
     - Tab og forbrug: for hver hel time uden opvarmning (og uden for timen efter en – føleren er forsinket) ses på
       faldet. Tabet i ro læres af vinduer på seks sammenhængende rolige timer (glidende, en time ad gangen; et kortere
@@ -91,6 +97,16 @@ def learn_tank(temps: list[tuple[float, float]], runs: list[tuple[float, float]]
     busy = [(a - 300, b + 3600) for a, b in runs]  # opvarmningen og timen efter (føleren er forsinket, tanken blander sig)
     t0 = int(temps[0][0] // 3600 + 1) * 3600
     rows: list[tuple[int, int, float, float]] = []  # (timens start, lokal time, fald, overtemperatur)
+    wv = [v for _t, v in water or []]
+    meter = bool(wv) and max(wv) - min(wv) > 0
+    wet: set[int] = set()  # timer med vandforbrug i timen eller timen før
+    if meter:
+        prev_v = None
+        for ts_, v in water or []:
+            if prev_v is not None and v > prev_v:
+                hh = int(ts_ // 3600) * 3600
+                wet.update((hh, hh + 3600))
+            prev_v = v
     h = t0
     while h + 3600 <= temps[-1][0]:
         if not any(a < h + 3600 and b > h for a, b in busy):
@@ -102,7 +118,7 @@ def learn_tank(temps: list[tuple[float, float]], runs: list[tuple[float, float]]
     # fald pr. overtemperatur over vinduet
     wins: list[float] = []
     cur: list[tuple[int, int, float, float]] = []
-    for r in [*rows, None]:
+    for r in [*(x for x in rows if x[0] not in wet), None]:
         if r is not None and (not cur or r[0] - cur[-1][0] == 3600):
             cur.append(r)
             continue
@@ -115,7 +131,9 @@ def learn_tank(temps: list[tuple[float, float]], runs: list[tuple[float, float]]
         cur = [r] if r is not None else []
     if len(rows) >= 12 and wins:
         wins.sort()
-        m.loss = round(max(0.0, wins[(len(wins) - 1) // 4]), 4)  # den fjerdedel af vinduerne, der falder mindst
+        # uden vandmåler den fjerdedel af vinduerne, der falder mindst; med den medianen af de tørre vinduer
+        m.loss = round(max(0.0, wins[len(wins) // 2 if meter else (len(wins) - 1) // 4]), 4)
+        m.dry = len(wins) if meter else 0
         by: dict[int, list[float]] = {}
         for _ts, hr, d, over in rows:
             by.setdefault(hr, []).append(d - m.loss * over)

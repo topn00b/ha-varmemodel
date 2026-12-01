@@ -564,6 +564,7 @@
             "pipe_hp_in": "Rørføler: varmepumpen ind (valgfri)",
             "dhw_heater": "Elpatronen kører (valgfri)",
             "dhw_heater_power": "Elpatronens effekt (valgfri)",
+            "water_meter": "Husets vandmåler (valgfri)",
             "flow_rate": "Vandets flow gennem varmepumpen (valgfri)",
             "pump_running": "Cirkulationspumpen kører (valgfri)"
           },
@@ -587,6 +588,7 @@
             "pipe_hp_in": "Valgfri. En rørføler på vandet tilbage ind i varmepumpen. Giver varmepumpens ΔT og hvor meget returen blandes.",
             "dhw_heater": "En binær føler, der er on, mens elpatronen i tanken kører. Så kører en opvarmning med elpatronen alene færdig til målet, og dens el tæller med i prisen pr. grad.",
             "dhw_heater_power": "Dens effekt i W eller kW. Uden den regnes med tallet »Elpatronens effekt«, mens den kører.",
+            "water_meter": "En måler, der tæller liter eller m³ op. Med den læres tankens tab kun i timer, hvor der ikke er brugt vand.",
             "flow_rate": "L/min, L/h eller m³/h. Med flow og fremløb/retur regner Varmemodel selv varmen (flow × ΔT × 4,186) – uden varmemåler eller skabelon.",
             "pump_running": "On, mens varmepumpen cirkulerer vand. Uden den afgør flowet alene."
           }

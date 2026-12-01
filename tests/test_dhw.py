@@ -225,3 +225,29 @@ def test_heater_runs_merge_and_energy() -> None:
     assert m.gap == 5.0
     m = learn_tank(temps, [(1000, 1600)], lambda ts: 12, 20.0, targets=[(0, 45.0)])
     assert m.gap == 1.0
+
+
+def test_tank_loss_with_water_meter_uses_only_dry_hours() -> None:
+    """Med husets vandmåler (0.56.0) tæller kun timer uden vandforbrug (og timen efter) med i tabet, og tabet er medianen:
+    to døgn med tab 2 % pr. time og et lille, jævnt forbrug (0,3 °C) i hver anden time om dagen kl. 8–20. Uden måler
+    ligner de rolige dagtimer tab og trækker det op; med måleren rammer tabet de 2 %."""
+    temps: list[tuple[float, float]] = []
+    water: list[tuple[float, float]] = [(0.0, 1000.0)]
+    t, vol, ts = 50.0, 1000.0, 0.0
+    for h in range(72):
+        hour = h % 24
+        use = 8 <= hour <= 20 and hour % 2 == 0
+        for k in range(12):
+            temps.append((ts + k * 300, round(t - (0.02 * (t - 20.0) + (0.3 if use else 0.0)) * k / 12, 4)))
+        t -= 0.02 * (t - 20.0) + (0.3 if use else 0.0)
+        if use:
+            vol += 10.0
+            water.append((ts + 1800, vol))
+        ts += 3600
+    temps.append((ts, t))
+    dry = learn_tank(temps, [], lambda x: int(x // 3600) % 24, 20.0, water=water)
+    assert abs(dry.loss - 0.02) < 0.001 and dry.dry > 0
+    # en død måler (står stille hele perioden) bruges ikke
+    dead = learn_tank(temps, [], lambda x: int(x // 3600) % 24, 20.0, water=[(0.0, 5.0), (ts, 5.0)])
+    assert dead.dry == 0
+    assert TankModel.from_dict(dry.as_dict()).dry == dry.dry

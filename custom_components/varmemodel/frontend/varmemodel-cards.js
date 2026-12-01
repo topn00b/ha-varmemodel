@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.55.1';
+  const VERSION = '0.56.0';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -559,7 +559,7 @@
     const m = a.tank_model || {};
     const top = (m.forbrug_pr_time || []).map((v, i) => [i, v]).filter((x) => x[1] >= 0.3).sort((x, y) => y[1] - x[1]).slice(0, 4).map(([i, v]) => `kl. ${hh(i)} (${fmt(v, 1)} °C)`).join(', ');
     const learned = m['lært_af_timer'] || m['lært_af_opvarmninger']
-      ? `Lært af ${m['lært_af_timer']} timer og ${m['lært_af_opvarmninger']} opvarmninger: taber ${fmt(m.tab_pct_pr_time, 1)} % af overtemperaturen pr. time, varmes ${fmt(m.opvarmning_grader_pr_min, 2)} °C pr. minut for ${fmt(m.kwh_el_pr_grad, 2)} kWh el pr. grad, og varmepumpen går i gang ${fmt(m['startgrænse'], 1)} °C under målet.${top ? ` Størst forbrug ${top}.` : ''}`
+      ? `Lært af ${m['lært_af_timer']} timer og ${m['lært_af_opvarmninger']} opvarmninger: taber ${fmt(m.tab_pct_pr_time, 1)} % af overtemperaturen pr. time${m.tab_uden_vandforbrug ? ` (${m.tab_uden_vandforbrug} perioder uden vandforbrug)` : ''}, varmes ${fmt(m.opvarmning_grader_pr_min, 2)} °C pr. minut for ${fmt(m.kwh_el_pr_grad, 2)} kWh el pr. grad, og varmepumpen går i gang ${fmt(m['startgrænse'], 1)} °C under målet.${top ? ` Størst forbrug ${top}.` : ''}`
       : 'Tanken er ikke lært endnu – planen regner med standardtal, til der er nogle døgns målinger.';
     // Tankens tre temperaturer som synlige dropdowns (hele grader inden for entitetens grænser) – ikke gemt i fold-ud
     const tSel = ['dhw_min', 'dhw_normal', 'dhw_high'].map((k) => {

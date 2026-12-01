@@ -564,6 +564,7 @@
             "pipe_hp_in": "Pipe sensor: heat pump in (optional)",
             "dhw_heater": "Booster heater running (optional)",
             "dhw_heater_power": "Booster heater power (optional)",
+            "water_meter": "House water meter (optional)",
             "flow_rate": "Water flow through the heat pump (optional)",
             "pump_running": "Circulation pump running (optional)"
           },
@@ -587,6 +588,7 @@
             "pipe_hp_in": "Optional. A pipe sensor on the water going back into the heat pump. Gives the heat pump's ΔT and how much the return is mixed.",
             "dhw_heater": "A binary sensor that is on while the electric booster heater in the tank runs. A heat-up by the booster alone then runs to the target, and its electricity counts in the price per degree.",
             "dhw_heater_power": "Its power in W or kW. Without it, the number “Booster heater power” is used while it runs.",
+            "water_meter": "A meter that counts litres or m³ up. With it, the tank's loss is learned only in hours without water use.",
             "flow_rate": "L/min, L/h or m³/h. With flow and the flow/return temperatures Varmemodel calculates the heat itself (flow × ΔT × 4.186) – no heat meter or template needed.",
             "pump_running": "On while the heat pump circulates water. Without it the flow alone decides."
           }
