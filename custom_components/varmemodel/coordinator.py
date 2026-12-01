@@ -140,6 +140,7 @@ from .const import (
     HYDRO_SWITCH,
     IM_COLD,
     LEARN_IGNORE_WORDS,
+    LOOP_PUMP_FLOW_MIN,
     MODE_CALIBRATED,
     PLAN_HORIZON_H,
     PRIORITY,
@@ -421,6 +422,10 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
         if onoff_ids:
             # Varmepumpen tænder/slukker: termostater og cirkulation (0.47.0)
             self._unsubs.append(async_track_state_change_event(self.hass, onoff_ids, self._on_onoff))
+        flow_ids = sorted({e for s in self.sources.values() if s.eid(CONF_LOOP_PUMP_SWITCH) and (e := s.eid(CONF_FLOW_RATE))})
+        if flow_ids:
+            # Flow i varmepumpen: gulvkredsens pumpe tændes straks – ikke om 35 s (0.57.3)
+            self._unsubs.append(async_track_state_change_event(self.hass, flow_ids, self._on_hp_flow))
         dhw_ids = sorted({e for s in self.sources.values() if s.eid(CONF_DHW_TEMP)
                           for e in (s.eid(CONF_DHW_BOOST), s.eid(CONF_DHW), s.eid(CONF_DHW_HEATER)) if e})
         if dhw_ids:
@@ -637,6 +642,20 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
         if z != self._zone_seen:
             self._zone_seen = z
             await self._on_replan(dt_util.now())
+
+    @callback
+    def _on_hp_flow(self, event: Any) -> None:
+        """Flowet gennem varmepumpen ændrede sig: har den flow, og står gulvkredsens pumpe, tændes den med det samme."""
+        if self._stopped:
+            return
+        eid = event.data.get("entity_id")
+        for s in self.sources.values():
+            if s.eid(CONF_FLOW_RATE) != eid or not (sw := s.eid(CONF_LOOP_PUMP_SWITCH)):
+                continue
+            f = self.hp_flow(s)
+            ps = self.hass.states.get(sw)
+            if f is not None and f > LOOP_PUMP_FLOW_MIN and ps is not None and ps.state == "off":
+                self.hass.async_create_task(self._pump_apply(s))
 
     @callback
     def _on_onoff(self, event: Any) -> None:

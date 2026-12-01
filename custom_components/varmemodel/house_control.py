@@ -29,12 +29,14 @@ from .const import (
     CIRC_SWITCH,
     CONF_COMFORT_OFFSET,
     CONF_COMPRESSOR,
+    CONF_FLOW_RATE,
     CONF_LOOP_PUMP_SWITCH,
     CONF_LOOP_RETURN,
     CONF_LOOP_SUPPLY,
     CONF_PUMP_RUNNING,
     HYDRO_SWITCH,
     IM_COLD,
+    LOOP_PUMP_FLOW_MIN,
     LOOP_PUMP_RUN_ON_S,
     OPERATING_MODE,
     OPERATING_MODES,
@@ -105,11 +107,15 @@ def circulation_step(st: dict[str, Any], on: bool | None, dt: float | None, stop
 
 
 def pump_wanted(comp: str | None, comp_since: float | None, source_on: bool | None, circ: dict[str, Any] | None,
-                circ_on: bool, now: float, run_on_s: float = LOOP_PUMP_RUN_ON_S, hp_pump: str | None = None) -> tuple[bool, str]:
+                circ_on: bool, now: float, run_on_s: float = LOOP_PUMP_RUN_ON_S, hp_pump: str | None = None,
+                hp_flow: float | None = None) -> tuple[bool, str]:
     """Skal gulvkredsens pumpe køre? Giver (kør, hvorfor). Kompressoren kører → ja; stoppet for under ``run_on_s`` → ja
     (restvarmen); varmepumpen slukket og cirkulationen efter stoppet ikke slut → ja; ukendt kompressor → ja (den sikre
     side); ellers nej. Kører varmepumpens egen cirkulationspumpe (``hp_pump`` = "on"), kører gulvkredsens pumpe også –
-    så de to pumper i serie aldrig presser mod hinanden (0.57.2)."""
+    så de to pumper i serie aldrig presser mod hinanden (0.57.2). Det samme, når varmepumpen har flow (``hp_flow`` over
+    LOOP_PUMP_FLOW_MIN) – det følger den faktiske pumpe bedre end dens status (0.57.3)."""
+    if hp_flow is not None and hp_flow > LOOP_PUMP_FLOW_MIN:
+        return True, "flow i varmepumpen"
     if hp_pump == "on":
         return True, "varmepumpens pumpe kører"
     if comp not in ("on", "off"):
@@ -280,6 +286,15 @@ class HouseControl:
     def pump_state(self, s: Any) -> dict[str, Any]:
         return self.air.get(f"pump:{s.sid}") or {}
 
+    def hp_flow(self, s: Any) -> float | None:
+        """Flowet gennem varmepumpen i L/min (indstillingen »vandets flow gennem varmepumpen«), None uden."""
+        fe = s.eid(CONF_FLOW_RATE)
+        st = self.hass.states.get(fe) if fe else None
+        if st is None:
+            return None
+        from .derived import flow_lpm  # noqa: PLC0415
+        return flow_lpm(_num(st.state), st.attributes.get("unit_of_measurement"))
+
     async def _pump_apply(self, s: Any, now: float | None = None) -> None:
         """Gulvkredsens pumpe (0.57.0): tænd/sluk kontakten efter ``pump_wanted`` – kun med »Varmemodel styrer
         varmepumpen« slået til, og kun når kontakten svarer."""
@@ -293,13 +308,14 @@ class HouseControl:
         circ_on = bool(self.settings.get(f"{s.sid}.{CIRC_SWITCH}", True)) and bool(s.eid(CONF_LOOP_SUPPLY) and s.eid(CONF_LOOP_RETURN))
         hps = self.hass.states.get(s.eid(CONF_PUMP_RUNNING) or "")
         want, why = pump_wanted(comp, since, self.source_on(s), self.circulation(s), circ_on, now,
-                                hp_pump=hps.state if hps is not None else None)
+                                hp_pump=hps.state if hps is not None else None, hp_flow=self.hp_flow(s))
         st = self.hass.states.get(sw)
         cur = st.state if st is not None else None
         ctl = bool(self.settings.get(f"{s.sid}.{HYDRO_SWITCH}"))
         prev = self.pump_state(s)
         rec = {"ønsket": want, "hvorfor": why, "står": cur, "styrer": ctl, "skrevet": prev.get("skrevet")}
-        if ctl and cur in ("on", "off") and (cur == "on") != want:
+        # Tænd må den altid (to pumper i serie skal ikke presse mod hinanden); sluk kun, når Varmemodel styrer
+        if cur in ("on", "off") and (cur == "on") != want and (ctl or want):
             try:
                 await self.hass.services.async_call(sw.split(".")[0], "turn_on" if want else "turn_off", {"entity_id": sw}, blocking=True)
                 rec["skrevet"] = {"t": round(now), "til": "on" if want else "off", "hvorfor": why}

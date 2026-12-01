@@ -80,3 +80,12 @@ def test_pump_wanted_runs_with_heat_pump_circulation_pump():
     # kompressoren står længe, men varmepumpens egen pumpe kører: gulvkredsens pumpe skal også køre (pumper i serie)
     assert pump_wanted("off", now - 3600, True, {}, True, now, hp_pump="on") == (True, "varmepumpens pumpe kører")
     assert pump_wanted("off", now - 3600, True, {}, True, now, hp_pump="off")[0] is False
+
+
+def test_pump_wanted_runs_while_heat_pump_has_flow():
+    from custom_components.varmemodel.house_control import pump_wanted
+
+    now = 100_000.0
+    # status siger slukket, men flowet viser, at varmepumpens pumpe kører videre (LG melder 5,0 uden flow)
+    assert pump_wanted("off", now - 3600, True, {}, True, now, hp_pump="off", hp_flow=15.4) == (True, "flow i varmepumpen")
+    assert pump_wanted("off", now - 3600, True, {}, True, now, hp_pump="off", hp_flow=5.0)[0] is False

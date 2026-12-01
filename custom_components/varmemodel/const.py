@@ -22,6 +22,7 @@ CONF_LOOP_METER_FLOW = "loop_meter_flow"  # valgfri: varmemålerens flow i gulvk
 CONF_LOOP_METER_POWER = "loop_meter_power"  # valgfri: varmemålerens effekt i gulvkredsen (kW eller W) – 0.57.0
 CONF_LOOP_METER_SUPPLY = "loop_meter_supply_temp"  # valgfri: varmemålerens fremløbstemperatur i gulvkredsen – 0.57.1
 CONF_LOOP_METER_RETURN = "loop_meter_return_temp"  # valgfri: varmemålerens returtemperatur i gulvkredsen – 0.57.1
+LOOP_PUMP_FLOW_MIN = 6.0  # L/min: over dette har varmepumpen flow (LG melder 5,0 uden flow) – gulvkredsens pumpe tændes straks (0.57.3)
 LOOP_PUMP_RUN_ON_S = 600  # gulvkredsens pumpe kører så længe efter, kompressoren stoppede (restvarmen ud i gulvet)
 LOOP_METER_FRESH_S = 900  # en varmemålers måling er gyldig så længe (en trådløs måler sender typisk hvert 2.–5. min.)
 CONF_PIPE_HP_OUT = "pipe_hp_out"  # valgfri rørføler: vandet ud af varmepumpen, før T-stykket/bufferen (0.51.0)
