@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.55.0';
+  const VERSION = '0.55.1';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -436,29 +436,30 @@
   }
   // Rød, gul og grøn og prisloftet (0.47.0: begge i Varmemodel). Zonerne: døgnets billigste tredjedel grøn, dyreste rød,
   // over loftet altid rød. Loftet er Varmemodels eget tal – eller en hjælper, hvis der er valgt en i opsætningen.
-  function priceCapBox(h, vm) {
+  // Prisloftet og zonerne (1/12-2026: samlet med tidslinjen øverst – før en egen boks »Rød, gul og grøn«)
+  function priceCapParts(h, vm) {
     const f = (vm && at(h, vm.status)['følere']) || {}; const own = !f.prisloft;
-    const eid = f.prisloft || (vm && vm.e('price_cap')); const s0 = st(h, eid); if (!s0) return '';
-    const cur = num(s0.state); const a = s0.attributes || {};
-    const lo = Math.max(num(a.min) ?? 0, 1), hi = Math.min(num(a.max) ?? 10, 8);
-    const vals = []; for (let v = lo; v <= hi + 1e-9; v += 0.25) vals.push(Math.round(v * 100) / 100);
-    if (cur !== null && !vals.some((v) => Math.abs(v - cur) < 0.005)) vals.push(cur);
-    vals.sort((x, y) => x - y);
-    const optTxt = (v) => (own && v === 0 ? 'intet loft' : `${fmt(v, 2)} kr`);
-    const sel = `<select data-svc="${esc(String(eid).split('.')[0])}.set_value" data-eid="${esc(eid)}">${vals.map((v) => `<option value="${v}"${cur !== null && Math.abs(v - cur) < 0.005 ? ' selected' : ''}>${optTxt(v)}</option>`).join('')}</select>`;
-    // Kvartererne fra entiteten – eller regnet af Varmemodel selv ud fra elprisen, når der ikke er valgt en entitet (0.39.0)
-    const pl = at(h, vm.status).prisloft || {};
+    const eid = f.prisloft || (vm && vm.e('price_cap')); const s0 = st(h, eid);
+    let sel = '';
+    if (s0) {
+      const cur = num(s0.state); const a = s0.attributes || {};
+      const lo = Math.max(num(a.min) ?? 0, 1), hi = Math.min(num(a.max) ?? 10, 8);
+      const vals = []; for (let v = lo; v <= hi + 1e-9; v += 0.25) vals.push(Math.round(v * 100) / 100);
+      if (cur !== null && !vals.some((v) => Math.abs(v - cur) < 0.005)) vals.push(cur);
+      vals.sort((x, y) => x - y);
+      const optTxt = (v) => (own && v === 0 ? 'intet loft' : `${fmt(v, 2)} kr`);
+      sel = `<select data-svc="${esc(String(eid).split('.')[0])}.set_value" data-eid="${esc(eid)}" title="Prisloft pr. kWh el${own ? '' : ' – gemmes i din egen hjælper'}">${vals.map((v) => `<option value="${v}"${cur !== null && Math.abs(v - cur) < 0.005 ? ' selected' : ''}>${optTxt(v)}</option>`).join('')}</select>`;
+    }
+    const pl = (vm && at(h, vm.status).prisloft) || {};
     const q = st(h, f.kvarterer_over_loft); const nq = q ? num(q.state) : (pl.kvarterer ?? null);
-    const over = nq === null ? '' : nq > 0 ? `${fmt(nq, 0)} kvarterer (${fmt(nq / 4, 1)} timer) ligger over loftet i dag og i morgen.` : 'Ingen kvarterer over loftet i dag eller i morgen.';
-    const many = nq !== null && nq >= 48 ? ' <span class="amber">Sæt loftet op, hvis høje priser er blevet det normale – ellers er huset blokeret en stor del af døgnet.</span>' : '';
-    // Zonerne (føleren »Priszone«): nu, næste skift og døgnets timer som en stribe
+    const over = nq === null || !s0 ? '' : nq > 0 ? `<span class="amber">${fmt(nq, 0)} kvarterer over loftet</span>` : '';
+    const many = nq !== null && nq >= 48 ? 'Sæt loftet op, hvis høje priser er blevet det normale – ellers er huset blokeret en stor del af døgnet. ' : '';
     const ze = vm && vm.e('price_zone'); const zs = st(h, ze); const za = (zs && zs.attributes) || {};
-    const ZN = { green: 'grøn', yellow: 'gul', red: 'rød' }; const ZC = { g: GR, y: YE, r: RE };
-    const strip = (codes, label) => (codes ? `<div class="sr" style="margin:2px 0"><span class="mut sm" style="min-width:52px">${label}</span><span style="display:flex;gap:1px;flex:1">${[...codes].map((c, i) => `<i title="kl. ${hh(i)}: ${ZN[{ g: 'green', y: 'yellow', r: 'red' }[c]] || ''}" style="flex:1;height:10px;border-radius:2px;background:${ZC[c] || 'var(--divider-color)'}"></i>`).join('')}</span></div>` : '');
-    const zline = zs && ZN[zs.state] ? `${za.next_change ? `Næste skift: <b>${ZN[za.next_zone] || za.next_zone}</b> ${when(za.next_change)}.` : ''}${za.used_by_plan ? '' : ' <span class="mut">(planen følger stadig en tidsplan-entitet)</span>'}` : '';
-    const zones = zline ? `<div class="sm" style="margin:2px 0 4px">${zline}</div>${strip(za.today, 'i dag')}${strip(za.tomorrow, 'i morgen')}` : '';
-    return `<div class="b"><div class="pvh">Rød, gul og grøn · prisloft ${sel}<span class="mut sm"> pr. kWh el${own ? '' : ' · gemmes i din egen hjælper'}</span></div>${zones}`
-      + `<div class="sm">${esc(over)}${many} <span class="mut">Døgnets billigste tredjedel er grøn og den dyreste rød. Kvarterer over loftet (inkl. tariffer og afgifter) er altid røde – ingen varme, uanset prioritet.</span></div></div>`;
+    const ZN = { green: 'grøn', yellow: 'gul', red: 'rød' };
+    const next = zs && za.next_change ? `${ZN[za.next_zone] || za.next_zone} ${when(za.next_change)}` : '';
+    const legacy = zs && !za.used_by_plan ? ' (planen følger stadig en tidsplan-entitet)' : '';
+    const how = `${many}Døgnets billigste tredjedel er grøn og den dyreste rød. Kvarterer over prisloftet (inkl. tariffer og afgifter) er altid røde – ingen varme, uanset prioritet.${legacy}`;
+    return { sel, over, next, how };
   }
   // Varmemodel mod jævn drift: hvad samme varme havde kostet leveret jævnt over døgnet – og jævnt med pause kl. 17–21
   function compareBox(h, src) {
@@ -1327,7 +1328,8 @@
       });
       const d0 = new Date(); d0.setHours(0, 0, 0, 0); const nowH = new Date(); nowH.setMinutes(0, 0, 0); const nk = nowH.getTime();
       const cells = (day, fn) => { let o = ''; for (let i = 0; i < 24; i++) { const t = new Date(day); t.setHours(i); const k = t.getTime(); o += fn(k, i, (k < nk ? 'p' : '') + (k === nk ? ' n' : '')); } return o; };
-      let rows = '';
+      const pc = priceCapParts(h, vm);
+      let rows = (pc.sel || pc.next || pc.over) ? `<div class="sr sm" style="margin:0 0 4px;gap:6px;flex-wrap:wrap;align-items:center">${pc.sel ? `<span>Prisloft ${pc.sel}</span>` : ''}${pc.next ? `<span>· næste: <b>${esc(pc.next)}</b></span>` : ''}${pc.over ? `<span>· ${pc.over}</span>` : ''}</div>` : '';
       for (let dd = 0; dd < 3; dd++) {
         const day = new Date(d0); day.setDate(day.getDate() + dd); const s0 = day.getTime(), s1 = s0 + 864e5;
         if (!keys.some((k) => k >= s0 && k < s1)) continue;
@@ -1350,11 +1352,11 @@
       if (pre.length) rows += `<div class="zl"><span></span><span class="sm"><span class="sw" style="background:repeating-linear-gradient(135deg,${PU} 0 4px,${OR} 4px 8px)"></span>${pre.map(([x, t]) => `${esc(x.name)}: ${esc(t)}`).join(' · ')}</span></div>`;
       rows += `<div class="zl"><span></span><div class="zt">${[0, 6, 12, 18, 24].map((x) => `<span style="left:${(x / 24) * 100}%">${hh(x)}</span>`).join('')}</div></div>`;
       const pa = pa0;
-      return rows + `<details id="vmzd"><summary>planens begrundelse ▾</summary><div class="sm" style="margin-top:4px">${esc(da(pa.reason || ''))}<br>`
+      return rows + `<details id="vmzd"><summary>planens begrundelse og farverne ▾</summary><div class="sm" style="margin-top:4px">${esc(da(pa.reason || ''))}<br>`
         + (hyd[0] ? `Behov ${fmt(pa.demand_kwh, 0)} kWh varme · plan ${fmt(pa.heat_kwh, 0)} kWh varme · ${fmt(pa.el_kwh, 0)} kWh el` : `Plan ${fmt(pa.el_kwh, 0)} kWh el`) + ` · ca. ${fmt(pa.cost_kr, 0)} kr over ${pa.horizon_h ?? '–'} timer<br>`
         + `Rum må svinge ${fmt(pa.comfort_offset)} °C over gulvet (forvarmes højst så meget før rød) · ${allowTxt(pa)}${pa.max_pause != null ? ` · maks. pause ${pa.max_pause} timer` : ''}<br>`
         + (() => { if (!hyd[0]) return ''; const ca = at(h, hyd[0].e('command')); return ca.reason !== undefined ? `Anbefalet styring: ${esc(ca.reason)} · i dag ${ca.written_today ?? ca.writes_today ?? 0} skrivninger til varmepumpen og ${ca.switches_today ?? 0} tænd/sluk (højst 8)<br>` : ''; })()
-        + `Frisk plan i dag: ${fmt(pa.fresh_pct_today, 0)} % af kvartererne</div></details>`;
+        + `Frisk plan i dag: ${fmt(pa.fresh_pct_today, 0)} % af kvartererne<br><span class="mut">${esc(pc.how)}</span></div></details>`;
     }
     alerts(h, vm, D) {
       const w = []; const now = Date.now();
@@ -1941,7 +1943,7 @@
     // Søg laveste fremløb: status i klart sprog, mål/målt/loft, graf, lært pr. udetemperatur og »Sådan virker det«
     flowPanel(h, main, vm) {
       if (!main) return '';
-      const set = hotWaterBox(h, vm, main, this._open && this._open.has('vvPlan')) + priorityBox(h, vm, main) + priceCapBox(h, vm) + settingsPanel(h, main, 'Indstillinger') + iceBox(h, main) + compareBox(h, main);
+      const set = hotWaterBox(h, vm, main, this._open && this._open.has('vvPlan')) + priorityBox(h, vm, main) + settingsPanel(h, main, 'Indstillinger') + iceBox(h, main) + compareBox(h, main);
       const ca = at(h, main.e('command')); const fs = ca.flow_search;
       if (!fs) {
         // Planens fremløb gælder (komfort, eller ingen rum at søge efter): sig det, så boksen ikke bare mangler

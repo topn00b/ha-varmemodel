@@ -8,7 +8,6 @@
   "Plan, tank og indstillinger",
   "Prioritet",
   "Rim, afrimning og seneste cyklusser",
-  "Rød, gul og grøn",
   "Stigen",
   "Sådan er det regnet",
   "Sådan virker det",
@@ -18,13 +17,30 @@
   "Ventilation fordeler varmen",
   "kWh el pr. time",
   "mod jævn drift",
-  "planens begrundelse",
+  "planens begrundelse og farverne",
   "°C i rummene pr. kWh el for hver blæser"
  ],
- "custom:varmemodel-hus-card": ["Huset", "Plan", "Planens indstillinger"],
- "custom:varmemodel-kilde-card": ["Anlæg", "Bygning", "COP pr. døgn", "Effektivitet", "Tegnforklaring"],
- "custom:varmemodel-plan-card": ["Planens begrundelse", "plan"],
- "custom:varmemodel-rum-card": ["Tegnforklaring", "luft-luft", "vandbåren"],
+ "custom:varmemodel-hus-card": [
+  "Huset",
+  "Plan",
+  "Planens indstillinger"
+ ],
+ "custom:varmemodel-kilde-card": [
+  "Anlæg",
+  "Bygning",
+  "COP pr. døgn",
+  "Effektivitet",
+  "Tegnforklaring"
+ ],
+ "custom:varmemodel-plan-card": [
+  "Planens begrundelse",
+  "plan"
+ ],
+ "custom:varmemodel-rum-card": [
+  "Tegnforklaring",
+  "luft-luft",
+  "vandbåren"
+ ],
  "custom:varmemodel-tiltag-card": [
   "Forklaring",
   "Før og efter tiltag",
