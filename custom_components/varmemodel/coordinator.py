@@ -112,6 +112,7 @@ from .const import (
     CONF_PLANT_ROOM,
     CONF_PRICE_ATTR,
     CONF_PRICE_ENTITY,
+    CONF_PUMP_RUNNING,
     CONF_RED_ALLOWANCE,
     CONF_ROOM_ALWAYS_OPEN,
     CONF_ROOM_EXTRA_SOURCES,
@@ -415,7 +416,8 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
         onoff_ids = sorted({e for s in self.sources.values() if s.kind == SOURCE_HYDRONIC
                             for e in (s.conf.get(CONF_ONOFF_TARGET), s.conf.get(CONF_ONOFF_FALLBACK),
                                       # gulvkredsens pumpe følger kompressoren (0.57.0)
-                                      s.eid(CONF_COMPRESSOR) if s.eid(CONF_LOOP_PUMP_SWITCH) else None) if e})
+                                      s.eid(CONF_COMPRESSOR) if s.eid(CONF_LOOP_PUMP_SWITCH) else None,
+                                      s.eid(CONF_PUMP_RUNNING) if s.eid(CONF_LOOP_PUMP_SWITCH) else None) if e})
         if onoff_ids:
             # Varmepumpen tænder/slukker: termostater og cirkulation (0.47.0)
             self._unsubs.append(async_track_state_change_event(self.hass, onoff_ids, self._on_onoff))

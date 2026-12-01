@@ -71,3 +71,12 @@ def test_pump_wanted_follows_compressor_runon_and_circulation():
     # ukendt kompressor: den sikre side
     assert pump_wanted("unavailable", None, None, None, True, now) == (True, "kompressor ukendt")
     assert pump_wanted(None, None, None, None, True, now)[0] is True
+
+
+def test_pump_wanted_runs_with_heat_pump_circulation_pump():
+    from custom_components.varmemodel.house_control import pump_wanted
+
+    now = 100_000.0
+    # kompressoren står længe, men varmepumpens egen pumpe kører: gulvkredsens pumpe skal også køre (pumper i serie)
+    assert pump_wanted("off", now - 3600, True, {}, True, now, hp_pump="on") == (True, "varmepumpens pumpe kører")
+    assert pump_wanted("off", now - 3600, True, {}, True, now, hp_pump="off")[0] is False

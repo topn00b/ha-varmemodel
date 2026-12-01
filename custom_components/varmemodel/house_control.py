@@ -8,8 +8,8 @@ følere: rummenes termostater (climate), fordelerens fremløb og retur og varmep
   gulvkredsens pumpe kan cirkulere vandet. Når cirkulationen ikke giver mere, lukkes de (termostatens laveste).
 - **Cirkulation efter stop:** varmepumpen slukket i mindst 30 min., og fordelerens ind − retur under grænsen i et stykke
   tid (gulvet giver ikke mere) – eller den længste tid er gået: så er cirkulationen slut.
-- **Gulvkredsens pumpe (0.57.0, valgfri kontakt):** kører, mens kompressoren kører og 10 min. efter (restvarmen ud i
-  gulvet), og under cirkulation efter et stop – ellers slukket. Ukendt kompressor: pumpen tændes (den sikre side).
+- **Gulvkredsens pumpe (0.57.0, valgfri kontakt):** kører, mens varmepumpens egen pumpe eller kompressoren kører og 10 min.
+  efter (restvarmen ud i gulvet), og under cirkulation efter et stop – ellers slukket. Ukendt kompressor: pumpen tændes (den sikre side).
 - **Fyringssæsonen:** døgnets middeltemperatur i vejrudsigten under »fyringssæson under« giver fyringssæson, over
   »… over« ingen – og et skift skal have stået et døgn. »Drift« kan låse den (varme, slukket, køling). Uden for
   fyringssæsonen varmer Varmemodel ikke: varmepumperne slukkes én gang, og termostaterne står på gulvet.
@@ -32,6 +32,7 @@ from .const import (
     CONF_LOOP_PUMP_SWITCH,
     CONF_LOOP_RETURN,
     CONF_LOOP_SUPPLY,
+    CONF_PUMP_RUNNING,
     HYDRO_SWITCH,
     IM_COLD,
     LOOP_PUMP_RUN_ON_S,
@@ -104,10 +105,13 @@ def circulation_step(st: dict[str, Any], on: bool | None, dt: float | None, stop
 
 
 def pump_wanted(comp: str | None, comp_since: float | None, source_on: bool | None, circ: dict[str, Any] | None,
-                circ_on: bool, now: float, run_on_s: float = LOOP_PUMP_RUN_ON_S) -> tuple[bool, str]:
+                circ_on: bool, now: float, run_on_s: float = LOOP_PUMP_RUN_ON_S, hp_pump: str | None = None) -> tuple[bool, str]:
     """Skal gulvkredsens pumpe køre? Giver (kør, hvorfor). Kompressoren kører → ja; stoppet for under ``run_on_s`` → ja
     (restvarmen); varmepumpen slukket og cirkulationen efter stoppet ikke slut → ja; ukendt kompressor → ja (den sikre
-    side); ellers nej."""
+    side); ellers nej. Kører varmepumpens egen cirkulationspumpe (``hp_pump`` = "on"), kører gulvkredsens pumpe også –
+    så de to pumper i serie aldrig presser mod hinanden (0.57.2)."""
+    if hp_pump == "on":
+        return True, "varmepumpens pumpe kører"
     if comp not in ("on", "off"):
         return True, "kompressor ukendt"
     if comp == "on":
@@ -287,7 +291,9 @@ class HouseControl:
         comp = cst.state if cst is not None else None
         since = cst.last_changed.timestamp() if cst is not None else None
         circ_on = bool(self.settings.get(f"{s.sid}.{CIRC_SWITCH}", True)) and bool(s.eid(CONF_LOOP_SUPPLY) and s.eid(CONF_LOOP_RETURN))
-        want, why = pump_wanted(comp, since, self.source_on(s), self.circulation(s), circ_on, now)
+        hps = self.hass.states.get(s.eid(CONF_PUMP_RUNNING) or "")
+        want, why = pump_wanted(comp, since, self.source_on(s), self.circulation(s), circ_on, now,
+                                hp_pump=hps.state if hps is not None else None)
         st = self.hass.states.get(sw)
         cur = st.state if st is not None else None
         ctl = bool(self.settings.get(f"{s.sid}.{HYDRO_SWITCH}"))
