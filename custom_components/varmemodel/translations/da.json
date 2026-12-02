@@ -664,7 +664,7 @@
             "heat_source": "Den varmekilde, som rummets termostat eller telestat styrer, og som varmer rummet direkte. Tom = rummet lærer af alle kilder.",
             "extra_sources": "Kilder der også varmer rummet direkte. Rummet lærer kun af sin egen og disse kilder – varme der kommer fra andre rum, læres via nabozoner. Kilder der kører på samme tider kan ikke skilles ad af data alene.",
             "maximum": "Luft-luft-planen varmer aldrig rummet over dette.",
-            "thermostat": "Rummets termostat. Med »Varmemodel styrer termostaterne« on sættes den til gulv + bånd, mens varmepumpen varmer, åbnes, mens den er slukket, og lukkes, når cirkulationen ikke giver mere.",
+            "thermostat": "Rummets termostat. Med »Varmemodel styrer termostaterne« on sættes den til gulv + bånd + 0,5 °C, mens varmepumpen varmer (planen stopper selv ved gulv + bånd), og åbnes, mens den er slukket. Den står aldrig under gulvet.",
             "humidity": "Rummets relative luftfugtighed – til udluftningsrådet."
           }
         },
@@ -695,7 +695,7 @@
             "heat_source": "Den varmekilde, som rummets termostat eller telestat styrer, og som varmer rummet direkte. Tom = rummet lærer af alle kilder.",
             "extra_sources": "Kilder der også varmer rummet direkte. Rummet lærer kun af sin egen og disse kilder – varme der kommer fra andre rum, læres via nabozoner. Kilder der kører på samme tider kan ikke skilles ad af data alene.",
             "maximum": "Luft-luft-planen varmer aldrig rummet over dette.",
-            "thermostat": "Rummets termostat. Med »Varmemodel styrer termostaterne« on sættes den til gulv + bånd, mens varmepumpen varmer, åbnes, mens den er slukket, og lukkes, når cirkulationen ikke giver mere.",
+            "thermostat": "Rummets termostat. Med »Varmemodel styrer termostaterne« on sættes den til gulv + bånd + 0,5 °C, mens varmepumpen varmer (planen stopper selv ved gulv + bånd), og åbnes, mens den er slukket. Den står aldrig under gulvet.",
             "humidity": "Rummets relative luftfugtighed – til udluftningsrådet."
           }
         }

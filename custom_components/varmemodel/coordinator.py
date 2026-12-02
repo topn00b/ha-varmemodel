@@ -170,6 +170,7 @@ from .planner import (
     PlanHour,
     PlanRoom,
     SourceModel,
+    bias_step,
     estimate_room,
     flow_boost_step,
     make_plan,
@@ -801,12 +802,14 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
             margin = max(margin, min(EST_MARGIN_MAX, margin + acc * max(0.0, blind_h / 6 - 1)))
         sun_k, sun_mean, sun_free = self.room_sun(ex)
         wind_k, wind_mean = wind_terms(ex, _num(fitd.get("value")))
+        # Rummets skævhed (0.61.0): rettes løbende for rum ved den vandbårne kilde (se tjekket i planen)
+        b6 = _num(((self.air.get("bias") or {}).get(r["name"] or r["key"]) or {}).get("b")) if s.kind == SOURCE_HYDRONIC else None
         return PlanRoom(
             name=r["name"] or r["key"], t_now=t_room, t_min=t_min,
             heat_now=float(src.get("now") or 0.0), heat_delayed=float(src.get("delayed") or 0.0),
             run_per_h=float(src.get("run") or 0.0), wind_k=wind_k, wind_mean=wind_mean,
             cool_per_hk=float(fitd["value"]) / 20, free_per_h=float(ex.get("free_heat_k_per_day") or 0.0) / 24 + sun_free,
-            sun_per_h=sun_k, sun_mean=sun_mean,
+            sun_per_h=sun_k, sun_mean=sun_mean, bias_per_h=(b6 or 0.0) / 6,
             margin=margin, accuracy=acc, neighbours=nbs, held=held, estimated=est is not None,
             t_max=_num(r.get("max")) if r.get("max") is not None else None,
             # Termostat: målt andel af kildens varme (ventil-data) og lukketemperatur = gulv + bånd (kun vandbårne rum)
@@ -1434,6 +1437,7 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
                 del log[k]
             # Forudsigelse for alle rum: varmekildens rum med planens varme, luft-luft-kilders rum med
             # samme tilførsel som de seneste 24 timer (de har ingen plan endnu)
+            hyd_names = {x.name for x in show}  # kildens egne rum (luft-luft-rummene lægges til nedenfor)
             fc_all = simulate_rooms(show, hours, [x["heat_kw"] for x in p.hours], past_q) if show else {}
             measured: dict[str, tuple[dict[int, float], str]] = {r.name: (recent_q, "målt varme") for r in show}
             for s2 in self.sources.values():
@@ -1477,13 +1481,20 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
                                 nbs6.append((nb[0], t_then, None, [t_then + (nb[1] - t_then) * (j + 1) / 6 for j in range(6)]))
                             else:
                                 nbs6.append((nb[0], nb[1]))
-                        exp = simulate_rooms([replace(r, t_now=float(t0s[r.name]), neighbours=nbs6)], h6, [rq[h.ts] for h in h6],
-                                             [rq[h.ts - 6 * 3600] for h in h6])[r.name][5]
+                        r6, q6, qp6 = replace(r, t_now=float(t0s[r.name]), neighbours=nbs6), [rq[h.ts] for h in h6], [rq[h.ts - 6 * 3600] for h in h6]
+                        exp = simulate_rooms([r6], h6, q6, qp6)[r.name][5]
                         basis = label
+                        if r.name in hyd_names:
+                            # Skævheden (0.61.0): målt − modellen uden rettelsen, med den varme kilden gav – én gang i timen
+                            raw = simulate_rooms([replace(r6, bias_per_h=0.0)], h6, q6, qp6)[r.name][5] if r.bias_per_h else exp
+                            bst = self.air.setdefault("bias", {}).setdefault(r.name, {"b": 0.0, "n": 0})
+                            if bst.get("h") != h0:
+                                bst.update(b=bias_step(float(bst.get("b") or 0.0), r.t_now - raw), n=int(bst.get("n") or 0) + 1, h=h0)
                     dev = round(r.t_now - exp, 2)
                     # Afvigelse først ud over 2 × rummets ærlige præcision: margenens loft på 0,6 gælder planen, ikke tjekket
                     hit, lim = max(0.15, r.margin), round(max(0.3, 2 * r.margin, 2 * r.accuracy), 2)
                     checks[r.name] = {"ventet": exp, "ventet_med_plan": f[5], "grundlag": basis, "målt": round(r.t_now, 2), "afvigelse": dev,
+                                      **({"skævhed": round(r.bias_per_h * 6, 2)} if r.bias_per_h else {}),
                                       "grænse": lim, "status": "ramt" if abs(dev) <= hit else ("over" if dev > 0 else "under"), "flag": abs(dev) > lim}
             self.rooms_check = checks
             self._keep_fc(h0, fc_all)

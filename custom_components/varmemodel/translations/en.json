@@ -664,7 +664,7 @@
             "heat_source": "The heat source controlled by the room's thermostat or valve, which heats it directly. Empty = the room learns from all sources.",
             "extra_sources": "Sources that also heat the room directly. The room only learns from its own and these sources – heat from other rooms is learned via neighbouring zones. Sources that run at the same times cannot be separated by data alone.",
             "maximum": "Air-to-air plan: never heats the room above this.",
-            "thermostat": "The room's thermostat. With “Varmemodel controls the thermostats” on, it is set to the floor + band while the heat pump heats, opened while it is off, and closed when the circulation gives no more.",
+            "thermostat": "The room's thermostat. With “Varmemodel controls the thermostats” on, it is set to the floor + band + 0.5 °C while the heat pump heats (the plan itself stops at the floor + band) and opened while it is off. It is never set below the floor.",
             "humidity": "Relative humidity in the room – used for the airing advice."
           }
         },
@@ -695,7 +695,7 @@
             "heat_source": "The heat source controlled by the room's thermostat or valve, which heats it directly. Empty = the room learns from all sources.",
             "extra_sources": "Sources that also heat the room directly. The room only learns from its own and these sources – heat from other rooms is learned via neighbouring zones. Sources that run at the same times cannot be separated by data alone.",
             "maximum": "Air-to-air plan: never heats the room above this.",
-            "thermostat": "The room's thermostat. With “Varmemodel controls the thermostats” on, it is set to the floor + band while the heat pump heats, opened while it is off, and closed when the circulation gives no more.",
+            "thermostat": "The room's thermostat. With “Varmemodel controls the thermostats” on, it is set to the floor + band + 0.5 °C while the heat pump heats (the plan itself stops at the floor + band) and opened while it is off. It is never set below the floor.",
             "humidity": "Relative humidity in the room – used for the airing advice."
           }
         }

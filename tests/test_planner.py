@@ -8,6 +8,7 @@ from custom_components.varmemodel.planner import (
     PlanHour,
     PlanRoom,
     SourceModel,
+    bias_step,
     compare_even,
     make_air_plan,
     make_plan,
@@ -1028,7 +1029,38 @@ def test_no_heat_when_only_a_small_open_loop_could_take_it() -> None:
     assert _closed_floor_case(20.4, shares=False).hours[0]["heat_kw"] > 0  # samme situation uden kredsviden: varmer som før
 
 
-def test_heats_for_a_real_need_even_with_closed_floors() -> None:
-    """Er et rum under sit krav (badet under gulvet), er det et reelt behov: timen bruges, selv om kun dens kreds er åben."""
+def test_single_room_under_does_not_start_the_heat_pump() -> None:
+    """0.61.0 (brugeren 2/12-2026: »bedre at acceptere, hvis et enkelt rum er under, og af økonomihensyn lukke for
+    varmeproduktion«): badet under gulvet starter ikke varmepumpen, når kun dets kreds er åben – planen siger, at det
+    accepteres. Åbner en stor kreds (stuen under lukketemperaturen), varmes der igen."""
     p = _closed_floor_case(19.8)
+    assert p.hours[0]["heat_kw"] == 0 and p.hours[0].get("lukket")
+    assert "Bad går under gulvet imens" in p.reason
+    m = SourceModel(heat_loss_w_k=76, gains_w=0, p_max=3.2, p_min=2.65, emission_kw_k=0.3, flow_c0=35.3, flow_slope=-0.12)
+    hs = hours(14, t_out=lambda i: 5.0, blocked=lambda i: 1 <= i <= 9)
+    mk = lambda n, t, sh, tc: PlanRoom(name=n, t_now=t, t_min=20.0, heat_now=0.03, heat_delayed=0.02, cool_per_hk=0.006,  # noqa: E731
+                                       margin=0.2, share=sh, t_close=tc)
+    p = make_plan(hs, m, [mk("Stue", 20.3, 0.45, 21.0), mk("Gang", 21.4, 0.40, 21.0), mk("Bad", 19.8, 0.15, None)], 20.0, flow_margin=0.0)
     assert p.hours[0]["heat_kw"] > 0 and not p.hours[0].get("lukket")
+
+
+def test_room_bias_is_a_capped_moving_average() -> None:
+    """0.61.0: rummets skævhed (målt − ventet over 6 timer) som glidende snit, én time ad gangen; én stor afvigelse (fx en
+    udluftning) trækker højst 0,6 K."""
+    b = 0.0
+    for _ in range(40):
+        b = bias_step(b, 0.27)
+    assert 0.25 <= b <= 0.27
+    assert bias_step(0.0, 3.0) == 0.06 and bias_step(0.0, -3.0) == -0.06
+
+
+def test_room_bias_warms_the_forecast_and_fades_out() -> None:
+    """Skævheden lægges til forudsigelsen og aftager over 24 timer: rummet bliver 0,27 K varmere over de første 6 timer
+    (næsten hele rettelsen), og efter 24 timer lægges der intet mere til."""
+    hs = hours(30, t_out=lambda i: 5.0)
+    base = PlanRoom(name="Køkken", t_now=21.0, t_min=20.0, heat_now=0.03, heat_delayed=0.02, cool_per_hk=0.0)
+    biased = PlanRoom(name="Køkken", t_now=21.0, t_min=20.0, heat_now=0.03, heat_delayed=0.02, cool_per_hk=0.0, bias_per_h=0.27 / 6)
+    a, b = simulate_rooms([base], hs, [0.0] * 30)["Køkken"], simulate_rooms([biased], hs, [0.0] * 30)["Køkken"]
+    assert 0.24 <= round(b[5] - a[5], 2) <= 0.27
+    assert b[23] - a[23] == b[29] - a[29]  # aftaget til 0 efter 24 timer
+    assert 0.5 <= round(b[29] - a[29], 2) <= 0.6  # i alt ca. halvdelen af 24 timers fuld rettelse

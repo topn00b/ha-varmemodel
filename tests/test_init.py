@@ -461,6 +461,12 @@ async def test_replan_uses_measured_heat(ha: HomeAssistant) -> None:
     k = c.rooms_check["Stue"]
     assert k["grundlag"] == "målt varme" and k["ventet_med_plan"] == 20.0 and k["ventet"] > 20.2
     assert k["status"] in ("ramt", "over", "under") and k["målt"] == 20.5
+    # Skævheden (0.61.0): målt − ventet går med 10 % ind i rummets glidende snit, én gang i timen – og bruges i næste plan
+    b = c.air["bias"]["Stue"]
+    assert b["n"] == 1 and b["h"] == h0 and b["b"] == round(0.1 * (20.5 - k["ventet"]), 3)
+    await c.async_replan()
+    assert c.air["bias"]["Stue"]["n"] == 1  # samme time: ingen ny opdatering
+    assert c.rooms_check["Stue"].get("skævhed") == round(b["b"], 2) or abs(b["b"]) < 0.005
 
 
 async def test_check_air_room_with_measured_electricity(ha: HomeAssistant) -> None:
@@ -2324,19 +2330,19 @@ async def test_take_over_helpers_thermostats_and_circulation(ha: HomeAssistant, 
     fa = next(n for n in floors if ha.states.get(n).state == "20.0")
     await ha.services.async_call("number", "set_value", {"entity_id": fa, "value": 20.5}, blocking=True)
     assert c.room_floor(ra) == 20.5
-    # termostaterne: Varmemodel styrer dem – varmepumpen varmer: gulv + bånd 1 + jeg fryser 1
+    # termostaterne: Varmemodel styrer dem – varmepumpen varmer: gulv + bånd 1 + 0,5 (0.61.0) + jeg fryser 1
     calls: list = []
     ha.services.async_register("climate", "set_temperature", lambda call: calls.append((call.data["entity_id"], call.data["temperature"])))
     sw = next(n for n in names if n.endswith("_controls_the_thermostats"))
     await ha.services.async_call("switch", "turn_on", {"entity_id": sw}, blocking=True)
     await ha.async_block_till_done(wait_background_tasks=True)
-    assert sorted(calls) == [("climate.a", 22.5)]  # B står allerede på 19 + 1 + 1 = 21
+    assert sorted(calls) == [("climate.a", 23.0), ("climate.b", 21.5)]  # B stod på 19 + 1 + 1 = 21 (før 0.61.0)
     # ferie: gulvene 5 °C lavere
     calls.clear()
     vac = next(n for n in names if n.endswith("_vacation"))
     await ha.services.async_call("switch", "turn_on", {"entity_id": vac}, blocking=True)
     await ha.async_block_till_done(wait_background_tasks=True)
-    assert sorted(calls) == [("climate.a", 17.5), ("climate.b", 16.0)] and c.room_floor(rb) == 14.0
+    assert sorted(calls) == [("climate.a", 18.0), ("climate.b", 16.5)] and c.room_floor(rb) == 14.0
     await ha.services.async_call("switch", "turn_off", {"entity_id": vac}, blocking=True)
     await ha.async_block_till_done(wait_background_tasks=True)
     # varmepumpen slukker: termostaterne åbnes (gulv + 5), så gulvkredsen kan cirkulere
@@ -2348,7 +2354,8 @@ async def test_take_over_helpers_thermostats_and_circulation(ha: HomeAssistant, 
     await c._house_tick()
     await ha.async_block_till_done(wait_background_tasks=True)
     assert sorted(calls) == [("climate.a", 25.5), ("climate.b", 24.0)]
-    # gulvet giver ikke mere (ind − retur under 0,3 i 20 min., slukket i over 30 min.): cirkulationen er slut – lukket
+    # gulvet giver ikke mere (ind − retur under 0,3 i 20 min., slukket i over 30 min.): cirkulationen er slut – pumpen stopper,
+    # men termostaterne bliver stående (0.61.0: aldrig under gulvet; før gik de til termostatens laveste)
     for eid, v in (("climate.a", 25.5), ("climate.b", 24.0)):
         ha.states.async_set(eid, "heat", {"temperature": v, "min_temp": 15.0, "max_temp": 30.0, "target_temp_step": 0.5})
     ha.states.async_set("sensor.ind", "25.1", {"state_class": "measurement"})
@@ -2361,7 +2368,7 @@ async def test_take_over_helpers_thermostats_and_circulation(ha: HomeAssistant, 
     await c._house_tick()
     await ha.async_block_till_done(wait_background_tasks=True)
     assert c.circulation(next(iter(c.sources.values())))["stopped"]
-    assert sorted(calls) == [("climate.a", 15.0), ("climate.b", 15.0)]
+    assert calls == []
     stopped = next(x for x in ha.states.async_all("binary_sensor") if x.entity_id.endswith("circulation_stopped"))
     c._notify()
     await ha.async_block_till_done()

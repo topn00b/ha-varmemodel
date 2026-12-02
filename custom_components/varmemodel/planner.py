@@ -76,6 +76,9 @@ class PlanRoom:
     # husets fælles vindfaktor (``loss``) for rummet – rummet har sin egen
     wind_k: float = 0.0
     wind_mean: float = 0.0
+    # Rummets skævhed (0.61.0): målt − ventet over 6 timer som glidende snit (K pr. time). Lægges til forudsigelsen og
+    # aftager lineært over BIAS_FADE_H timer – modellen rettes, hvor den rammer skævt, men planen bygger ikke langt frem på det
+    bias_per_h: float = 0.0
 
 
 @dataclass
@@ -258,6 +261,9 @@ def blocks_of(hours: list[PlanHour]) -> list[tuple[int, int]]:
     return out
 
 
+BIAS_FADE_H = 24  # rummets skævhed aftager lineært til 0 over så mange timer af forudsigelsen (0.61.0)
+BIAS_W = 0.1  # rummets skævhed: den nyeste times vægt i det glidende snit (opdateres én gang i timen)
+BIAS_CAP = 0.6  # K over 6 timer: én time trækker højst så meget (fx en udluftning eller en åben dør)
 NB_MAX_PULL = 0.5  # naboernes samlede træk pr. time (Σk) må højst være så stort – ellers skaleres det, så ét timeskridt er stabilt
 
 
@@ -281,6 +287,12 @@ def neighbour_pull(r: PlanRoom, t: float, i: int, start: dict[str, float]) -> fl
             tn = series[min(i, len(series)) - 1]
         pull += k * f * (tn - t)
     return pull
+
+
+def bias_step(b: float, dev: float, w: float = BIAS_W, cap: float = BIAS_CAP) -> float:
+    """Rummets skævhed (K over 6 timer, 0.61.0): glidende snit af målt − ventet, hvor »ventet« er rummodellen uden
+    rettelsen, regnet med den varme, kilden faktisk gav. Én afvigelse tæller højst ``cap``."""
+    return round((1 - w) * b + w * max(-cap, min(cap, dev)), 3)
 
 
 def simulate_rooms(rooms: list[PlanRoom], hours: list[PlanHour], q: list[float], past_q: list[float] | None = None) -> dict[str, list[float]]:
@@ -311,6 +323,7 @@ def simulate_rooms(rooms: list[PlanRoom], hours: list[PlanHour], q: list[float],
             t = (t + r.heat_now * qe + r.heat_delayed * q_delay + ck * (h.t_out - t) + r.free_per_h
                  + r.sun_per_h * (h.sun if h.sun is not None else r.sun_mean)
                  + (r.run_per_h * min(1.0, max(qe, 0.0) / AIR_RUN_KWH) if r.run_per_h else 0.0)
+                 + (r.bias_per_h * max(0.0, 1 - i / BIAS_FADE_H) if r.bias_per_h else 0.0)
                  + neighbour_pull(r, t, i, start))
             given[r.name].append(qe)
             temps[r.name] = t
@@ -336,7 +349,7 @@ def estimate_room(r: PlanRoom, t0: float, ts0: float, end: float, q5: dict[int, 
         h = f * step / 3600
         run = min(1.0, q / (AIR_RUN_KWH * f * step / 3600)) if r.run_per_h and f > 0 else 0.0
         t = (t + r.heat_now * q + r.heat_delayed * qd
-             + (r.cool_per_hk * (out5.get(b, t_out) - t) + r.free_per_h + r.sun_per_h * r.sun_mean + r.run_per_h * run
+             + (r.cool_per_hk * (out5.get(b, t_out) - t) + r.free_per_h + r.bias_per_h + r.sun_per_h * r.sun_mean + r.run_per_h * run
                 + sum(nb[0] * (nb[1] - t) for nb in r.neighbours)) * h)
         ts = nxt
     return t
@@ -602,8 +615,10 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
     # Gulvene tager kun varme gennem åbne kredse (0.60.0 – brugeren 2/12-2026: »at køre varmepumpen for et rum som allerede er
     # over måltemp virker som fråds«). Står rummene med telestat ved deres lukketemperatur (gulv + bånd), kan kun de altid
     # åbne kredse tage varme. Kan de åbne kredse ikke tage varmepumpens laveste effekt, kører den i korte ture med højt
-    # fremløb (2/12: kun badet åbent, 0,2 kW i gulvet, 38–40 °C og ture på 10–20 min). Sådan en time får kun varme, når et
-    # rum er under sit krav – et reelt behov. Uden målte andele og telestater gælder det ikke (ingen viden om kredsene).
+    # fremløb (2/12: kun badet åbent, 0,2 kW i gulvet, 38–40 °C og ture på 10–20 min). Sådan en time får ingen varme – heller
+    # ikke for et enkelt rum under sit krav (0.61.0, brugeren 2/12: »bedre at acceptere, hvis et enkelt rum er under, og af
+    # økonomihensyn lukke for varmeproduktionen«). Varmen kommer, når flere kredse åbner. Uden målte andele og telestater
+    # gælder det ikke (ingen viden om kredsene).
     sh = [r for r in rooms if r.share]
     s_all = sum(r.share or 0.0 for r in sh)
     s_tele = sum(r.share or 0.0 for r in sh if r.t_close is not None)
@@ -621,13 +636,13 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
         return min(1.0, (s_all - s_tele + min(s_tele, 3.0 * open_t)) / s_all)
 
     def floors(sim: dict[str, list[float]]) -> list[bool]:
-        """Pr. time: kan gulvene tage varmepumpens laveste effekt – eller er et rum under sit krav ved timens start?"""
+        """Pr. time: kan gulvene tage varmepumpens laveste effekt ved timens start?"""
         if not gated:
             return [True] * n
         out = []
         for i in range(n):
             st = starts(sim, i)
-            out.append(taking(st) * pcap[i] >= model.p_min - 1e-9 or any(st[r.name] < limit(r, i) + _mg(r, i) for r in rooms))
+            out.append(taking(st) * pcap[i] >= model.p_min - 1e-9)
         return out
 
     def reaches(r: PlanRoom, sim: dict[str, list[float]], j: int) -> bool:
@@ -852,8 +867,12 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
         while last_shut + 1 < n and not shut[last_shut + 1] and fr[last_shut + 1] > 0:
             last_shut += 1
         clk = lambda ts: lab(ts).split("kl. ")[-1]  # noqa: E731
+        # Et rum under gulvet imens accepteres (0.61.0): varmepumpen kører ikke for få åbne kredse
+        under = [r.name for r in rooms if any(plan.rooms[r.name][j] < r.t_min - 1e-9 for j in range(first_shut, last_shut + 1))]
         notes.append(f"venter {lab(hours[first_shut].ts)}–{clk(hours[last_shut].ts + 3600)}: rummene står ved telestaternes "
-                     f"lukketemperatur, og de åbne kredse kan ikke tage varmepumpens laveste effekt ({model.p_min:.2f} kW)")
+                     f"lukketemperatur, og de åbne kredse kan ikke tage varmepumpens laveste effekt ({model.p_min:.2f} kW)"
+                     + (f"; {', '.join(under)} går under gulvet imens – det accepteres, så varmepumpen ikke kører for få kredse"
+                        if under else ""))
     if closed_kwh >= 0.5:
         notes.append(f"{closed_kwh:.1f} kWh varme ikke lagt i timer, hvor gulvene ikke kan tage den")
     if plan.trimmed_kwh >= 0.5:

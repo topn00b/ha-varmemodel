@@ -47,14 +47,17 @@ def test_circulation_ends_when_the_floor_gives_no_more() -> None:
 
 
 def test_thermostat_targets() -> None:
+    """0.61.0: mens varmepumpen varmer, står termostaten 0,5 °C over gulv + bånd (planens loft), så kredsene er åbne; slukket
+    åbnes den; den står aldrig under gulvet – heller ikke, når cirkulationen er slut (før: termostatens laveste)."""
     args = dict(band=1.0, boost=0.0, open_k=5.0, t_min=15.0, t_max=30.0, step=0.5)
-    assert thermostat_target(20.0, True, False, True, **args) == 21.0
-    assert thermostat_target(20.0, True, False, True, **{**args, "boost": 1.0}) == 22.0
-    assert thermostat_target(20.0, False, False, True, **args) == 25.0
-    assert thermostat_target(20.0, False, True, True, **args) == 15.0
-    assert thermostat_target(20.0, True, False, False, **args) == 20.0  # uden for fyringssæsonen: gulvet
-    assert thermostat_target(27.0, False, False, True, **args) == 30.0
-    assert thermostat_target(19.3, True, False, True, **args) == 20.5
+    assert thermostat_target(20.0, True, True, **args) == 21.5
+    assert thermostat_target(20.0, True, True, **{**args, "boost": 1.0}) == 22.5
+    assert thermostat_target(20.0, False, True, **args) == 25.0
+    assert thermostat_target(20.0, True, False, **args) == 20.0  # uden for fyringssæsonen: gulvet
+    assert thermostat_target(27.0, False, True, **args) == 30.0
+    assert thermostat_target(19.3, True, True, **args) == 21.0  # 20,8 rundes op til termostatens trin – aldrig ned
+    assert thermostat_target(19.3, False, True, **{**args, "open_k": 0.0}) == 19.5  # aldrig under gulvet
+    assert thermostat_target(20.0, True, True, **{**args, "margin": 0.0}) == 21.0
 
 
 def test_pump_wanted_follows_compressor_runon_and_circulation():

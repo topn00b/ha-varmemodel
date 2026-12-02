@@ -3,9 +3,11 @@
 Før lå det som automationer i Home Assistant. Nu bor det i Varmemodel, så en installation kun skal pege på enheder og
 følere: rummenes termostater (climate), fordelerens fremløb og retur og varmepumpens tænd/sluk.
 
-- **Termostaterne følger Varmemodel:** mens varmepumpen varmer, står hvert rums termostat på gulv + båndet (+ »jeg
-  fryser«), så kredsene er åbne, og fremløbet styrer. Er varmepumpen slukket, åbnes de (gulv + »åbnes med«), så
-  gulvkredsens pumpe kan cirkulere vandet. Når cirkulationen ikke giver mere, lukkes de (termostatens laveste).
+- **Termostaterne følger Varmemodel:** mens varmepumpen varmer, står hvert rums termostat på gulv + båndet + 0,5 °C
+  (+ »jeg fryser«), så kredsene er åbne, og fremløbet styrer – planen stopper selv ved gulv + bånd, og telestaten er kun
+  sikkerheden (0.61.0). Er varmepumpen slukket, åbnes de (gulv + »åbnes med«), så gulvkredsens pumpe kan cirkulere vandet.
+  En termostat står aldrig under gulvet (0.61.0: før lukkedes de på termostatens laveste, når cirkulationen var slut –
+  formålsløst, nu hvor Varmemodel styrer pumpen).
 - **Cirkulation efter stop:** varmepumpen slukket i mindst 30 min., og fordelerens ind − retur under grænsen i et stykke
   tid (gulvet giver ikke mere) – eller den længste tid er gået: så er cirkulationen slut.
 - **Gulvkredsens pumpe (0.57.0, valgfri kontakt):** kører, mens varmepumpens egen pumpe eller kompressoren kører og 10 min.
@@ -19,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 from typing import Any
 
@@ -49,6 +52,7 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 
 CIRC_MIN_OFF_S = 1800  # cirkulationen dømmes tidligst så længe efter, varmepumpen slukkede
+THERMO_MARGIN_K = 0.5  # termostaten står så meget over gulv + bånd, mens varmepumpen varmer: planens loft er gulv + bånd (0.61.0)
 
 
 def _num(v: Any) -> float | None:
@@ -131,20 +135,18 @@ def pump_wanted(comp: str | None, comp_since: float | None, source_on: bool | No
     return False, "ingen varme at fordele"
 
 
-def thermostat_target(floor: float, on: bool, stopped: bool, heating: bool, band: float, boost: float, open_k: float,
-                      t_min: float, t_max: float, step: float) -> float:
-    """Termostatens mål: varmepumpen varmer → gulv + bånd (+ »jeg fryser«); slukket og cirkulationen slut → termostatens
-    laveste; slukket ellers → gulv + »åbnes med«; uden for fyringssæsonen → gulvet. Rundet til termostatens trin og holdt
-    inden for dens grænser (højst 30 °C)."""
+def thermostat_target(floor: float, on: bool, heating: bool, band: float, boost: float, open_k: float,
+                      t_min: float, t_max: float, step: float, margin: float = THERMO_MARGIN_K) -> float:
+    """Termostatens mål: varmepumpen varmer → gulv + bånd + ``margin`` (+ »jeg fryser«); slukket → gulv + »åbnes med«;
+    uden for fyringssæsonen → gulvet. Aldrig under gulvet (0.61.0). Rundet op til termostatens trin og holdt inden for
+    dens grænser (højst 30 °C)."""
     if not heating:
         v = floor
     elif on:
-        v = floor + band + boost
-    elif stopped:
-        v = t_min
+        v = floor + band + margin + boost
     else:
-        v = floor + open_k
-    v = round(v / step) * step if step > 0 else v
+        v = floor + max(open_k, 0.0)
+    v = math.ceil(v / step - 1e-9) * step if step > 0 else v
     return max(t_min, min(t_max, 30.0, v))
 
 
@@ -222,7 +224,7 @@ class HouseControl:
                               self.setting("circulation_stop_min") * 60, self.setting("circulation_max_h") * 3600, now)
         self.air[f"circ:{s.sid}"] = st
         if st.get("stopped") and not before:
-            _LOGGER.info("%s: cirkulationen efter stoppet er slut (%s) – termostaterne lukkes", s.name,
+            _LOGGER.info("%s: cirkulationen efter stoppet er slut (%s) – gulvkredsens pumpe stopper", s.name,
                          "gulvet giver ikke mere" if st.get("why") == "dt" else "længste tid nået")
 
     # ---- termostaterne
@@ -233,7 +235,6 @@ class HouseControl:
         """Hvert rums termostat: målet nu, og hvad den står på."""
         out = []
         on = self.source_on(s)
-        stopped = bool(self.circulation(s).get("stopped"))
         heating = self.heating_season()
         band = self.setting(CONF_COMFORT_OFFSET)
         boost = self.setting("boost_delta") if self.flag(IM_COLD) else 0.0
@@ -247,7 +248,7 @@ class HouseControl:
             at = st.attributes
             t_min, t_max = _num(at.get("min_temp")) or 5.0, _num(at.get("max_temp")) or 35.0
             stp = _num(at.get("target_temp_step")) or 0.5
-            tgt = thermostat_target(floor, bool(on), stopped, heating, band, boost, open_k, t_min, t_max, stp)
+            tgt = thermostat_target(floor, bool(on), heating, band, boost, open_k, t_min, t_max, stp)
             out.append({"rum": r["name"], "e": r["thermostat"], "mål": tgt, "står": _num(at.get("temperature")), "gulv": floor})
         return out
 
