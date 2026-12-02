@@ -108,13 +108,15 @@ def circulation_step(st: dict[str, Any], on: bool | None, dt: float | None, stop
 
 def pump_wanted(comp: str | None, comp_since: float | None, source_on: bool | None, circ: dict[str, Any] | None,
                 circ_on: bool, now: float, run_on_s: float = LOOP_PUMP_RUN_ON_S, hp_pump: str | None = None,
-                hp_flow: float | None = None) -> tuple[bool, str]:
+                hp_flow: float | None = None, loop_on: bool = False) -> tuple[bool, str]:
     """Skal gulvkredsens pumpe køre? Giver (kør, hvorfor). Kompressoren kører → ja; stoppet for under ``run_on_s`` → ja
     (restvarmen); varmepumpen slukket og cirkulationen efter stoppet ikke slut → ja; ukendt kompressor → ja (den sikre
     side); ellers nej. Kører varmepumpens egen cirkulationspumpe (``hp_pump`` = "on"), kører gulvkredsens pumpe også –
     så de to pumper i serie aldrig presser mod hinanden (0.57.2). Det samme, når varmepumpen har flow (``hp_flow`` over
-    LOOP_PUMP_FLOW_MIN) – det følger den faktiske pumpe bedre end dens status (0.57.3)."""
-    if hp_flow is not None and hp_flow > LOOP_PUMP_FLOW_MIN:
+    LOOP_PUMP_FLOW_MIN) – det følger den faktiske pumpe bedre end dens status (0.57.3). Men kun, mens gulvkredsens pumpe
+    står (``loop_on`` falsk): med bypassen åben trækker den selv vand gennem varmepumpen, og det flow må ikke holde den
+    tændt (0.59.3)."""
+    if hp_flow is not None and hp_flow > LOOP_PUMP_FLOW_MIN and not loop_on:
         return True, "flow i varmepumpen"
     if hp_pump == "on":
         return True, "varmepumpens pumpe kører"
@@ -307,10 +309,10 @@ class HouseControl:
         since = cst.last_changed.timestamp() if cst is not None else None
         circ_on = bool(self.settings.get(f"{s.sid}.{CIRC_SWITCH}", True)) and bool(s.eid(CONF_LOOP_SUPPLY) and s.eid(CONF_LOOP_RETURN))
         hps = self.hass.states.get(s.eid(CONF_PUMP_RUNNING) or "")
-        want, why = pump_wanted(comp, since, self.source_on(s), self.circulation(s), circ_on, now,
-                                hp_pump=hps.state if hps is not None else None, hp_flow=self.hp_flow(s))
         st = self.hass.states.get(sw)
         cur = st.state if st is not None else None
+        want, why = pump_wanted(comp, since, self.source_on(s), self.circulation(s), circ_on, now,
+                                hp_pump=hps.state if hps is not None else None, hp_flow=self.hp_flow(s), loop_on=cur == "on")
         ctl = bool(self.settings.get(f"{s.sid}.{HYDRO_SWITCH}"))
         prev = self.pump_state(s)
         rec = {"ønsket": want, "hvorfor": why, "står": cur, "styrer": ctl, "skrevet": prev.get("skrevet")}

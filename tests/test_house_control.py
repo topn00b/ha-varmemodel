@@ -71,6 +71,9 @@ def test_pump_wanted_follows_compressor_runon_and_circulation():
     # ukendt kompressor: den sikre side
     assert pump_wanted("unavailable", None, None, None, True, now) == (True, "kompressor ukendt")
     assert pump_wanted(None, None, None, None, True, now)[0] is True
+    # 0.59.3: bypassen åben – gulvkredsens pumpe trækker selv 6,5 L/min gennem varmepumpen; det holder den ikke tændt
+    assert pump_wanted("off", now - 900, True, {}, True, now, hp_pump="off", hp_flow=6.6, loop_on=True)[0] is False
+    assert pump_wanted("off", now - 900, True, {}, True, now, hp_pump="off", hp_flow=6.6, loop_on=False) == (True, "flow i varmepumpen")
 
 
 def test_pump_wanted_runs_with_heat_pump_circulation_pump():
