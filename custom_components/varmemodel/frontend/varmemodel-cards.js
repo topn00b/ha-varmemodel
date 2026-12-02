@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.58.1';
+  const VERSION = '0.59.0';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -1453,9 +1453,9 @@
       p.vdag = [fmt(num(ca.kwh_varme)), ct]; p.edag = [fmt(num(ca.kwh_el)), ct];
       p.copd = [fmt(sv(h, ct), 2), ct];
       p.igaar = `i dag u. varmt vand ${fmt(num(ca.cop_uden_varmt_vand), 2)} · stabil drift ${fmt(num(ca.cop_stabil_drift), 2)}`;
-      // 0.58.0: samme el og minutter uden varmt vand – COP efter varmepumpens egne følere og efter fordeleren (varmemåleren)
-      const cc = ca.cop_sammenligning || {}, cd = cc.i_dag || cc.i_går;
-      p.cmp = cd ? `${cc.i_dag ? 'i dag' : 'i går'} u. VV: LG ${fmt(num(cd.lg_cop), 2)} · ${cd.minutter_varmemåler > cd.minutter_fordeler_følere ? 'måler' : 'fordeler'} ${fmt(num(cd.fordeler_cop), 2)}` : null;
+      // 0.59.0: tre COP'er uden varmt vand – varmepumpens egne følere, varmecentralens rørfølere og energimåleren
+      const cc = ca.cop_sammenligning || {}, cd = cc.i_dag || cc.i_går, cv = (k) => fmt(num(((cd || {})[k] || {}).cop), 2);
+      p.cmp = cd ? `${cc.i_dag ? 'i dag' : 'i går'} u. VV · LG ${cv('lg')} · central ${cv('central')} · måler ${cv('måler')}` : null;
       // Dagens driftstal: starter og korte kørsler slider på kompressoren – korte kørsler fremhæves
       const dr = ca.drift;
       if (dr) {

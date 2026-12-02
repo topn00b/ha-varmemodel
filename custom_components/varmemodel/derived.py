@@ -36,9 +36,9 @@ from .const import (
     CONF_FLOW,
     CONF_ELECTRICITY,
     CONF_FLOW_RATE,
-    CONF_LOOP_RETURN,
-    CONF_LOOP_SUPPLY,
     CONF_OUTDOOR,
+    CONF_PIPE_HP_IN,
+    CONF_PIPE_HP_OUT,
     CONF_PUMP_RUNNING,
     CONF_RETURN,
     CONF_WEATHER,
@@ -122,75 +122,83 @@ class Derived:
         st["t"], st["kw"] = now, kw
         self.cop_compare_tick(s, now)
 
-    # ------------------------------------------------------------------ to COP'er side om side (0.58.0)
-    def manifold_kw_now(self, s: SourceState) -> tuple[float | None, str | None]:
-        """Varmen målt ved fordeleren (kW varme) og hvor den kommer fra: varmemålerens effekt, når dens måling er frisk – ellers
-        varmepumpens flow × (fordelerens fremløb − retur), hvilket kun passer, når alt vandet går gennem gulvkredsen (lukket
-        T-stykke mod bufferen). (None, None) uden følere."""
-        m = self.loop_meter(s)  # type: ignore[attr-defined]
-        if m and not m.get("gammel") and m.get("kw") is not None:
-            return float(m["kw"]), "varmemåler"
-        fe, sup, ret = s.eid(CONF_FLOW_RATE), s.eid(CONF_LOOP_SUPPLY), s.eid(CONF_LOOP_RETURN)
-        if not (fe and sup and ret):
-            return None, None
+    # ------------------------------------------------------------------ tre COP'er side om side (0.58.0, 0.59.0)
+    def _lpm(self, s: SourceState) -> float | None:
+        fe = s.eid(CONF_FLOW_RATE)
+        if not fe:
+            return None
         st = self.hass.states.get(fe)
-        lpm = flow_lpm(self._state_num(fe), st.attributes.get("unit_of_measurement") if st else None)
-        ts, tr = self._state_num(sup), self._state_num(ret)
-        if lpm is None or ts is None or tr is None:
-            return None, None
+        return flow_lpm(self._state_num(fe), st.attributes.get("unit_of_measurement") if st else None)
+
+    def central_kw_now(self, s: SourceState) -> float | None:
+        """Varmen af varmecentralens rørfølere ved varmepumpen (kW varme): varmepumpens flow × (rør ud − rør ind). Gælder,
+        uanset om bypassen ved bufferen er åben – det er det vand, der går gennem varmepumpen. None uden rørfølere."""
+        po, pi = s.eid(CONF_PIPE_HP_OUT), s.eid(CONF_PIPE_HP_IN)
+        lpm = self._lpm(s)
+        if not (po and pi) or lpm is None:
+            return None
+        to, ti = self._state_num(po), self._state_num(pi)
+        if to is None or ti is None:
+            return None
         if lpm < HEAT_FLOW_MIN_LPM:
-            return 0.0, "fordeler"
-        return round(lpm / 60.0 * WATER_KJ_PER_L_K * (ts - tr), 3), "fordeler"
+            return 0.0
+        return round(lpm / 60.0 * WATER_KJ_PER_L_K * (to - ti), 3)
+
+    def meter_kw_now(self, s: SourceState) -> float | None:
+        """Gulvkredsens energimåler (kW varme), kun når dens måling er frisk (et nyt telegram, ikke et genstartstal)."""
+        m = self.loop_meter(s)  # type: ignore[attr-defined]
+        return float(m["kw"]) if m and not m.get("gammel") and m.get("kw") is not None else None
+
+    COP_KINDS = ("lg", "central", "måler")
 
     def cop_compare_tick(self, s: SourceState, now: float | None = None) -> None:
-        """Samme el, samme minutter, to slags varme: varmepumpens egne følere (flow × ud − ind) og fordeleren (varmemåleren eller
-        flow × fordelerens ΔT). Rumvarme alene – minutter med varmt vand tælles ikke. Døgnet nulstilles ved midnat; gårsdagen
-        gemmes."""
+        """Tre slags varme mod samme elmåler: varmepumpens egne følere, varmecentralens rørfølere og energimåleren. Hver COP
+        regnes over de minutter, dens varme var kendt (el for de samme minutter). Minutter med varmt vand tælles ikke. Døgnet
+        nulstilles ved midnat; gårsdagen gemmes."""
         now = time.time() if now is None else now
-        st = self.air.setdefault(f"copcmp:{s.sid}", {})
-        day = dt_util.as_local(dt_util.utc_from_timestamp(now)).date().isoformat()
+        st = self.air.setdefault(f"copcmp3:{s.sid}", {})
+        loc = dt_util.as_local(dt_util.utc_from_timestamp(now))
+        day = loc.date().isoformat()
         if st.get("day") != day:
-            if st.get("day") and float(st.get("e") or 0.0) > 0.2:
-                st["igår"] = {k: st.get(k) for k in ("day", "fra", "e", "q_lg", "q_fd", "min_måler", "min_fordeler")}
-            st.update({"day": day, "fra": dt_util.as_local(dt_util.utc_from_timestamp(now)).isoformat(timespec="minutes"),
-                       "e": 0.0, "q_lg": 0.0, "q_fd": 0.0, "min_måler": 0.0, "min_fordeler": 0.0})
+            if st.get("day"):
+                st["igår"] = {k: st.get(k) for k in ("day", "fra", *self.COP_KINDS)}
+            st.update({"day": day, "fra": loc.isoformat(timespec="minutes"), **{k: {"q": 0.0, "e": 0.0, "min": 0.0} for k in self.COP_KINDS}})
         el = self._state_num(s.eid(CONF_ELECTRICITY) or "")
         dhw = (de := s.eid(CONF_DHW)) is not None and (z := self.hass.states.get(de)) is not None and z.state == "on"
-        t0 = _num(st.get("t"))
+        t0, e0 = _num(st.get("t")), _num(st.get("el"))
         if t0 is not None and not st.get("vv"):
             dt = min(max(0.0, now - t0), HEAT_MAX_STEP_S)
-            k_lg, k_fd = _num(st.get("kw_lg")), _num(st.get("kw_fd"))
-            if k_lg is not None and k_fd is not None:
-                st["q_lg"] = round(float(st["q_lg"]) + k_lg * dt / 3600.0, 4)
-                st["q_fd"] = round(float(st["q_fd"]) + k_fd * dt / 3600.0, 4)
-                key = "min_måler" if st.get("kilde") == "varmemåler" else "min_fordeler"
-                st[key] = round(float(st[key]) + dt / 60.0, 1)
-                e0 = _num(st.get("el"))
-                if el is not None and e0 is not None and 0.0 <= el - e0 < 5.0:
-                    st["e"] = round(float(st["e"]) + (el - e0), 4)
-        k_fd, kilde = self.manifold_kw_now(s)
-        st.update({"t": now, "kw_lg": self.heat_kw_now(s), "kw_fd": k_fd, "kilde": kilde, "vv": dhw})
+            de_ = el - e0 if el is not None and e0 is not None and 0.0 <= el - e0 < 5.0 else None
+            for k in self.COP_KINDS:
+                kw = _num((st.get("kw") or {}).get(k))
+                if kw is None or de_ is None:
+                    continue
+                a = st[k]
+                a["q"] = round(float(a["q"]) + kw * dt / 3600.0, 4)
+                a["e"] = round(float(a["e"]) + de_, 4)
+                a["min"] = round(float(a["min"]) + dt / 60.0, 1)
+        st.update({"t": now, "vv": dhw, "kw": {"lg": self.heat_kw_now(s), "central": self.central_kw_now(s), "måler": self.meter_kw_now(s)}})
         if el is not None:
             st["el"] = el
 
     def cop_compare(self, s: SourceState) -> dict[str, Any] | None:
-        """Sammenligningen til visning: i dag og i går, hver med kWh el og begge COP'er."""
-        st = self.air.get(f"copcmp:{s.sid}") or {}
-
-        def one(d: dict[str, Any] | None) -> dict[str, Any] | None:
-            if not d or float(d.get("e") or 0.0) < 0.2:
-                return None
-            e = float(d["e"])
-            return {"dato": d.get("day"), "fra": d.get("fra"), "kwh_el": round(e, 2),
-                    "lg_kwh_varme": round(float(d.get("q_lg") or 0.0), 2), "lg_cop": round(float(d.get("q_lg") or 0.0) / e, 2),
-                    "fordeler_kwh_varme": round(float(d.get("q_fd") or 0.0), 2),
-                    "fordeler_cop": round(float(d.get("q_fd") or 0.0) / e, 2),
-                    "minutter_varmemåler": round(float(d.get("min_måler") or 0.0)),
-                    "minutter_fordeler_følere": round(float(d.get("min_fordeler") or 0.0))}
-
+        """Til visning: i dag og i går – for hver slags varme kWh varme, kWh el, minutter og COP."""
+        st = self.air.get(f"copcmp3:{s.sid}") or {}
         if s.kind != SOURCE_HYDRONIC or not st:
             return None
-        return {"i_dag": one(st), "i_går": one(st.get("igår")), "kilde_nu": st.get("kilde")}
+
+        def one(d: dict[str, Any] | None) -> dict[str, Any] | None:
+            if not d:
+                return None
+            out: dict[str, Any] = {"dato": d.get("day"), "fra": d.get("fra")}
+            for k in self.COP_KINDS:
+                a = d.get(k) or {}
+                e = float(a.get("e") or 0.0)
+                out[k] = {"kwh_varme": round(float(a.get("q") or 0.0), 2), "kwh_el": round(e, 2), "minutter": round(float(a.get("min") or 0.0)),
+                          "cop": round(float(a.get("q") or 0.0) / e, 2) if e >= 0.2 else None}
+            return out if any(out[k]["cop"] is not None for k in self.COP_KINDS) else None
+
+        return {"i_dag": one(st), "i_går": one(st.get("igår")), "nu_kw": st.get("kw")}
 
     def heat_flow_state(self, s: SourceState) -> dict[str, Any]:
         st = self.air.get(f"heatflow:{s.sid}") or {}
