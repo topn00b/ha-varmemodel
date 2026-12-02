@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.61.0';
+  const VERSION = '0.61.1';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -1617,7 +1617,7 @@
           g += TX(492, bf ? 392 : 360, 'fremløb → retur', 'm') + TX(492, bf ? 410 : 378, 'eller baglæns træk', 'm');
         }
         if (p.pump) g += '<rect x="560" y="220" width="160" height="80" rx="40" class="comp"/>' + TX(640, 252, sc.pump_name || 'Pumpe', 'ttl') + P(640, 280, 136, p.pump, 28);
-        if (p.loopflow) g += p.pump ? P(640, 322, 176, p.loopflow, 26) : P(1015, 470, 150, p.loopflow, 26);
+        if (p.loopflow) g += p.pump ? P(640, 322, 224, p.loopflow, 26) : P(1015, 470, 150, p.loopflow, 26);
         if (bf) g += '<rect x="580" y="430" width="180" height="80" rx="8" class="comp"/>' + TX(670, 464, sc.buffer_name || 'Buffer', 'ttl') + TX(670, 486, 'i returen', 'm c');
         // lodret over returens følere (D/C), så ud og ind står over for hinanden
         if (p.a) g += SEN(380, 260, 'A') + TX(380, 188, 'VP ud', 'm c') + P(380, 214, 96, p.a);
@@ -2072,7 +2072,9 @@
           g += TX(bf ? 170 : 200, bf ? 632 : 440, 'fremløb ↔ retur', 'm');
         }
         if (p.pump) g += '<rect x="370" y="500" width="140" height="70" rx="35" class="comp"/>' + TX(450, 530, sc.pump_name || 'Pumpe', 'ttl') + P(440, 554, 112, p.pump, 24);
-        if (p.loopflow && p.pump) g += P(440, 590, 150, p.loopflow, 22);
+        // 0.61.1: gulvkredsens flow (»målt … L/min · … kW«, ca. 220 px tekst) til venstre for røret under pumpen – før 150 bred
+        // midt under pumpen, så teksten løb ind i pumpens ramme og ud over kortets kant
+        if (p.loopflow && p.pump) g += P(312, 600, 236, p.loopflow, 24);
         if (bf) g += '<rect x="10" y="520" width="140" height="80" rx="8" class="comp"/>' + TX(80, 556, sc.buffer_name || 'Buffer', 'ttl') + TX(80, 578, 'i returen', 'm c');
         // Følerne i samme søjler som varmepumpens ind (x 135) og ud (x 385); smalle, så de går fri af cirklerne på rørene
         if (p.a) g += SEN(440, 405, 'A') + TX(385, 381, 'VP ud', 'm c') + P(385, 405, 74, p.a);
