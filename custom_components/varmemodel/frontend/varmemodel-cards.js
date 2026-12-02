@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.57.3';
+  const VERSION = '0.58.0';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -1453,6 +1453,9 @@
       p.vdag = [fmt(num(ca.kwh_varme)), ct]; p.edag = [fmt(num(ca.kwh_el)), ct];
       p.copd = [fmt(sv(h, ct), 2), ct];
       p.igaar = `i dag u. varmt vand ${fmt(num(ca.cop_uden_varmt_vand), 2)} · stabil drift ${fmt(num(ca.cop_stabil_drift), 2)}`;
+      // 0.58.0: samme el og minutter uden varmt vand – COP efter varmepumpens egne følere og efter fordeleren (varmemåleren)
+      const cc = ca.cop_sammenligning || {}, cd = cc.i_dag || cc.i_går;
+      p.cmp = cd ? `${cc.i_dag ? 'i dag' : 'i går'} u. VV: LG ${fmt(num(cd.lg_cop), 2)} · ${cd.minutter_varmemåler > cd.minutter_fordeler_følere ? 'måler' : 'fordeler'} ${fmt(num(cd.fordeler_cop), 2)}` : null;
       // Dagens driftstal: starter og korte kørsler slider på kompressoren – korte kørsler fremhæves
       const dr = ca.drift;
       if (dr) {
@@ -1591,8 +1594,8 @@
               + TX(x + bw / 2, y + bh / 2 + 5, lbl, 'c') + '</g>';
           });
         }
-        g += BOX(580, 20, 300, 116, 'Energi i dag') + TX(636, 64, 'kWh varme', 'm c') + TX(730, 64, 'kWh el', 'm c') + TX(824, 64, 'COP', 'm c');
-        g += P(636, 88, 88, p.vdag, 28) + P(730, 88, 88, p.edag, 28) + P(824, 88, 80, p.copd, 28) + TX(730, 124, p.igaar, 'm c');
+        g += BOX(580, 20, 300, p.cmp ? 136 : 116, 'Energi i dag') + TX(636, 64, 'kWh varme', 'm c') + TX(730, 64, 'kWh el', 'm c') + TX(824, 64, 'COP', 'm c');
+        g += P(636, 88, 88, p.vdag, 28) + P(730, 88, 88, p.edag, 28) + P(824, 88, 80, p.copd, 28) + TX(730, 124, p.igaar, 'm c') + (p.cmp ? TX(730, 144, p.cmp, 'm c') : '');
         // kredsløb: fremløb øverst, retur nederst; buffer, kortslutning og pumpe efter opsætningen
         const bp = !!c.bypass, bf = !!c.buffer;
         g += PATH('M280 260 H928', 'hot', true) + PATH('M930 470 H284', 'cold', true);
@@ -2068,8 +2071,8 @@
         g += BOX(10, 780, 500, 120, `${sc.manifold_name || 'Manifold'} · gulvvarme`);
         g += P(95, 846, 160, p.dthus) + P(260, 846, 150, p.ab) + P(425, 846, 150, p.dc);
         if (p.ab || p.dc) g += TX(260, 886, p.balTxt, 'm c', D.bal ? ` style="fill:${GR};font-weight:700"` : '');
-        g += BOX(10, 915, 500, 110, 'Energi i dag') + TX(95, 952, 'kWh varme', 'm c') + TX(260, 952, 'kWh el', 'm c') + TX(425, 952, 'COP', 'm c');
-        g += P(95, 978, 140, p.vdag, 30) + P(260, 978, 120, p.edag, 30) + P(425, 978, 100, p.copd, 30) + TX(260, 1012, p.igaar, 'm c');
+        g += BOX(10, 915, 500, p.cmp ? 130 : 110, 'Energi i dag') + TX(95, 952, 'kWh varme', 'm c') + TX(260, 952, 'kWh el', 'm c') + TX(425, 952, 'COP', 'm c');
+        g += P(95, 978, 140, p.vdag, 30) + P(260, 978, 120, p.edag, 30) + P(425, 978, 100, p.copd, 30) + TX(260, 1012, p.igaar, 'm c') + (p.cmp ? TX(260, 1034, p.cmp, 'm c') : '');
         y = 1060;
       }
       const block = (s) => {

@@ -221,6 +221,8 @@ class CopTodaySensor(SourceEntity, SensorEntity):
             "stabil_cop_ifølge_model": d.get("expected_steady"), "stabil_mod_model_pct": d.get("steady_vs_model_pct"),
             "metode": "5-minutters portioner siden midnat; stabil drift = fra 10 min efter start/afrimning til afrimning, varmt vand eller stop",
             "opdateret": d.get("updated"),
+            # 0.58.0: samme el og samme minutter (uden varmt vand), to slags varme – varmepumpens egne følere og fordeleren
+            "cop_sammenligning": self.coordinator.cop_compare(self.src),
         }
 
 

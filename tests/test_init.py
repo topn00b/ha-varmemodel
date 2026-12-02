@@ -4363,3 +4363,43 @@ async def test_hot_water_electricity_counts_the_heat_pump_during_hot_water_and_t
     assert abs(c.dhw_energy(s)["heater"] - kw) < 1e-3
     await put("sensor.vp_el", "101.6")  # skriver tilstanden igen (rumvarme: tæller ikke)
     assert abs(val("hot_water_electricity") - (0.7 + kw)) < 1e-3
+
+
+async def test_two_cops_side_by_side_heat_pump_sensors_and_manifold(ha: HomeAssistant) -> None:
+    """0.58.0 (brugeren 2/12-2026: »Jeg vil gerne have de 2 tal sammenlignet med hinanden, så de kan stå hver for sig, sammen«):
+    samme el og minutter, varmen regnet af varmepumpens egne følere og ved fordeleren – varmemåleren, når den er frisk."""
+    for e, v in (("sensor.flow", "17.0"), ("sensor.frem", "24.0"), ("sensor.fd_ind", "34.0"), ("sensor.fd_ret", "29.0")):
+        ha.states.async_set(e, v, {"unit_of_measurement": "L/min" if e == "sensor.flow" else "°C"})
+    ha.states.async_set("binary_sensor.pumpe", "on")
+    ha.states.async_set("binary_sensor.vv", "off")
+    ha.states.async_set("sensor.el_tal", "100.0", {"unit_of_measurement": "kWh"})
+    c, s = await _lv_entry(ha, extra_source={"flow_rate": "sensor.flow", "pump_running": "binary_sensor.pumpe", "flow_temp": "sensor.frem",
+                                             "dhw": "binary_sensor.vv", "electricity_energy": "sensor.el_tal",
+                                             "loop_supply_temp": "sensor.fd_ind", "loop_return_temp": "sensor.fd_ret",
+                                             "loop_meter_flow": "sensor.m_flow", "loop_meter_power": "sensor.m_kw"})
+    ha.states.async_set("sensor.m_flow", "unavailable")  # måleren tavs: fordelerens følere
+    t = time.time()
+    c.air.pop(f"copcmp:{s.sid}", None)
+    c.cop_compare_tick(s, now=t)
+    # 5 min: 0,1 kWh el; LG 17 L/min × 2,5 K, fordeleren 17 L/min × 5 K
+    ha.states.async_set("sensor.el_tal", "100.1", {"unit_of_measurement": "kWh"})
+    c.cop_compare_tick(s, now=t + 300)
+    d = c.cop_compare(s)["i_dag"] if c.cop_compare(s) else None
+    assert d is None  # under 0,2 kWh el: intet tal endnu
+    ha.states.async_set("sensor.el_tal", "100.3", {"unit_of_measurement": "kWh"})
+    c.cop_compare_tick(s, now=t + 600)
+    d = c.cop_compare(s)["i_dag"]
+    lg, fd = 17 / 60 * 4.186 * 2.5 * 600 / 3600, 17 / 60 * 4.186 * 5.0 * 600 / 3600
+    assert abs(d["lg_kwh_varme"] - round(lg, 2)) < 0.011 and abs(d["fordeler_kwh_varme"] - round(fd, 2)) < 0.011
+    assert d["kwh_el"] == 0.3 and d["minutter_fordeler_følere"] == 10 and d["minutter_varmemåler"] == 0
+    # varmt vand: de minutter tæller ikke (hverken el eller varme)
+    ha.states.async_set("binary_sensor.vv", "on")
+    c.cop_compare_tick(s, now=t + 900)
+    ha.states.async_set("sensor.el_tal", "101.3", {"unit_of_measurement": "kWh"})
+    c.cop_compare_tick(s, now=t + 1200)
+    assert c.cop_compare(s)["i_dag"]["kwh_el"] == 0.3
+    # varmemåleren sender igen: dens effekt er fordelerens varme
+    ha.states.async_set("binary_sensor.vv", "off")
+    ha.states.async_set("sensor.m_flow", "1.02", {"unit_of_measurement": "m³/h"})
+    ha.states.async_set("sensor.m_kw", "6.0", {"unit_of_measurement": "kW"})
+    assert c.manifold_kw_now(s) == (6.0, "varmemåler")
