@@ -4402,3 +4402,12 @@ async def test_three_cops_side_by_side_heat_pump_central_and_meter(ha: HomeAssis
     # 0.58.1: et tal, der blot er sat igen ved en genstart, er ikke en ny måling
     c._started = time.time()  # noqa: SLF001
     assert c.meter_kw_now(s) is None
+    # 0.59.1: tiden for det sidste rigtige telegram huskes – efter en genstart står den, ikke genstartens tid
+    c._started = time.time() - 600  # noqa: SLF001
+    m = c.loop_meter(s)
+    assert not m["gammel"] and c.air[f"meter_t:{s.sid}"] == m["t"]
+    c.air[f"meter_t:{s.sid}"] = m["t"] - 7 * 3600
+    c._started = time.time()  # noqa: SLF001
+    m2 = c.loop_meter(s)
+    assert m2["gammel"] and m2["t"] == m["t"] - 7 * 3600
+    assert c.cop_compare(s)["måler_gammel"] is True and c.cop_compare(s)["måler_sidst"]

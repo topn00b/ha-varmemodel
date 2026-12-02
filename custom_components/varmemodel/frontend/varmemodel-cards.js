@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.59.0';
+  const VERSION = '0.59.1';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -1453,9 +1453,14 @@
       p.vdag = [fmt(num(ca.kwh_varme)), ct]; p.edag = [fmt(num(ca.kwh_el)), ct];
       p.copd = [fmt(sv(h, ct), 2), ct];
       p.igaar = `i dag u. varmt vand ${fmt(num(ca.cop_uden_varmt_vand), 2)} · stabil drift ${fmt(num(ca.cop_stabil_drift), 2)}`;
-      // 0.59.0: tre COP'er uden varmt vand – varmepumpens egne følere, varmecentralens rørfølere og energimåleren
-      const cc = ca.cop_sammenligning || {}, cd = cc.i_dag || cc.i_går, cv = (k) => fmt(num(((cd || {})[k] || {}).cop), 2);
-      p.cmp = cd ? `${cc.i_dag ? 'i dag' : 'i går'} u. VV · LG ${cv('lg')} · central ${cv('central')} · måler ${cv('måler')}` : null;
+      // 0.59.0/0.59.1: tre COP'er uden varmt vand – hver med sit navn; energimålerens tal står med »sidst kl.«, når det er gammelt
+      const cc = ca.cop_sammenligning || {}, cd = cc.i_dag || cc.i_går;
+      if (cd) {
+        const cv = (k) => num((cd[k] || {}).cop), old = cc['måler_gammel'] && cc['måler_sidst'];
+        p.cmpT = `COP uden varmt vand ${cc.i_dag ? 'i dag' : 'i går'}`;
+        p.cmp = [['LG-følere', [fmt(cv('lg'), 2), ct]], ['rørfølere VP', [fmt(cv('central'), 2), ct]],
+          ['energimåler', [old ? `${cv('måler') == null ? '–' : fmt(cv('måler'), 2)} · ${whenM(cc['måler_sidst'])}` : fmt(cv('måler'), 2), ct, { cls: old ? 'usikker' : '' }]]];
+      } else p.cmp = null;
       // Dagens driftstal: starter og korte kørsler slider på kompressoren – korte kørsler fremhæves
       const dr = ca.drift;
       if (dr) {
@@ -1485,15 +1490,21 @@
       if (fs0) {
         const fv = num(fs0.state); const fa = fs0.attributes || {}; const mt = fa['målt'];
         // Varmemåler (0.57.0): målt flow og effekt; er målingen for gammel, vises skønnet som før
+        // 0.59.1: er energimålerens tal gammelt, står skønnet med »måler sidst kl.«, og målerens temperaturer vises nedtonet med tiden
+        const mOld = mt && mt.gammel && mt.kl ? ` · måler sidst ${whenM(mt.kl)}` : '';
         p.loopflow = fa.kilde === 'varmemåler' && fv !== null
           ? [`målt ${fmt(fv, 1)} L/min${mt && mt.kw != null ? ' · ' + fmt(mt.kw, 1) + ' kW' : ''}`, fe, { bg: BL }]
-          : fv !== null ? [`flow ≈ ${fmt(fv, 1)} L/min`, fe, { bg: BL }]
+          : fv !== null ? [`flow ≈ ${fmt(fv, 1)} L/min${mOld}`, fe, { bg: BL }]
           : [fa.seneste ? `flow sidst ${fmt(fa.seneste.flow, 1)} L/min` : 'flow –', fe, { cls: 'usikker' }];
         if (fa.kilde === 'varmemåler' && mt && mt.dt != null) p.dthus = [`ΔT hus ${fmt(mt.dt)} K`, fe, { cls: D.pumpOn === false ? 'usikker' : '' }];
         // Varmemålerens egne følere (hele grader) ved fordelerens fremløb (B) og retur (C) – 0.57.1
         if (fa.kilde === 'varmemåler' && mt) {
           if (mt.ind != null) p.mb = [`måler ${fmt(mt.ind, 0)} °C`, fe, { bg: BL }];
           if (mt.retur != null) p.mc = [`måler ${fmt(mt.retur, 0)} °C`, fe, { bg: BL }];
+        } else if (mt && mt.gammel && mt.kl) {
+          const tt = whenM(mt.kl).replace('kl. ', '');
+          if (mt.ind != null) p.mb = [`måler ${fmt(mt.ind, 0)} °C · ${tt}`, fe, { cls: 'usikker' }];
+          if (mt.retur != null) p.mc = [`måler ${fmt(mt.retur, 0)} °C · ${tt}`, fe, { cls: 'usikker' }];
         }
       }
       return p;
@@ -1594,8 +1605,10 @@
               + TX(x + bw / 2, y + bh / 2 + 5, lbl, 'c') + '</g>';
           });
         }
-        g += BOX(580, 20, 300, p.cmp ? 136 : 116, 'Energi i dag') + TX(636, 64, 'kWh varme', 'm c') + TX(730, 64, 'kWh el', 'm c') + TX(824, 64, 'COP', 'm c');
-        g += P(636, 88, 88, p.vdag, 28) + P(730, 88, 88, p.edag, 28) + P(824, 88, 80, p.copd, 28) + TX(730, 124, p.igaar, 'm c') + (p.cmp ? TX(730, 144, p.cmp, 'm c') : '');
+        g += BOX(580, 20, 300, 116, 'Energi i dag') + TX(636, 64, 'kWh varme', 'm c') + TX(730, 64, 'kWh el', 'm c') + TX(824, 64, 'COP', 'm c');
+        g += P(636, 88, 88, p.vdag, 28) + P(730, 88, 88, p.edag, 28) + P(824, 88, 80, p.copd, 28) + TX(730, 124, p.igaar, 'm c');
+        // 0.59.1: de tre COP'er i egen boks under diagrammet (fri plads til venstre for luft-luft-boksene)
+        if (p.cmp) { g += BOX(20, 578, 860, 84, p.cmpT); p.cmp.forEach(([l, v], i) => { g += TX(160 + i * 290, 614, l, 'm c') + P(160 + i * 290, 642, 220, v, 28); }); }
         // kredsløb: fremløb øverst, retur nederst; buffer, kortslutning og pumpe efter opsætningen
         const bp = !!c.bypass, bf = !!c.buffer;
         g += PATH('M280 260 H928', 'hot', true) + PATH('M930 470 H284', 'cold', true);
@@ -1611,8 +1624,8 @@
         if (p.b) g += SEN(840, 260, 'B') + TX(840, 188, 'manifold ind', 'm c') + P(840, 214, 96, p.b);
         if (p.d) g += SEN(380, 470, 'D') + P(380, 516, 96, p.d) + TX(380, 550, 'VP ind', 'm c');
         if (p.c) g += SEN(840, 470, 'C') + P(840, 516, 96, p.c) + TX(840, 550, 'manifold retur', 'm c');
-        if (p.mb) g += P(840, 306, 110, p.mb, 24);
-        if (p.mc) g += P(840, 424, 110, p.mc, 24);
+        if (p.mb) g += P(840, 306, 150, p.mb, 24);
+        if (p.mc) g += P(840, 424, 150, p.mc, 24);
         g += BOX(930, 140, 170, 420, sc.manifold_name || 'Manifold', 'gulvvarme');
         g += P(1015, 222, 150, p.dthus) + P(1015, 290, 150, p.ab) + P(1015, 358, 150, p.dc);
         if (p.ab || p.dc) g += TX(1015, 406, p.balTxt, 'm c', D.bal ? ` style="fill:${GR};font-weight:700"` : '');
@@ -2066,14 +2079,15 @@
         if (p.b) g += SEN(440, 715, 'B') + TX(385, 691, 'manifold ind', 'm c') + P(385, 715, 74, p.b);
         if (p.d) g += SEN(80, 405, 'D') + TX(135, 381, 'VP ind', 'm c') + P(135, 405, 74, p.d);
         if (p.c) g += SEN(80, 715, 'C') + TX(135, 691, 'manifold retur', 'm c') + P(135, 715, 74, p.c);
-        if (p.mb) g += P(385, 748, 110, p.mb, 22);
-        if (p.mc) g += P(135, 748, 110, p.mc, 22);
+        if (p.mb) g += P(385, 748, 150, p.mb, 22);
+        if (p.mc) g += P(135, 748, 150, p.mc, 22);
         g += BOX(10, 780, 500, 120, `${sc.manifold_name || 'Manifold'} · gulvvarme`);
         g += P(95, 846, 160, p.dthus) + P(260, 846, 150, p.ab) + P(425, 846, 150, p.dc);
         if (p.ab || p.dc) g += TX(260, 886, p.balTxt, 'm c', D.bal ? ` style="fill:${GR};font-weight:700"` : '');
-        g += BOX(10, 915, 500, p.cmp ? 130 : 110, 'Energi i dag') + TX(95, 952, 'kWh varme', 'm c') + TX(260, 952, 'kWh el', 'm c') + TX(425, 952, 'COP', 'm c');
-        g += P(95, 978, 140, p.vdag, 30) + P(260, 978, 120, p.edag, 30) + P(425, 978, 100, p.copd, 30) + TX(260, 1012, p.igaar, 'm c') + (p.cmp ? TX(260, 1034, p.cmp, 'm c') : '');
-        y = 1060;
+        g += BOX(10, 915, 500, p.cmp ? 190 : 110, 'Energi i dag') + TX(95, 952, 'kWh varme', 'm c') + TX(260, 952, 'kWh el', 'm c') + TX(425, 952, 'COP', 'm c');
+        g += P(95, 978, 140, p.vdag, 30) + P(260, 978, 120, p.edag, 30) + P(425, 978, 100, p.copd, 30) + TX(260, 1012, p.igaar, 'm c');
+        if (p.cmp) { g += TX(260, 1040, p.cmpT, 'm c'); p.cmp.forEach(([l, v], i) => { g += TX(95 + i * 165, 1062, l, 'm c') + P(95 + i * 165, 1086, 150, v, 24); }); }
+        y = p.cmp ? 1120 : 1060;
       }
       const block = (s) => {
         const ds = s.rooms.map((r) => room(h, vm, r)); const chk = ds.filter((d) => d.chk); const hit = chk.filter((d) => d.status === 'ramt').length;

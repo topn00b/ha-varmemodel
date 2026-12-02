@@ -198,7 +198,14 @@ class Derived:
                           "cop": round(float(a.get("q") or 0.0) / e, 2) if e >= 0.2 else None}
             return out if any(out[k]["cop"] is not None for k in self.COP_KINDS) else None
 
-        return {"i_dag": one(st), "i_går": one(st.get("igår")), "nu_kw": st.get("kw")}
+        m = self.loop_meter(s)  # type: ignore[attr-defined]
+        return {"i_dag": one(st), "i_går": one(st.get("igår")), "nu_kw": st.get("kw"),
+                # energimålerens sidste rigtige telegram – er det gammelt, er dens tal ikke et nutidsbillede
+                "måler_sidst": dt_util.as_local(dt_util.utc_from_timestamp(m["t"])).isoformat(timespec="minutes") if m and m.get("t") else None,
+                "måler_gammel": bool(m.get("gammel")) if m else None,
+                "forklaring": {"lg": "varmepumpens egne følere: flow × (ud − ind), trin på ca. 0,8 K",
+                               "central": "varmecentralens rørfølere ved varmepumpen: flow × (rør ud − rør ind)",
+                               "måler": "gulvkredsens energimåler – kun minutter med et friskt telegram"}}
 
     def heat_flow_state(self, s: SourceState) -> dict[str, Any]:
         st = self.air.get(f"heatflow:{s.sid}") or {}
