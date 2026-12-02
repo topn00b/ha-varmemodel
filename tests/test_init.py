@@ -4379,7 +4379,7 @@ async def test_three_cops_side_by_side_heat_pump_central_and_meter(ha: HomeAssis
                                              "loop_meter_flow": "sensor.m_flow", "loop_meter_power": "sensor.m_kw"})
     ha.states.async_set("sensor.m_flow", "unavailable")  # måleren tavs
     t = time.time()
-    c.air.pop(f"copcmp3:{s.sid}", None)
+    c.air.pop(f"copcmp4:{s.sid}", None)
     c.cop_compare_tick(s, now=t)
     ha.states.async_set("sensor.el_tal", "100.3", {"unit_of_measurement": "kWh"})
     c.cop_compare_tick(s, now=t + 600)
@@ -4411,3 +4411,27 @@ async def test_three_cops_side_by_side_heat_pump_central_and_meter(ha: HomeAssis
     m2 = c.loop_meter(s)
     assert m2["gammel"] and m2["t"] == m["t"] - 7 * 3600
     assert c.cop_compare(s)["måler_gammel"] is True and c.cop_compare(s)["måler_sidst"]
+
+
+async def test_cop_compare_counts_no_heat_while_compressor_stands(ha: HomeAssistant) -> None:
+    """0.59.2 (2/12-2026): i en rød pause stod rørfølerne ved stillestående vand (ud 24,5 / ind 31) og flowet viste 5,0 –
+    det blev talt som −2 kW varme i timevis. Står kompressoren (og ingen afrimning), laves der ingen varme."""
+    for e, v in (("sensor.flow", "5.0"), ("sensor.frem", "24.0"), ("sensor.roer_ud", "24.5"), ("sensor.roer_ind", "31.0")):
+        ha.states.async_set(e, v, {"unit_of_measurement": "L/min" if e == "sensor.flow" else "°C"})
+    ha.states.async_set("binary_sensor.komp", "off")
+    ha.states.async_set("binary_sensor.afrim", "off")
+    ha.states.async_set("sensor.el_tal", "100.0", {"unit_of_measurement": "kWh"})
+    c, s = await _lv_entry(ha, extra_source={"flow_rate": "sensor.flow", "flow_temp": "sensor.frem", "electricity_energy": "sensor.el_tal",
+                                             "pipe_hp_out": "sensor.roer_ud", "pipe_hp_in": "sensor.roer_ind",
+                                             "compressor": "binary_sensor.komp", "defrost": "binary_sensor.afrim"})
+    t = time.time()
+    c.air.pop(f"copcmp4:{s.sid}", None)
+    c.cop_compare_tick(s, now=t)
+    ha.states.async_set("sensor.el_tal", "100.01", {"unit_of_measurement": "kWh"})
+    c.cop_compare_tick(s, now=t + 300)
+    d = c.cop_compare(s)
+    assert d["nu_kw"]["central"] == 0.0 and d["nu_kw"]["lg"] == 0.0
+    # afrimning: varmen tages fra vandet – den tæller (negativ)
+    ha.states.async_set("binary_sensor.afrim", "on")
+    c.cop_compare_tick(s, now=t + 330)
+    assert c.cop_compare(s)["nu_kw"]["central"] < 0

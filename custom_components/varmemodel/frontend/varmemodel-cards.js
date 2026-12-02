@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.59.1';
+  const VERSION = '0.59.2';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -2084,10 +2084,11 @@
         g += BOX(10, 780, 500, 120, `${sc.manifold_name || 'Manifold'} · gulvvarme`);
         g += P(95, 846, 160, p.dthus) + P(260, 846, 150, p.ab) + P(425, 846, 150, p.dc);
         if (p.ab || p.dc) g += TX(260, 886, p.balTxt, 'm c', D.bal ? ` style="fill:${GR};font-weight:700"` : '');
-        g += BOX(10, 915, 500, p.cmp ? 190 : 110, 'Energi i dag') + TX(95, 952, 'kWh varme', 'm c') + TX(260, 952, 'kWh el', 'm c') + TX(425, 952, 'COP', 'm c');
-        g += P(95, 978, 140, p.vdag, 30) + P(260, 978, 120, p.edag, 30) + P(425, 978, 100, p.copd, 30) + TX(260, 1012, p.igaar, 'm c');
-        if (p.cmp) { g += TX(260, 1040, p.cmpT, 'm c'); p.cmp.forEach(([l, v], i) => { g += TX(95 + i * 165, 1062, l, 'm c') + P(95 + i * 165, 1086, 150, v, 24); }); }
-        y = p.cmp ? 1120 : 1060;
+        // titlen står ved y+26 (stor skrift) – etiketterne under den med luft, ellers rører de hinanden
+        g += BOX(10, 915, 500, p.cmp ? 210 : 122, 'Energi i dag') + TX(95, 966, 'kWh varme', 'm c') + TX(260, 966, 'kWh el', 'm c') + TX(425, 966, 'COP', 'm c');
+        g += P(95, 992, 140, p.vdag, 30) + P(260, 992, 120, p.edag, 30) + P(425, 992, 100, p.copd, 30) + TX(260, 1026, p.igaar, 'm c');
+        if (p.cmp) { g += TX(260, 1054, p.cmpT, 'm c'); p.cmp.forEach(([l, v], i) => { g += TX(95 + i * 165, 1076, l, 'm c') + P(95 + i * 165, 1100, 150, v, 24); }); }
+        y = p.cmp ? 1156 : 1070;
       }
       const block = (s) => {
         const ds = s.rooms.map((r) => room(h, vm, r)); const chk = ds.filter((d) => d.chk); const hit = chk.filter((d) => d.status === 'ramt').length;

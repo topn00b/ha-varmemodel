@@ -30,6 +30,8 @@ from .const import (
     AIRING_RED_MARGIN,
     AIRING_RH_NOW,
     AIRING_RH_SOON,
+    CONF_COMPRESSOR,
+    CONF_DEFROST,
     CONF_DHW,
     CONF_DHW_TARGET,
     CONF_DHW_TEMP,
@@ -151,12 +153,22 @@ class Derived:
 
     COP_KINDS = ("lg", "central", "måler")
 
+    def _producing(self, s: SourceState) -> bool | None:
+        """Kompressoren kører eller afrimer. None uden kompressorføler."""
+        ce = s.eid(CONF_COMPRESSOR)
+        if not ce or (cs := self.hass.states.get(ce)) is None or cs.state not in ("on", "off"):
+            return None
+        if cs.state == "on":
+            return True
+        de = s.eid(CONF_DEFROST)
+        return bool(de and (ds := self.hass.states.get(de)) is not None and ds.state == "on")
+
     def cop_compare_tick(self, s: SourceState, now: float | None = None) -> None:
         """Tre slags varme mod samme elmåler: varmepumpens egne følere, varmecentralens rørfølere og energimåleren. Hver COP
         regnes over de minutter, dens varme var kendt (el for de samme minutter). Minutter med varmt vand tælles ikke. Døgnet
         nulstilles ved midnat; gårsdagen gemmes."""
         now = time.time() if now is None else now
-        st = self.air.setdefault(f"copcmp3:{s.sid}", {})
+        st = self.air.setdefault(f"copcmp4:{s.sid}", {})
         loc = dt_util.as_local(dt_util.utc_from_timestamp(now))
         day = loc.date().isoformat()
         if st.get("day") != day:
@@ -177,13 +189,17 @@ class Derived:
                 a["q"] = round(float(a["q"]) + kw * dt / 3600.0, 4)
                 a["e"] = round(float(a["e"]) + de_, 4)
                 a["min"] = round(float(a["min"]) + dt / 60.0, 1)
-        st.update({"t": now, "vv": dhw, "kw": {"lg": self.heat_kw_now(s), "central": self.central_kw_now(s), "måler": self.meter_kw_now(s)}})
+        lg, central = self.heat_kw_now(s), self.central_kw_now(s)
+        if self._producing(s) is False:
+            # kompressoren står (og ingen afrimning): ingen varme laves – stillestående vand ved følerne er ikke varme
+            lg, central = (0.0 if lg is not None else None), (0.0 if central is not None else None)
+        st.update({"t": now, "vv": dhw, "kw": {"lg": lg, "central": central, "måler": self.meter_kw_now(s)}})
         if el is not None:
             st["el"] = el
 
     def cop_compare(self, s: SourceState) -> dict[str, Any] | None:
         """Til visning: i dag og i går – for hver slags varme kWh varme, kWh el, minutter og COP."""
-        st = self.air.get(f"copcmp3:{s.sid}") or {}
+        st = self.air.get(f"copcmp4:{s.sid}") or {}
         if s.kind != SOURCE_HYDRONIC or not st:
             return None
 
