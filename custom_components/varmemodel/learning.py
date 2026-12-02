@@ -624,29 +624,6 @@ class Learning:
         # Målefejl (spring i måleren) sorteres fra
         return {sid: [h for h in hs if not ((h.q or 0) > 15 or (h.e or 0) > 8 or (h.q or 0) < -0.5)] for sid, hs in out.items()}
 
-    def _pipe_five_sync(self, s: SourceState, start: datetime, end: datetime) -> dict[int, float]:
-        """Rørfølernes varme pr. 5 minutter (kWh varme) af 5-minutters statistik: flow × (rør ud − rør ind) af middelværdierne
-        (0.62.0). Kun til portioner i stabil drift (``steady_slots``), hvor flow og temperaturer ligger roligt. Tom uden rørfølere."""
-        if not self._pipes(s):
-            return {}
-        po, pi, fe = s.eid(CONF_PIPE_HP_OUT), s.eid(CONF_PIPE_HP_IN), s.eid(CONF_FLOW_RATE)
-        st = statistics_during_period(self.hass, start, end, {po, pi, fe}, "5minute", {"temperature": "°C"}, {"mean"})
-        fst = self.hass.states.get(fe)
-        unit = fst.attributes.get("unit_of_measurement") if fst else None
-        m = {e: {int(_ts(x["start"])): v for x in st.get(e, []) if (v := _num(x.get("mean"))) is not None} for e in (po, pi, fe)}
-        out: dict[int, float] = {}
-        for t, f in m[fe].items():
-            a, b, lpm = m[po].get(t), m[pi].get(t), flow_lpm(f, unit)
-            if a is None or b is None or lpm is None:
-                continue
-            out[t] = round(lpm / 60.0 * WATER_KJ_PER_L_K * (a - b) * 300 / 3600, 4) if lpm >= HEAT_FLOW_MIN_LPM else 0.0
-        return out
-
-    def _bad_heat_day(self, s: SourceState) -> Any:
-        """Funktion: ligger tidspunktet på en dag, hvor varmemålingen havde et brud (``heat_days``)? (0.62.0)"""
-        bad = {d for d, v in (s.heat_days or {}).items() if not v.get("ok", True)}
-        return lambda ts: bool(bad) and dt_util.as_local(dt_util.utc_from_timestamp(ts)).date().isoformat() in bad
-
     def _steady_sync(self, s: SourceState) -> tuple[Fit, Fit, list[list[float]]]:
         """5-minutters portioner fra de seneste 14 dage lægges til de gemte; COP regnes på alle. Sidst i svaret: løftet
         (fremløbsmål − retur) → effekt for de portioner, hvor returen og målet kendes (tom uden returføler eller mål)."""
@@ -665,14 +642,6 @@ class Learning:
             for x in stats.get(stat_id, []):
                 five.setdefault(int(_ts(x["start"])), {})[key] = _num(x.get(fld))
         ret5 = {int(_ts(x["start"])): v for x in (stats.get(ret_id, []) if ret_id else []) if (v := _num(x.get("mean"))) is not None}
-        # 0.62.0: portionerne i stabil drift får rørfølernes varme (COP-modellen, løftet og isvagten); tabet ved opstart og
-        # afrimning regnes stadig af varmemåleren (et forhold i samme måling – og delvise portioner kan rørene ikke regne)
-        pq = self._pipe_five_sync(s, start, end)
-        five_lg = {t: dict(r) for t, r in five.items()} if pq else five
-        for t, q in pq.items():
-            if t in five:
-                five[t]["q"] = q
-        bad = self._bad_heat_day(s)
 
         def ivs(key: str) -> list[tuple[float, float]]:
             eid = s.eid(key)
@@ -686,14 +655,14 @@ class Learning:
         for sl in steady_slots(five, comp, defrost, dhw):
             s.slots[str(sl.ts)] = [round(sl.q, 4), round(sl.e, 4), round(sl.t_out, 2), round(sl.t_flow, 2), sl.run_min]
         cutoff = end.timestamp() - COLLECT_KEEP_DAYS * 86400
-        s.slots = {k: v for k, v in s.slots.items() if int(k) >= cutoff and not bad(int(k))}
+        s.slots = {k: v for k, v in s.slots.items() if int(k) >= cutoff}
         steady = fit_cop_steady([Slot(int(k), *v) for k, v in s.slots.items()])
         lift: list[list[float]] = []
         try:
             lift = fit_lift([Slot(int(k), *v) for k, v in s.slots.items() if int(k) in ret5], ret5, self._target_series_sync(s, start, end))
         except Exception:  # noqa: BLE001 – løftet er et tillæg; kalibreringen må ikke vælte på det
             _LOGGER.debug("%s: løftet kunne ikke læres", s.name, exc_info=True)
-        return steady, fit_cop_loss(steady, five_lg, comp, defrost, dhw), lift
+        return steady, fit_cop_loss(steady, five, comp, defrost, dhw), lift
 
     def _target_series_sync(self, s: SourceState, start: datetime, end: datetime) -> list[tuple[float, float]]:
         """Fremløbsmålet, som det har stået i varmepumpen: trinserie [(tid, °C)] fra historikken (climate: attributten

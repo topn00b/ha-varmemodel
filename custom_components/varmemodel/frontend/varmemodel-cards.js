@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.62.0';
+  const VERSION = '0.62.1';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -1096,12 +1096,12 @@
       sw('red_blocks', 'Rød: ingen varme'); sw('im_cold', 'Jeg fryser'); sw('vacation', 'Ferie');
       { const e = vm.e('vacation_drop'); if (e) o += row('Ferie sænker gulvene med', numSel(h, e, '°C')); }
       for (const s2 of vm.sources.filter((x) => x.kind === 'hydronic')) {
-        for (const [k, n] of [['thermostat_control', 'Varmemodel styrer termostaterne'], ['circulation_stop', 'Cirkulation efter stop'], ['bath_now', 'Bad nu']]) {
+        for (const [k, n] of [['thermostat_control', 'Varmemodel styrer termostaterne'], ['circulation_stop', 'Cirkulation efter stop'], ['bath_now', 'Bad nu'], ['loop_pump_test', 'Test gulvkredsens pumpe (1 time)']]) {
           const e = s2.e(k); const x = st(h, e); if (!x) continue; const u = (x.attributes || {}).until;
           o += row(n, `<button class="tg2${x.state === 'on' ? ' on' : ''}" data-act="${esc(e)}">${x.state === 'on' ? 'on' : 'off'}</button>${x.state === 'on' && u ? ` <span class="mut sm">til ${esc(when(u))}</span>` : ''}`);
         }
         const cs2 = st(h, s2.e('circulation_stopped'));
-        if (cs2) { const ca2 = cs2.attributes || {}; o += row('Cirkulation', cs2.state === 'on' ? `stoppet ${when(ca2.stoppet_kl)} – termostaterne er lukket` : (ca2.slukket_siden ? `cirkulerer siden ${when(ca2.slukket_siden)}${ca2.fordeler_dt != null ? ` · fordeler ΔT ${fmt(ca2.fordeler_dt, 1)} °C` : ''}` : 'varmepumpen varmer'));
+        if (cs2) { const ca2 = cs2.attributes || {}; o += row('Cirkulation', cs2.state === 'on' ? `stoppet ${when(ca2.stoppet_kl)} – pumpen står` : (ca2.slukket_siden ? `cirkulerer siden ${when(ca2.slukket_siden)}${ca2.fordeler_dt != null ? ` · fordeler ΔT ${fmt(ca2.fordeler_dt, 1)} °C` : ''}` : 'varmepumpen varmer'));
           const th = (ca2.termostater || []).filter((x) => x['mål'] != null);
           if (th.length) o += row('Termostaterne', th.map((x) => `${esc(x.rum)} ${fmt(x['står'], 1)}${Math.abs((x['står'] ?? -99) - x['mål']) >= 0.25 ? ` → ${fmt(x['mål'], 1)}` : ''} °C`).join(' · ')); }
       }
@@ -1215,6 +1215,14 @@
     connectedCallback() { this._ro.observe(this); }
     disconnectedCallback() { this._ro.disconnect(); }
     sc(name) { return (this._c.sources || {})[name] || {}; }
+    // Knapperne: kortets egne + »Test pumpe« (0.62.1), når Varmemodel har kontakten til gulvkredsens pumpe
+    acts(h, vm, c) {
+      const out = [...(c.actions || [])];
+      const hyd = vm && vm.sources.find((x) => x.kind === 'hydronic');
+      const e = hyd ? hyd.e('loop_pump_test') : null;
+      if (e && st(h, e) && !out.some((a) => a.entity === e)) out.push({ entity: e, name: `Test ${(this.sc(hyd.name).pump_name || 'pumpe').toLowerCase()}` });
+      return out;
+    }
     body(h, vm) {
       // source: én varmekilde pr. visning (fx én pr. etage) – kun den kilde, dens rum, plan og afvigelser
       if (this._c.source) {
@@ -1293,11 +1301,13 @@
       const notes = (c.notes || (airE ? [{ entity: airE, attribute: 'tekst' }] : [])).map((n) => { const v = n.attribute ? at(h, n.entity)[n.attribute] : (st(h, n.entity) || {}).state; return v ? `<div>${esc(v).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>')}</div>` : ''; }).join('');
       // Bred skærm med vandbåren kilde: knapperne står i diagrammets øverste række (se wideSvg)
       const svgActs = !!main && !(this._tall ?? ((this.clientWidth || 1000) < 700));
-      const acts = svgActs ? '' : (c.actions || []).map((a) => {
+      const acts = svgActs ? '' : this.acts(h, vm, c).map((a) => {
         const s = st(h, a.entity); const on = !!s && s.state === 'on';
-        // »siden« kun for husets egne kontakter – Varmemodels egne får ny tid ved hver genindlæsning
+        // »siden« kun for husets egne kontakter – Varmemodels egne får ny tid ved hver genindlæsning; dens kontakter med
+        // udløb viser i stedet »til« (0.62.1)
         const since = on && (h.entities[a.entity] || {}).platform !== 'varmemodel';
-        return `<button class="${on ? 'on' : ''}" data-act="${esc(a.entity)}">${esc(a.name || a.entity)}${since ? ' · siden ' + new Date(s.last_changed).toLocaleTimeString('da-DK', { hour: '2-digit', minute: '2-digit' }) : ''}</button>`;
+        const until = on && !since && (s.attributes || {}).until ? ' · til ' + when(s.attributes.until).replace(/^.*kl\. /, '') : '';
+        return `<button class="${on ? 'on' : ''}" data-act="${esc(a.entity)}">${esc(a.name || a.entity)}${since ? ' · siden ' + new Date(s.last_changed).toLocaleTimeString('da-DK', { hour: '2-digit', minute: '2-digit' }) : until}</button>`;
       }).join('');
       return `<div class="band">${zone}<div class="b zn">${this.timeline(h, vm)}</div><div class="b afv">${this.alerts(h, vm, D)}</div>`
         + `${notes ? `<div class="b note">${notes}</div>` : ''}${acts ? `<div class="acts">${acts}</div>` : ''}</div>`;
@@ -1588,7 +1598,7 @@
           g += (p.tank ? P(370, 92, 110, p.tank) : TX(370, 98, '–', 'c')) + P(495, 92, 130, p.vv) + PATH('M430 136 V160 H284', D.dhw ? 'hot' : 'idle', true);
         }
         // Knapperne i samme række (slår til/fra)
-        const acts = c.actions || [];
+        const acts = this.acts(h, vm, c);
         if (acts.length) {
           // Én eller to rækker under overskriften; teksten forkortes, så den altid er inde i knappen
           const two = acts.length > 3;
@@ -1597,7 +1607,8 @@
           acts.slice(0, 6).forEach((a, i) => {
             const s0 = st(h, a.entity); const on = !!s0 && s0.state === 'on';
             const x = 920 + (i % 3) * (bw + 12), y = two ? 30 + Math.floor(i / 3) * 52 : 64;
-            const tid = on && (h.entities[a.entity] || {}).platform !== 'varmemodel' ? ' · ' + new Date(s0.last_changed).toLocaleTimeString('da-DK', { hour: '2-digit', minute: '2-digit' }) : '';
+            const tid = on && (h.entities[a.entity] || {}).platform !== 'varmemodel' ? ' · ' + new Date(s0.last_changed).toLocaleTimeString('da-DK', { hour: '2-digit', minute: '2-digit' })
+              : on && (s0.attributes || {}).until ? ' · til ' + when(s0.attributes.until).replace(/^.*kl\. /, '') : '';
             const max = Math.floor((bw - 16) / 8.2);
             let lbl = (a.name || a.entity) + tid;
             if (lbl.length > max) lbl = (a.name || a.entity).length > max ? (a.name || a.entity).slice(0, max - 1) + '…' : (a.name || a.entity);
@@ -1632,7 +1643,7 @@
       }
       // rummene, opdelt efter varmekilde
       // Rumlisten starter under knap-boksen i øverste række (den går til y 136)
-      let y = main && (c.actions || []).length ? 166 : 136;
+      let y = main && this.acts(h, vm, c).length ? 166 : 136;
       const block = (s, rowH) => {
         const ds = s.rooms.map((r) => room(h, vm, r)); const chk = ds.filter((d) => d.chk); const hit = chk.filter((d) => d.status === 'ramt').length;
         g += TX(1150, y, `${s.name}${chk.length ? ` · forudsigelse ramt ${hit}/${chk.length}` : ''}`, 'hdr'); y += 14;

@@ -12,7 +12,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from . import VarmemodelConfigEntry
 import time as _time
 
-from .const import BATH_NOW, CIRC_SWITCH, CONF_BOOST_ENTITY, CONF_DHW_BOOST, CONF_LOOP_RETURN, CONF_LOOP_SUPPLY, IM_COLD, SOURCE_HYDRONIC, THERMO_SWITCH, HOUSE_SWITCHES, AIR_BOOST, AIR_SWITCH, AIR_VENT_SWITCH, CONF_ASSIST, CONF_DHW_SWITCH, CONF_DHW_TEMP, CONF_FLOW_TARGET, CONF_ONOFF_TARGET, DHW_CONTROL, FLOW_SWITCH, HYDRO_SWITCH
+from .const import BATH_NOW, CIRC_SWITCH, CONF_LOOP_PUMP_SWITCH, PUMP_TEST, CONF_BOOST_ENTITY, CONF_DHW_BOOST, CONF_LOOP_RETURN, CONF_LOOP_SUPPLY, IM_COLD, SOURCE_HYDRONIC, THERMO_SWITCH, HOUSE_SWITCHES, AIR_BOOST, AIR_SWITCH, AIR_VENT_SWITCH, CONF_ASSIST, CONF_DHW_SWITCH, CONF_DHW_TEMP, CONF_FLOW_TARGET, CONF_ONOFF_TARGET, DHW_CONTROL, FLOW_SWITCH, HYDRO_SWITCH
 from .entity import VarmemodelEntity
 from .sensor import SourceEntity
 
@@ -31,6 +31,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: VarmemodelConfigEntry, a
                 ents.append(SourceFlagSwitch(c, s, CIRC_SWITCH, True))
             if s.eid(CONF_DHW_TEMP) and not s.eid(CONF_DHW_BOOST):
                 ents.append(SourceTimedSwitch(c, s, BATH_NOW))
+            if s.eid(CONF_LOOP_PUMP_SWITCH):
+                ents.append(SourceTimedSwitch(c, s, PUMP_TEST))  # 0.62.1: kør gulvkredsens pumpe nu (test), højst 1 time
             if ents:
                 async_add_entities(ents, config_subentry_id=sid)
         if c.air_climate(s):
@@ -99,7 +101,8 @@ class SourceFlagSwitch(SourceEntity, SwitchEntity):
 
 
 class SourceTimedSwitch(SourceEntity, SwitchEntity):
-    """»Bad nu« pr. vandbåren kilde (0.47.0): varmt vand »højt« med det samme – slår sig selv fra efter »Bad nu gælder højst«."""
+    """»Bad nu« pr. vandbåren kilde (0.47.0): varmt vand »højt« med det samme – slår sig selv fra efter »Bad nu gælder højst«.
+    »Test gulvkredsens pumpe« (0.62.1): pumpen kører nu, uanset planen – slår sig selv fra efter en time."""
 
     def __init__(self, coordinator: Any, s: Any, key: str) -> None:
         super().__init__(coordinator, s, key)

@@ -504,6 +504,9 @@
       "circulation_stop": {
         "name": "Cirkulation efter stop"
       },
+      "loop_pump_test": {
+        "name": "Test gulvkredsens pumpe"
+      },
       "bath_now": {
         "name": "Bad nu"
       }

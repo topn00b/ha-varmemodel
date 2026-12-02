@@ -4499,3 +4499,35 @@ async def test_pipe_heat_is_collected_used_for_learning_and_breaks_are_flagged(h
     await async_wait_recording_done(ha)
     hs = {h.ts: h for h in (await ha.async_add_executor_job(c._hours_sync))[s.sid]}
     assert hs[bad_ts].q is None
+
+
+async def test_pump_test_switch_runs_the_loop_pump_for_an_hour(ha: HomeAssistant) -> None:
+    """0.62.1: »Test gulvkredsens pumpe« tænder pumpen nu, uanset planen (varmepumpen slukket, ingen cirkulation), og slår
+    sig selv fra efter en time – så slukkes pumpen igen, også når Varmemodel ikke styrer varmepumpen."""
+    calls: list = []
+    ha.services.async_register("input_boolean", "turn_on", lambda call: calls.append(("on", call.data["entity_id"])))
+    ha.services.async_register("input_boolean", "turn_off", lambda call: calls.append(("off", call.data["entity_id"])))
+    ha.states.async_set("binary_sensor.kompressor", "off")
+    ha.states.async_set("input_boolean.pumpe", "off")
+    hyd = {**HYD, "loop_pump_switch": "input_boolean.pumpe"}
+    e = MockConfigEntry(domain=DOMAIN, title="Hus", version=2, data=HOUSE, subentries_data=[_sub(hyd, "source")])
+    e.add_to_hass(ha)
+    assert await ha.config_entries.async_setup(e.entry_id)
+    await ha.async_block_till_done()
+    c = e.runtime_data
+    s = next(iter(c.sources.values()))
+    ha.states.async_set("binary_sensor.kompressor", "off")  # stoppet for længe siden: ingen efterløb
+    await c._pump_apply(s, time.time() + 3600)
+    assert calls == []  # intet at fordele, og Varmemodel styrer ikke: pumpen røres ikke
+    sw = next(x.entity_id for x in er.async_entries_for_config_entry(er.async_get(ha), e.entry_id)
+              if x.domain == "switch" and x.unique_id.endswith("loop_pump_test"))
+    await ha.services.async_call("switch", "turn_on", {"entity_id": sw}, blocking=True)
+    await ha.async_block_till_done()
+    assert ("on", "input_boolean.pumpe") in calls and c.pump_state(s)["hvorfor"] == "test (knap)"
+    assert ha.states.get(sw).state == "on" and ha.states.get(sw).attributes.get("until")
+    # en time senere: testen er slut, og pumpen slukkes (selv om Varmemodel ikke styrer varmepumpen)
+    ha.states.async_set("input_boolean.pumpe", "on")
+    calls.clear()
+    c.settings[f"{s.sid}.loop_pump_test_since"] -= 3601
+    await c._pump_apply(s, time.time() + 3600)  # (kompressoren stoppede for længe siden: intet efterløb)
+    assert calls == [("off", "input_boolean.pumpe")] and not c.flag("loop_pump_test", s)
