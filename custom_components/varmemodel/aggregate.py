@@ -7,6 +7,8 @@ UTC-timer (Danmark ligger på hele timer, så det passer også lokalt).
 
 from __future__ import annotations
 
+from bisect import bisect_right
+
 HOUR = 3600
 
 
@@ -123,3 +125,52 @@ def minutes_per_hour(iv: list[tuple[float, float]], start: float, end: float) ->
                 out[h] += (nxt - t) / 60
             t = nxt
     return {h: round(v, 2) for h, v in out.items()}
+
+
+def _step_at(series: tuple[list[float], list[float | None]], t: float) -> float | None:
+    """Trinseriens værdi i t (den seneste værdi på eller før t)."""
+    i = bisect_right(series[0], t) - 1
+    return series[1][i] if i >= 0 else None
+
+
+def _inside(iv: list[tuple[float, float]], starts: list[float], t: float) -> bool:
+    i = bisect_right(starts, t) - 1
+    return i >= 0 and iv[i][0] <= t < iv[i][1]
+
+
+def heat_by_hour(flow: list[tuple[float, float | None]], hot: list[tuple[float, float | None]], cold: list[tuple[float, float | None]],
+                 producing: list[tuple[float, float]], skip: list[tuple[float, float]], start: float, end: float,
+                 kj: float = 4.186, min_lpm: float = 5.0) -> dict[int, dict[str, float]]:
+    """Varme time for time (kWh) = flow (L/min) ÷ 60 × ``kj`` × (varm − kold), lagt sammen minut for minut (venstre sum),
+    kun i perioderne ``producing`` (kompressoren kører eller afrimer) og uden for ``skip`` (varmt vand) – samme regnestykke
+    som COP-sammenligningen (0.62.0). Et minut med flow under ``min_lpm`` tæller 0 (pumpen står). Giver pr. time:
+    ``q`` (kWh varme), ``min`` (minutter med data) og ``prod`` (minutter, der skulle regnes)."""
+    def ser(x: list[tuple[float, float | None]]) -> tuple[list[float], list[float | None]]:
+        x = sorted(x, key=lambda p: p[0])
+        return [p[0] for p in x], [p[1] for p in x]
+
+    fs, hs, cs = ser(flow), ser(hot), ser(cold)
+    prod = sorted(producing)
+    merged: list[tuple[float, float]] = []
+    for a, b in prod:  # overlappende perioder (kompressor og afrimning) lægges sammen
+        if merged and a <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+    ps = [a for a, _ in merged]
+    sk = sorted(skip)
+    ss = [a for a, _ in sk]
+    out: dict[int, dict[str, float]] = {}
+    t = float(int(start) // 60 * 60)
+    while t < end:
+        h = hour_start(t)
+        r = out.setdefault(h, {"q": 0.0, "min": 0.0, "prod": 0.0})
+        if _inside(merged, ps, t) and not _inside(sk, ss, t):
+            r["prod"] += 1
+            f, a, b = _step_at(fs, t), _step_at(hs, t), _step_at(cs, t)
+            if f is not None and a is not None and b is not None:
+                r["min"] += 1
+                if f >= min_lpm:
+                    r["q"] += f / 60.0 * kj * (a - b) / 60.0
+        t += 60
+    return {h: {"q": round(v["q"], 4), "min": v["min"], "prod": v["prod"]} for h, v in out.items()}

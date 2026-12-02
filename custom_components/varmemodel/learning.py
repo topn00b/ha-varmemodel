@@ -27,6 +27,7 @@ from .calibration import (
     blocks_ready_at,
     calibrate,
     daily_cop,
+    heat_days,
     daily_el,
     detect_airing,
     unit_stops,
@@ -41,6 +42,7 @@ from .calibration import (
     validate_room,
 )
 from .common import SourceState, _day_base, _num, _ts, _ts_local_iso
+from .derived import flow_lpm
 from .const import (
     BACKFILL_DAYS,
     CALIBRATION_HOUR,
@@ -55,7 +57,12 @@ from .const import (
     CONF_ELECTRICITY,
     CONF_ELECTRICITY_BACKUP,
     CONF_FLOW,
+    CONF_FLOW_RATE,
     CONF_FLOW_TARGET,
+    CONF_PIPE_HP_IN,
+    CONF_PIPE_HP_OUT,
+    HEAT_FLOW_MIN_LPM,
+    WATER_KJ_PER_L_K,
     CONF_HEAT,
     CONF_OUTDOOR,
     CONF_PLANT_ROOM,
@@ -102,8 +109,13 @@ class Learning:
             (["vchk"] if any(r["valve"] for r in self.rooms_cfg) else []) + \
             (["vschk"] if any(r.get("always_open") and not r["valve"] for r in self.rooms_cfg) else [])
         missing = [int(k) for k, v in self.collected.items() if any(n not in v for n in need) and int(k) >= earliest]
+        # 0.62.0: rørfølernes varme time for time – timer uden den regnes igen (så langt historikken rækker)
+        for s in self.sources.values():
+            if self._pipes(s):
+                missing += [int(k) for k, v in s.collected.items() if "qp" not in v and int(k) >= earliest]
         start = max(min(starts + ([min(missing)] if missing else [])), earliest)
         if start >= end:
+            self._heat_check()  # også efter en genstart, hvor timerne allerede er opsamlet
             return
         house, per_source = await get_instance(self.hass).async_add_executor_job(self._collect_sync, start, end)
         for k, v in house.items():
@@ -116,6 +128,49 @@ class Learning:
         self.collected = {k: v for k, v in self.collected.items() if int(k) >= cutoff}
         for s in self.sources.values():
             s.collected = {k: v for k, v in s.collected.items() if int(k) >= cutoff}
+        self._heat_check()
+
+    def _pipes(self, s: SourceState) -> bool:
+        """Kilden har rørfølere ved varmepumpen og flow: varmen regnes af dem (0.62.0)."""
+        return s.kind == SOURCE_HYDRONIC and all(s.eid(k) for k in (CONF_PIPE_HP_OUT, CONF_PIPE_HP_IN, CONF_FLOW_RATE, CONF_COMPRESSOR))
+
+    def _heat_check(self) -> None:
+        """Varmemålingens tjek dag for dag (``heat_days``): LG's varme mod rørfølernes for de samme minutter. Et brud (en
+        målekæde har ændret sig) giver én besked – det er en ledetråd til en fejl – og dagen bruges ikke til læring."""
+        today = dt_util.now().date().isoformat()
+        for s in self.sources.values():
+            if not self._pipes(s):
+                continue
+            per: dict[str, list[float]] = {}
+            for k, v in s.collected.items():
+                qp, ql = _num(v.get("qp")), _num(v.get("ql"))
+                if qp is None or ql is None:
+                    continue
+                d = dt_util.as_local(dt_util.utc_from_timestamp(int(k))).date().isoformat()
+                if d < today:
+                    x = per.setdefault(d, [0.0, 0.0])
+                    x[0] += ql
+                    x[1] += qp
+            s.heat_days = heat_days([(d, x[0], x[1]) for d, x in sorted(per.items())])
+            key = f"varmemaaling:{s.sid}"
+            cutoff = (dt_util.now().date() - timedelta(days=7)).isoformat()
+            bad = [d for d, v in s.heat_days.items() if not v["ok"] and d >= cutoff]
+            if bad:
+                b = s.heat_days[bad[-1]]
+                before = [v for d, v in s.heat_days.items() if v["ok"] and d < bad[0]]
+                pct = lambda v: f"{v * 100:.0f} %"  # noqa: E731
+                self._drift_msg(key, "Varme: LG's varme passer ikke med rørfølerne",
+                                f"{s.name}: LG's egne følere viser {pct(b['lg_rør'])} af rørfølernes varme – en målekæde har ændret sig.",
+                                f"{s.name}: LG's egne følere (flow × ud − ind) og rørfølerne ved varmepumpen måler det samme vand, så "
+                                f"forholdet mellem dem plejer at ligge fast"
+                                + (f" ({pct(before[-1]['niveau'])} før {bad[0]})" if before else "") + ".\n\n"
+                                + "".join(f"- {d}: LG {v['kwh_lg']} kWh varme, rør {v['kwh_rør']} kWh varme ({pct(v['lg_rør'])})"
+                                          f"{'' if v['ok'] else ' – brud'}\n" for d, v in list(s.heat_days.items())[-6:])
+                                + "\nVarmemodel lærer af rørfølernes varme og springer brud-dagene over. LG's egne tal vises som før "
+                                "(COP med LG-følere) – forskellen er en ledetråd: en føler, der sidder løst eller er flyttet, eller "
+                                "et flow, der ikke passer.")
+            else:
+                self._drift_clear(key)
 
     def _airing_sync(self, a: datetime, b: datetime, hours: list[int]) -> dict[int, dict[str, Any]]:
         """Udluftning pr. time: de rum, der faldt mindst 0,3 °C på et kvarter – undtagen lige efter, at rummets
@@ -164,14 +219,44 @@ class Learning:
         hyd = self.hydronic
         for sid, src in self.sources.items():
             out = per_source[sid]
+            ivs: dict[str, list[tuple[float, float]]] = {}
+            first: dict[str, float] = {}
             for key, short in ((CONF_COMPRESSOR, "comp"), (CONF_DHW, "dhw"), (CONF_DEFROST, "df")):
                 if eid := src.eid(key):
                     ch = onoff(eid)
                     for h, (mins, n) in agg.on_minutes(ch, start, end).items():
                         out[h][short] = mins
                         out[h][short + "_n"] = n
+                    ivs[short] = agg.intervals(ch, end)
+                    if ch:
+                        first[short] = min(t for t, _ in ch)
                     if key == CONF_COMPRESSOR and hyd is not None and sid == hyd.sid:
                         comp_iv_hyd = agg.intervals(ch, end)
+            if self._pipes(src) and "comp" in ivs:
+                # 0.62.0: varmen time for time af rørfølerne – og af LG's egne følere for de samme minutter (til tjekket) –
+                # mens kompressoren kører eller afrimer, uden varmt vand (som COP-sammenligningen). Timer før kompressorens
+                # historik er None (ukendt), ikke 0
+                fl = [(x.last_updated.timestamp(), flow_lpm(_num(x.state), x.attributes.get("unit_of_measurement")))
+                      for x in changes(src.eid(CONF_FLOW_RATE))]
+
+                def nums(eid: str | None) -> list[tuple[float, float | None]]:
+                    return [(x.last_updated.timestamp(), _num(x.state)) for x in changes(eid)] if eid else []
+
+                prod, skip = ivs["comp"] + ivs.get("df", []), ivs.get("dhw", [])
+                pipe = agg.heat_by_hour(fl, nums(src.eid(CONF_PIPE_HP_OUT)), nums(src.eid(CONF_PIPE_HP_IN)), prod, skip, start, end,
+                                        WATER_KJ_PER_L_K, HEAT_FLOW_MIN_LPM)
+                lg = (agg.heat_by_hour(fl, nums(src.eid(CONF_FLOW)), nums(src.eid(CONF_RETURN)), prod, skip, start, end,
+                                       WATER_KJ_PER_L_K, HEAT_FLOW_MIN_LPM) if src.eid(CONF_FLOW) and src.eid(CONF_RETURN) else {})
+                known = first.get("comp", end)
+
+                def cover(r: dict[str, float] | None, h: int) -> float | None:
+                    if r is None or h < known:
+                        return None
+                    return round(r["q"], 3) if r["prod"] == 0 or r["min"] >= 0.9 * r["prod"] else None
+
+                for h in hours:
+                    out[h]["qp"] = cover(pipe.get(h), h)
+                    out[h]["ql"] = cover(lg.get(h), h)
             if eid := src.eid(CONF_UNIT_TEMP):
                 for h, v in agg.step_mean(attr_series(eid, src.conf.get(CONF_UNIT_TEMP_ATTR) or None, 0.0, False), start, end).items():
                     out[h]["ut"] = v
@@ -517,8 +602,15 @@ class Learning:
                     if b is not None:
                         e = b * s.el_backup["factor"]
                         s.el_backup["used_hours"] += 1
+                # 0.62.0: rørfølernes varme går forud for varmemåleren (LG), og en brud-dag bruges ikke (``_heat_check``)
+                q, q_src = val(s.eid(CONF_HEAT), "change"), None
+                if (qp := _num(sc.get("qp"))) is not None:
+                    q, q_src = qp, "rør"
+                hd = getattr(s, "heat_days", None) or {}
+                if hd and not (hd.get(dt_util.as_local(dt_util.utc_from_timestamp(ts)).date().isoformat()) or {}).get("ok", True):
+                    q, q_src = None, None
                 out[sid].append(Hour(
-                    ts=ts, q=val(s.eid(CONF_HEAT), "change"), e=e, t_out=val(outdoor, "mean"),
+                    ts=ts, q=q, q_src=q_src, e=e, t_out=val(outdoor, "mean"),
                     t_in=sum(tin) / len(tin) if tin and len(tin) >= max(1, len(indoor) // 2) else None,
                     t_flow=val(s.eid(CONF_FLOW), "mean"), t_ret=val(s.eid(CONF_RETURN), "mean"),
                     comp=sc.get("comp"), dhw=sc.get("dhw"), defrost=sc.get("df_n"), 
@@ -531,6 +623,29 @@ class Learning:
         self.plant_week = round(sum(week) / len(week), 2) if week else None
         # Målefejl (spring i måleren) sorteres fra
         return {sid: [h for h in hs if not ((h.q or 0) > 15 or (h.e or 0) > 8 or (h.q or 0) < -0.5)] for sid, hs in out.items()}
+
+    def _pipe_five_sync(self, s: SourceState, start: datetime, end: datetime) -> dict[int, float]:
+        """Rørfølernes varme pr. 5 minutter (kWh varme) af 5-minutters statistik: flow × (rør ud − rør ind) af middelværdierne
+        (0.62.0). Kun til portioner i stabil drift (``steady_slots``), hvor flow og temperaturer ligger roligt. Tom uden rørfølere."""
+        if not self._pipes(s):
+            return {}
+        po, pi, fe = s.eid(CONF_PIPE_HP_OUT), s.eid(CONF_PIPE_HP_IN), s.eid(CONF_FLOW_RATE)
+        st = statistics_during_period(self.hass, start, end, {po, pi, fe}, "5minute", {"temperature": "°C"}, {"mean"})
+        fst = self.hass.states.get(fe)
+        unit = fst.attributes.get("unit_of_measurement") if fst else None
+        m = {e: {int(_ts(x["start"])): v for x in st.get(e, []) if (v := _num(x.get("mean"))) is not None} for e in (po, pi, fe)}
+        out: dict[int, float] = {}
+        for t, f in m[fe].items():
+            a, b, lpm = m[po].get(t), m[pi].get(t), flow_lpm(f, unit)
+            if a is None or b is None or lpm is None:
+                continue
+            out[t] = round(lpm / 60.0 * WATER_KJ_PER_L_K * (a - b) * 300 / 3600, 4) if lpm >= HEAT_FLOW_MIN_LPM else 0.0
+        return out
+
+    def _bad_heat_day(self, s: SourceState) -> Any:
+        """Funktion: ligger tidspunktet på en dag, hvor varmemålingen havde et brud (``heat_days``)? (0.62.0)"""
+        bad = {d for d, v in (s.heat_days or {}).items() if not v.get("ok", True)}
+        return lambda ts: bool(bad) and dt_util.as_local(dt_util.utc_from_timestamp(ts)).date().isoformat() in bad
 
     def _steady_sync(self, s: SourceState) -> tuple[Fit, Fit, list[list[float]]]:
         """5-minutters portioner fra de seneste 14 dage lægges til de gemte; COP regnes på alle. Sidst i svaret: løftet
@@ -550,6 +665,14 @@ class Learning:
             for x in stats.get(stat_id, []):
                 five.setdefault(int(_ts(x["start"])), {})[key] = _num(x.get(fld))
         ret5 = {int(_ts(x["start"])): v for x in (stats.get(ret_id, []) if ret_id else []) if (v := _num(x.get("mean"))) is not None}
+        # 0.62.0: portionerne i stabil drift får rørfølernes varme (COP-modellen, løftet og isvagten); tabet ved opstart og
+        # afrimning regnes stadig af varmemåleren (et forhold i samme måling – og delvise portioner kan rørene ikke regne)
+        pq = self._pipe_five_sync(s, start, end)
+        five_lg = {t: dict(r) for t, r in five.items()} if pq else five
+        for t, q in pq.items():
+            if t in five:
+                five[t]["q"] = q
+        bad = self._bad_heat_day(s)
 
         def ivs(key: str) -> list[tuple[float, float]]:
             eid = s.eid(key)
@@ -563,14 +686,14 @@ class Learning:
         for sl in steady_slots(five, comp, defrost, dhw):
             s.slots[str(sl.ts)] = [round(sl.q, 4), round(sl.e, 4), round(sl.t_out, 2), round(sl.t_flow, 2), sl.run_min]
         cutoff = end.timestamp() - COLLECT_KEEP_DAYS * 86400
-        s.slots = {k: v for k, v in s.slots.items() if int(k) >= cutoff}
+        s.slots = {k: v for k, v in s.slots.items() if int(k) >= cutoff and not bad(int(k))}
         steady = fit_cop_steady([Slot(int(k), *v) for k, v in s.slots.items()])
         lift: list[list[float]] = []
         try:
             lift = fit_lift([Slot(int(k), *v) for k, v in s.slots.items() if int(k) in ret5], ret5, self._target_series_sync(s, start, end))
         except Exception:  # noqa: BLE001 – løftet er et tillæg; kalibreringen må ikke vælte på det
             _LOGGER.debug("%s: løftet kunne ikke læres", s.name, exc_info=True)
-        return steady, fit_cop_loss(steady, five, comp, defrost, dhw), lift
+        return steady, fit_cop_loss(steady, five_lg, comp, defrost, dhw), lift
 
     def _target_series_sync(self, s: SourceState, start: datetime, end: datetime) -> list[tuple[float, float]]:
         """Fremløbsmålet, som det har stået i varmepumpen: trinserie [(tid, °C)] fra historikken (climate: attributten
@@ -590,6 +713,8 @@ class Learning:
 
     def _source_input(self, s: SourceState, h: Hour) -> float | None:
         """Hvad en varmekilde gav huset i timen: varme hvis den måles (uden varmt vand), ellers el."""
+        if h.q_src == "rør":  # rørfølernes varme er allerede uden varmt vand (0.62.0)
+            return max(h.q, 0.0) if h.q is not None else None
         if s.eid(CONF_HEAT):
             if h.q is None:
                 return None

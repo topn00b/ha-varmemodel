@@ -146,6 +146,11 @@ class HydroControl:
         for stat_id, key, fld in ((heat, "q", "change"), (el, "e", "change"), (out, "t_out", "mean"), (flow, "t_flow", "mean")):
             for x in stats.get(stat_id, []):
                 five.setdefault(int(_ts(x["start"])), {})[key] = _num(x.get(fld))
+        # 0.62.0: isvagten vurderer rørfølernes varme (LG's egne følere målte ca. 60 % fra 1/12-2026 og gav en falsk »ice«)
+        for t, q in self._pipe_five_sync(s, start, end).items():
+            if t in five:
+                five[t]["q"] = q
+        bad = self._bad_heat_day(s)
 
         def ivs(key: str) -> list[tuple[float, float]]:
             eid = s.eid(key)
@@ -157,10 +162,10 @@ class HydroControl:
 
         defrost = ivs(CONF_DEFROST)
         new = {str(sl.ts): [round(sl.q, 4), round(sl.e, 4), round(sl.t_out, 2), round(sl.t_flow, 2), sl.run_min]
-               for sl in steady_slots(five, ivs(CONF_COMPRESSOR), defrost, ivs(CONF_DHW))}
+               for sl in steady_slots(five, ivs(CONF_COMPRESSOR), defrost, ivs(CONF_DHW)) if not bad(sl.ts)}
         now = end.timestamp()
         rows = {**dict(s.slots), **new}  # øjebliksbillede af de gemte + de nye
-        slots = [Slot(int(k), *v) for k, v in rows.items() if int(k) >= now - (ICE_REF_DAYS + 1) * 86400]
+        slots = [Slot(int(k), *v) for k, v in rows.items() if int(k) >= now - (ICE_REF_DAYS + 1) * 86400 and not bad(int(k))]
         cycles = frost_cycles(slots, (s.accepted.get("cop_steady") or {}).get("extra"))
         w = ice_watch(cycles, now, (self.air.get(f"ice:{s.sid}") or {}).get("hold"))
         w["fade"] = frost_fade([c for c in cycles if c["t"] >= now - ICE_REF_DAYS * 86400])
@@ -928,7 +933,8 @@ class HydroControl:
                 or (dfs is not None and dfs.state == "on") or now - (_num(hs.get("df_off_t")) or 0) < DHW_AFTER_S)
         running = comp.state == "on" if comp is not None else True  # uden kompressorføler: regn med drift, mens der styres
         smp = a.setdefault("q", [])
-        q = self._energy_kwh(s.eid(CONF_HEAT))
+        # 0.62.0: effekten måles af rørfølerne (Varmemodels egen tæller), ellers af varmemåleren
+        q = _num((self.air.get(f"heatflow:{s.sid}") or {}).get("rør")) if self._pipes(s) else self._energy_kwh(s.eid(CONF_HEAT))
         p_min = _num((s.accepted.get("min_power") or {}).get("value"))
         if running and not busy and q is not None:
             old = next((x for x in reversed(smp) if now - x[0] >= APPR_TRIM_S), None)

@@ -4442,3 +4442,60 @@ async def test_cop_compare_counts_no_heat_while_compressor_stands(ha: HomeAssist
     ha.states.async_set("binary_sensor.afrim", "on")
     c.cop_compare_tick(s, now=t + 330)
     assert c.cop_compare(s)["nu_kw"]["central"] < 0
+
+
+async def test_pipe_heat_is_collected_used_for_learning_and_breaks_are_flagged(ha: HomeAssistant) -> None:
+    """0.62.0: varmen time for time regnes af rørfølerne (flow × rør ud − rør ind, mens kompressoren kører) og af LG's egne
+    følere for de samme minutter. Læringen bruger rørenes varme; en dag, hvor forholdet LG ÷ rør springer, bruges ikke, og der
+    kommer én besked. LG's egen varmemåler (heat_energy) røres ikke."""
+    from homeassistant.components.recorder.models import StatisticMeanType
+    from homeassistant.components.recorder.statistics import async_import_statistics
+
+    ha.states.async_set("binary_sensor.kompressor", "on")
+    ha.states.async_set("sensor.flow", "15.0", {"unit_of_measurement": "L/min", "state_class": "measurement"})
+    ha.states.async_set("sensor.ror_ud", "35.0", {"unit_of_measurement": "°C", "state_class": "measurement"})
+    ha.states.async_set("sensor.ror_ind", "30.0", {"unit_of_measurement": "°C", "state_class": "measurement"})
+    ha.states.async_set("sensor.lg_ud", "33.0", {"unit_of_measurement": "°C", "state_class": "measurement"})
+    ha.states.async_set("sensor.lg_ind", "30.0", {"unit_of_measurement": "°C", "state_class": "measurement"})
+    await async_wait_recording_done(ha)
+    hyd = {**HYD, "flow_rate": "sensor.flow", "pipe_hp_out": "sensor.ror_ud", "pipe_hp_in": "sensor.ror_ind",
+           "flow_temp": "sensor.lg_ud", "return_temp": "sensor.lg_ind"}
+    e = MockConfigEntry(domain=DOMAIN, title="Hus", version=2, data=HOUSE, subentries_data=[_sub(hyd, "source")])
+    e.add_to_hass(ha)
+    assert await ha.config_entries.async_setup(e.entry_id)
+    await ha.async_block_till_done()
+    c = e.runtime_data
+    s = next(iter(c.sources.values()))
+    h0 = int(time.time() // 3600 * 3600)
+    _, per = c._collect_sync(h0 - 3600, h0 + 3 * 3600)
+    nxt = per[s.sid][h0 + 3600]
+    assert abs(nxt["qp"] - 15 / 60 * 4.186 * 5) < 0.01 and abs(nxt["ql"] - 15 / 60 * 4.186 * 3) < 0.01
+    # Læringen: timen med rørenes varme bruger den (og varmt vand trækkes ikke fra igen)
+    end = dt_util.utcnow().replace(minute=0, second=0, microsecond=0)
+    t1 = end - timedelta(hours=30)
+    meta = {"source": "recorder", "statistic_id": "sensor.ude", "unit_of_measurement": "°C", "has_sum": False,
+            "mean_type": StatisticMeanType.ARITHMETIC, "name": None, "unit_class": "temperature"}
+    async_import_statistics(ha, meta, [{"start": t1 + timedelta(hours=i), "mean": 4.0, "min": 4.0, "max": 4.0} for i in range(3)])
+    await async_wait_recording_done(ha)
+    k1 = str(int(t1.timestamp()))
+    s.collected[k1] = {"comp": 60.0, "dhw": 30.0, "qp": 4.0, "ql": 2.4}
+    hs = {h.ts: h for h in (await ha.async_add_executor_job(c._hours_sync))[s.sid]}
+    h1 = hs[int(t1.timestamp())]
+    assert h1.q == 4.0 and h1.q_src == "rør" and c._source_input(s, h1) == 4.0
+    # Tjekket dag for dag: fem rolige dage, så et spring (LG viser 60 % af rørene) → brud og én besked
+    loc = dt_util.get_default_time_zone()
+    from datetime import datetime as _dt
+    base = (dt_util.now() - timedelta(days=7)).replace(hour=12, minute=0, second=0, microsecond=0)
+    for i, ratio in enumerate([1.0, 0.98, 1.02, 0.99, 1.0, 0.6]):
+        ts = int(_dt.combine((base + timedelta(days=i)).date(), _dt.min.time(), loc).timestamp()) + 12 * 3600
+        s.collected[str(ts)] = {"qp": 10.0, "ql": 10.0 * ratio}
+    c._heat_check()
+    bad = [d for d, v in s.heat_days.items() if not v["ok"]]
+    assert len(bad) == 1 and s.heat_days[bad[0]]["lg_rør"] == 0.6
+    assert (c.air.get("varsel") or {}).get("drift", {}).get(f"varmemaaling:{s.sid}")
+    # en brud-dag bruges ikke til læring
+    bad_ts = next(int(k) for k, v in s.collected.items() if v.get("ql") == 6.0)
+    async_import_statistics(ha, meta, [{"start": dt_util.utc_from_timestamp(bad_ts), "mean": 4.0, "min": 4.0, "max": 4.0}])
+    await async_wait_recording_done(ha)
+    hs = {h.ts: h for h in (await ha.async_add_executor_job(c._hours_sync))[s.sid]}
+    assert hs[bad_ts].q is None

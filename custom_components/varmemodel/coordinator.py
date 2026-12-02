@@ -1072,6 +1072,10 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
         for h in list(q):
             dhw = ((s.collected.get(str(h)) or {}).get("dhw") or 0.0) if s.eid(CONF_HEAT) else 0.0
             q[h] = max(q[h], 0.0) * (1 - min(dhw, 60.0) / 60)
+        # 0.62.0: rørfølernes varme (uden varmt vand), hvor timen er opsamlet – den samme varme, rummodellerne lærer af
+        for h in range(int(start) // 3600 * 3600, int(end), 3600):
+            if (qp := _num((s.collected.get(str(h)) or {}).get("qp"))) is not None:
+                q[h] = max(qp, 0.0)
         return q, {h: sum(v) / len(v) for h, v in tsum.items()}
 
     def _held_num(self, eid: str | None) -> tuple[float | None, bool]:

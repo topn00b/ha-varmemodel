@@ -76,6 +76,7 @@ class SourceState:
     health: dict[str, Any] = field(default_factory=dict)  # dagens driftstal (starter, korte kørsler, afrimninger …)
     ice: dict[str, Any] = field(default_factory=dict)  # isvagten: de seneste cyklussers ydelse mod husets egne tidligere
     last_hours: list[Hour] = field(default_factory=list)
+    heat_days: dict[str, dict[str, Any]] = field(default_factory=dict)  # varmemålingens tjek dag for dag (0.62.0, ``heat_days``)
     el_backup: dict[str, Any] = field(default_factory=dict)  # faktor og timer for den supplerende elmåler
 
     def eid(self, key: str) -> str | None:

@@ -53,6 +53,7 @@ class Hour:
     uv: float | None = None  # UV-indeks, middel (> 0 = dagslys)
     humidity: float | None = None  # relativ luftfugtighed ude, % (styrer afrimning)
     t_plant: float | None = None  # varmecentralens rumtemperatur (uopvarmet kælder/teknikrum), °C
+    q_src: str | None = None  # »rør«: ``q`` er rørfølernes varme uden varmt vand (0.62.0); None: varmemåleren (med varmt vand)
 
 
 @dataclass
@@ -683,6 +684,38 @@ def fit_cop_steady(slots: list[Slot], min_n: int = 100, min_runs: int = 20) -> F
          "value_is": "COP i stabil drift ved 0 °C ude, 35 °C fremløb og 4 kW",
          "method": "5-minutters portioner fra 10 min efter start til afrimning, varmt vand eller stop; vægtet efter varme; usikkerhed pr. kørsel"},
     )
+
+
+HEAT_DAY_TOL = 0.15  # LG ÷ rør må flytte sig så meget fra niveauet, før dagen er et brud (0.62.0)
+HEAT_DAY_MIN_KWH = 3.0  # en dag vurderes først med så meget varme fra rørfølerne
+
+
+def heat_days(days: list[tuple[str, float, float]], tol: float = HEAT_DAY_TOL, min_kwh: float = HEAT_DAY_MIN_KWH) -> dict[str, dict[str, Any]]:
+    """Varmemålingens tjek dag for dag (0.62.0). ``days`` = [(dag, kWh varme LG, kWh varme rør)], ældste først, kun hele dage.
+
+    Forholdet LG ÷ rør er normalt stabilt (de måler samme vand). Flytter det sig mere end ``tol`` fra niveauet (medianen af
+    de seneste gode dage), er det et brud: en af målekæderne har ændret sig, og dagen bruges ikke til læring. Ligger to
+    brud-dage i træk inden for ``tol`` af hinanden, er det et nyt, stabilt niveau: den anden dag er god igen. Dage med under
+    ``min_kwh`` varme vurderes ikke."""
+    out: dict[str, dict[str, Any]] = {}
+    good: list[float] = []
+    prev_bad: float | None = None
+    for day, ql, qp in days:
+        if qp < min_kwh or ql <= 0:
+            continue
+        r = ql / qp
+        ref = median(good[-5:]) if good else None
+        if ref is None or abs(r / ref - 1) <= tol:
+            ok, prev_bad = True, None
+        elif prev_bad is not None and abs(r / prev_bad - 1) <= tol:
+            ok, prev_bad, good = True, None, []  # nyt niveau
+        else:
+            ok, prev_bad = False, r
+        if ok:
+            good.append(r)
+        out[day] = {"lg_rør": round(r, 2), "ok": ok, "niveau": round(median(good[-5:]), 2) if good else round(ref or r, 2),
+                    "kwh_rør": round(qp, 1), "kwh_lg": round(ql, 1)}
+    return out
 
 
 def fit_cop_loss(steady: Fit, five: dict[int, dict[str, float | None]], comp: list[tuple[float, float]],

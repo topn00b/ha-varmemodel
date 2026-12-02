@@ -595,7 +595,7 @@
             "loop_meter_supply_temp": "Optional. The heat meter's supply sensor. Shown at the manifold supply on the plant card.",
             "loop_meter_return_temp": "Optional. The heat meter's return sensor. Shown at the manifold return on the plant card.",
             "pipe_hp_out": "Optional. A pipe sensor on the water leaving the heat pump, before a T-piece or buffer. Varmemodel holds it through short dropouts, shows it with the manifold's sensors and gives the heat pump's ΔT and how much the flow is mixed down.",
-            "pipe_hp_in": "Optional. A pipe sensor on the water going back into the heat pump. Gives the heat pump's ΔT and how much the return is mixed.",
+            "pipe_hp_in": "Optional. A pipe sensor on the water going back into the heat pump. Gives the heat pump's ΔT and how much the return is mixed. With both pipe sensors and the flow, Varmemodel learns from the pipe sensors' heat (0.62.0).",
             "dhw_heater": "A binary sensor that is on while the electric booster heater in the tank runs. A heat-up by the booster alone then runs to the target, and its electricity counts in the price per degree.",
             "dhw_heater_power": "Its power in W or kW. Without it, the number “Booster heater power” is used while it runs.",
             "water_meter": "A meter that counts litres or m³ up. With it, the tank's loss is learned only in hours without water use.",

@@ -6,6 +6,7 @@ import math
 import random
 
 from custom_components.varmemodel.calibration import (
+    heat_days,
     Hour,
     Slot,
     calibrate,
@@ -754,3 +755,17 @@ def test_a_drop_right_after_the_air_unit_stops_is_not_airing() -> None:
     assert unit_stops([(0, 900.0), (300, 300.0)]) == [300]  # kraftig nedskruning tæller
     assert unit_stops([(0, 900.0), (300, 500.0)]) == []  # en mindre gør ikke
     assert unit_stops([(0, 120.0), (300, 10.0)]) == []  # under 150 W kørte den ikke rigtigt
+
+
+def test_heat_days_break_and_new_level() -> None:
+    """0.62.0: forholdet LG ÷ rør dag for dag (husets egne tal 26/11–2/12-2026: 0,92–1,01, så 2,60, da rørfølerne var flyttet,
+    og 0,60 bagefter). Et spring er et brud – dagen bruges ikke. To dage i træk på samme nye niveau: det nye niveau gælder."""
+    rows = [("2026-11-26", 9.7, 10.0), ("2026-11-27", 10.1, 10.0), ("2026-11-28", 9.2, 10.0), ("2026-11-29", 9.9, 10.0),
+            ("2026-11-30", 9.5, 10.0), ("2026-12-01", 26.0, 10.0), ("2026-12-02", 24.0, 40.0), ("2026-12-03", 24.4, 40.0),
+            ("2026-12-04", 24.0, 40.0), ("2026-12-05", 1.0, 2.0)]
+    d = heat_days(rows)
+    assert all(d[x]["ok"] for x in ("2026-11-26", "2026-11-27", "2026-11-28", "2026-11-29", "2026-11-30"))
+    assert not d["2026-12-01"]["ok"] and d["2026-12-01"]["lg_rør"] == 2.6
+    assert not d["2026-12-02"]["ok"]  # 0,60 – endnu ikke et stabilt niveau
+    assert d["2026-12-03"]["ok"] and d["2026-12-03"]["niveau"] == 0.61 and d["2026-12-04"]["ok"]
+    assert "2026-12-05" not in d  # for lidt varme til at vurdere

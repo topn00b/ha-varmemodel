@@ -595,7 +595,7 @@
             "loop_meter_supply_temp": "Valgfri. Varmemålerens fremløbsføler. Vises ved fordelerens fremløb på anlæg-kortet.",
             "loop_meter_return_temp": "Valgfri. Varmemålerens returføler. Vises ved fordelerens retur på anlæg-kortet.",
             "pipe_hp_out": "Valgfri. En rørføler på vandet ud af varmepumpen, før et T-stykke eller en buffer. Varmemodel holder den over korte udfald, viser den sammen med fordelerens følere og giver varmepumpens ΔT og hvor meget fremløbet blandes ned.",
-            "pipe_hp_in": "Valgfri. En rørføler på vandet tilbage ind i varmepumpen. Giver varmepumpens ΔT og hvor meget returen blandes.",
+            "pipe_hp_in": "Valgfri. En rørføler på vandet tilbage ind i varmepumpen. Giver varmepumpens ΔT og hvor meget returen blandes. Med begge rørfølere og flowet lærer Varmemodel af rørfølernes varme (0.62.0).",
             "dhw_heater": "En binær føler, der er on, mens elpatronen i tanken kører. Så kører en opvarmning med elpatronen alene færdig til målet, og dens el tæller med i prisen pr. grad.",
             "dhw_heater_power": "Dens effekt i W eller kW. Uden den regnes med tallet »Elpatronens effekt«, mens den kører.",
             "water_meter": "En måler, der tæller liter eller m³ op. Med den læres tankens tab kun i timer, hvor der ikke er brugt vand.",

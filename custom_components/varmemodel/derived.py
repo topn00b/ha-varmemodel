@@ -121,6 +121,13 @@ class Derived:
         if t0 is not None and k0 is not None:
             dt = min(max(0.0, now - t0), HEAT_MAX_STEP_S)
             st["total"] = round(float(st.get("total") or 0.0) + k0 * dt / 3600.0, 5)
+        # Rørfølernes varme som tæller (0.62.0, opvarmningens loft måler effekten af den): kun mens kompressoren kører eller
+        # afrimer, som COP-sammenligningen
+        kr0 = _num(st.get("kw_rør"))
+        if t0 is not None and kr0 is not None:
+            st["rør"] = round(float(st.get("rør") or 0.0) + kr0 * min(max(0.0, now - t0), HEAT_MAX_STEP_S) / 3600.0, 5)
+        kr = self.central_kw_now(s)
+        st["kw_rør"] = None if kr is None else (0.0 if self._producing(s) is False else kr)
         st["t"], st["kw"] = now, kw
         self.cop_compare_tick(s, now)
 
