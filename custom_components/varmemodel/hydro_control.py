@@ -1565,8 +1565,11 @@ class HydroControl:
         dt = kw / (flow * WATER_KJ_PER_L_K / 60.0) if kw is not None and flow and flow > 0.5 else None
         tmp = {k: (_num(z.state) if (z := self.hass.states.get(e)) is not None else None) if (e := s.eid(c)) else None
                for k, c in (("ind", CONF_LOOP_METER_SUPPLY), ("retur", CONF_LOOP_METER_RETURN))}
+        # 0.58.1: ved en genstart sætter Home Assistant målerens sidste tal igen (fx fra MQTT) – det er ikke et nyt telegram
+        restored = t < self._started + 60  # type: ignore[attr-defined]
         return {"flow": round(flow, 2) if flow is not None else None, "kw": round(kw, 2) if kw is not None else None,
-                "dt": round(dt, 2) if dt is not None else None, **tmp, "t": round(t), "gammel": time.time() - t > LOOP_METER_FRESH_S}
+                "dt": round(dt, 2) if dt is not None else None, **tmp, "t": round(t),
+                "gammel": restored or time.time() - t > LOOP_METER_FRESH_S}
 
     def loop_meter_ids(self, s: SourceState) -> list[str]:
         return [e for c in (CONF_LOOP_METER_FLOW, CONF_LOOP_METER_POWER, CONF_LOOP_METER_SUPPLY, CONF_LOOP_METER_RETURN) if (e := s.eid(c))]

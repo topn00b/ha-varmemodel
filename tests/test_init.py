@@ -4402,4 +4402,8 @@ async def test_two_cops_side_by_side_heat_pump_sensors_and_manifold(ha: HomeAssi
     ha.states.async_set("binary_sensor.vv", "off")
     ha.states.async_set("sensor.m_flow", "1.02", {"unit_of_measurement": "m³/h"})
     ha.states.async_set("sensor.m_kw", "6.0", {"unit_of_measurement": "kW"})
+    c._started = time.time() - 600  # noqa: SLF001 – telegrammet kom efter starten
     assert c.manifold_kw_now(s) == (6.0, "varmemåler")
+    # 0.58.1: et tal, der blot er sat igen ved en genstart, er ikke en ny måling
+    c._started = time.time()  # noqa: SLF001
+    assert c.manifold_kw_now(s)[1] == "fordeler"
