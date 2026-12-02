@@ -1005,3 +1005,30 @@ def test_floor_plan_holds_rooms_in_blocked_hours_on_balance() -> None:
     assert "blokerede timer" in bal.reason and bal.cost_kr > eco.cost_kr and not bal.problems
     none = make_plan(hs, M, [room], 20.5, red_allowance=1.0, hold_hours=[], priority="balance")
     assert all(h["heat_kw"] == 0 for h in none.hours if h["blocked"])
+
+
+def _closed_floor_case(bad_now: float, shares: bool = True):
+    """2/12-2026 kl. 14: rummene med telestat står over lukketemperaturen (gulv + bånd), kun badet (altid åbent, lille andel)
+    kan tage varme – og en lang blokering venter. Varmepumpens laveste effekt 2,65 kW."""
+    m = SourceModel(heat_loss_w_k=76, gains_w=0, p_max=3.2, p_min=2.65, emission_kw_k=0.3, flow_c0=35.3, flow_slope=-0.12)
+    hs = hours(14, t_out=lambda i: 5.0, blocked=lambda i: 1 <= i <= 9)
+    mk = lambda n, t, sh, tc: PlanRoom(name=n, t_now=t, t_min=20.0, heat_now=0.03, heat_delayed=0.02, cool_per_hk=0.006,  # noqa: E731
+                                       margin=0.2, share=sh if shares else None, t_close=tc if shares else None)
+    rooms = [mk("Stue", 21.3, 0.45, 21.0), mk("Gang", 21.4, 0.40, 21.0), mk("Bad", bad_now, 0.15, None)]
+    return make_plan(hs, m, rooms, 20.0, flow_margin=0.0)
+
+
+def test_no_heat_when_only_a_small_open_loop_could_take_it() -> None:
+    """0.60.0 (brugeren 2/12-2026: »at køre varmepumpen for et rum som allerede er over måltemp virker som fråds«): kan de åbne
+    kredse ikke tage varmepumpens laveste effekt, og er intet rum under sit krav, varmes der ikke i timen – heller ikke som
+    forvarmning. Uden målte andele (ingen viden om kredsene) varmes der som før."""
+    p = _closed_floor_case(20.4)
+    assert p.hours[0]["heat_kw"] == 0 and p.hours[0].get("lukket")
+    assert "venter" in p.reason and "lukketemperatur" in p.reason
+    assert _closed_floor_case(20.4, shares=False).hours[0]["heat_kw"] > 0  # samme situation uden kredsviden: varmer som før
+
+
+def test_heats_for_a_real_need_even_with_closed_floors() -> None:
+    """Er et rum under sit krav (badet under gulvet), er det et reelt behov: timen bruges, selv om kun dens kreds er åben."""
+    p = _closed_floor_case(19.8)
+    assert p.hours[0]["heat_kw"] > 0 and not p.hours[0].get("lukket")

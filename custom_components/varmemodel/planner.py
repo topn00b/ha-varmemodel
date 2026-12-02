@@ -599,6 +599,58 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
             fmax = model.flow_c0 + model.flow_slope * h.t_out + flow_margin
             pcap[i] = min(model.p_max, max(model.p_min, (fmax - target) * model.emission_kw_k))
 
+    # Gulvene tager kun varme gennem åbne kredse (0.60.0 – brugeren 2/12-2026: »at køre varmepumpen for et rum som allerede er
+    # over måltemp virker som fråds«). Står rummene med telestat ved deres lukketemperatur (gulv + bånd), kan kun de altid
+    # åbne kredse tage varme. Kan de åbne kredse ikke tage varmepumpens laveste effekt, kører den i korte ture med højt
+    # fremløb (2/12: kun badet åbent, 0,2 kW i gulvet, 38–40 °C og ture på 10–20 min). Sådan en time får kun varme, når et
+    # rum er under sit krav – et reelt behov. Uden målte andele og telestater gælder det ikke (ingen viden om kredsene).
+    sh = [r for r in rooms if r.share]
+    s_all = sum(r.share or 0.0 for r in sh)
+    s_tele = sum(r.share or 0.0 for r in sh if r.t_close is not None)
+    gated = s_all > 0 and s_tele > 0
+    gate = [True] * n
+
+    def starts(sim: dict[str, list[float]], i: int) -> dict[str, float]:
+        """Rummenes temperatur ved begyndelsen af time i."""
+        return {r.name: (sim[r.name][i - 1] if i > 0 else r.t_now) for r in rooms}
+
+    def taking(st: dict[str, float]) -> float:
+        """Den del af gulvet, der tager varme (målte andele): de altid åbne kredse og de åbne telestat-kredse, hvis andel
+        løftes som i simuleringen (højst 3×)."""
+        open_t = sum(r.share or 0.0 for r in sh if r.t_close is not None and st[r.name] < r.t_close)
+        return min(1.0, (s_all - s_tele + min(s_tele, 3.0 * open_t)) / s_all)
+
+    def floors(sim: dict[str, list[float]]) -> list[bool]:
+        """Pr. time: kan gulvene tage varmepumpens laveste effekt – eller er et rum under sit krav ved timens start?"""
+        if not gated:
+            return [True] * n
+        out = []
+        for i in range(n):
+            st = starts(sim, i)
+            out.append(taking(st) * pcap[i] >= model.p_min - 1e-9 or any(st[r.name] < limit(r, i) + _mg(r, i) for r in rooms))
+        return out
+
+    def reaches(r: PlanRoom, sim: dict[str, list[float]], j: int) -> bool:
+        """Varme i time j når rummet: dets kreds er åben ved timens start (rum uden telestat: altid)."""
+        return not (r.share and r.t_close is not None and starts(sim, j)[r.name] >= r.t_close)
+
+    def drop_closed() -> float:
+        """Fjern varmen i timer, hvor gulvene ikke kan tage den – forfra, da en senere time kan åbne, når en tidligere
+        falder væk. Giver den fjernede varme (kWh)."""
+        gone = 0.0
+        for _ in range(n + 1):
+            g = floors(simulate_rooms(rooms, hours, q, past_q))
+            i = next((k for k in range(n) if q[k] > 0 and not g[k]), None)
+            if i is None:
+                gate[:] = g
+                break
+            gone += q[i]
+            q[i] = 0.0
+            for j in orphans():
+                gone += q[j]
+                q[j] = 0.0
+        return gone
+
     def add_cost(i: int, amount: float) -> float:
         """Ekstra el-pris (kr) for at lægge ``amount`` kWh mere i time i."""
         p0, p1 = q[i], q[i] + amount
@@ -610,7 +662,7 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
         """Læg en portion i den billigste kandidat-time. Giver mængden tilbage (0 = ingen plads)."""
         best, best_c, best_a = None, float("inf"), 0.0
         for i in cands:
-            if not usable(i):
+            if not usable(i) or not gate[i]:
                 continue
             a = max(STEP, model.p_min * av[i] * fg[i]) if q[i] == 0 else STEP
             c = add_cost(i, a) / a
@@ -621,14 +673,19 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
         q[best] += best_a
         return best_a
 
-    # 2) vandfyldning til husets behov
+    # 2) vandfyldning til husets behov – kun i timer, hvor gulvene kan tage varmen (regnet uden ny varme)
+    if gated and rooms:
+        gate[:] = floors(simulate_rooms(rooms, hours, q, past_q))
     need = sum(demand)
     guard = 0
     while sum(q) < need - 1e-6 and guard < 2000:
         guard += 1
         if not add_cheapest(free, need - sum(q)):
-            plan.warnings.append("behovet kan ikke dækkes i de frie timer")
+            # Lukkede gulve er ikke mangel på timer: rummene er varme nok – det ses i rummenes forudsigelse
+            if all(gate[i] for i in free):
+                plan.warnings.append("behovet kan ikke dækkes i de frie timer")
             break
+    closed_kwh = drop_closed() if gated and rooms else 0.0
 
     # 3) rummene: kommer et rum under min + usikkerhed, lægges varme i den billigste frie time før.
     #    Kan en time ikke rettes (fx rød lige nu, eller timerne før er fulde), springes netop den time
@@ -654,11 +711,16 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
         if extra.get(r.name, 0.0) >= cap:
             skip.update((r.name, k) for k in range(i_bad, n))
             continue
-        added = add_cheapest([j for j in reversed(free) if j <= i_bad], STEP)
+        if gated:
+            gate[:] = floors(sim)
+        added = add_cheapest([j for j in reversed(free) if j <= i_bad and reaches(r, sim, j)], STEP)
         if added:
             extra[r.name] = extra.get(r.name, 0.0) + added
         else:
             skip.add((r.name, i_bad))
+
+    if gated and rooms:
+        closed_kwh += drop_closed()
 
     # 3b) skær overskud væk: husets behov er kun et udgangspunkt. Holder rummene sig over kravet uden en portion
     #     (fordi de er varme nu, eller gulvet har varme gemt), fjernes den – dyreste først. Så sænkes effekten og
@@ -755,6 +817,7 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
             plan.problems.append({"rum": r.name, "ts": hours[k].ts, "temp": round(s[k], 1), "grænse": round(limit(r, k), 1),
                                   "under": round(limit(r, k) - s[k], 2), "fra_ts": hours[first].ts, "blokeret": bool(hours[k].blocked),
                                   "gh": round(sum(short), 2), "timer": sum(1 for v in short if v > 0)})
+    shut = floors(plan.rooms) if gated else [True] * n
     pq, plan.preload, pre_txt = _preload_window(hours, q, lab, red_spans)
     for i, h in enumerate(hours):
         p = round(q[i], 2)  # kWh varme i timen (= kW i en hel time)
@@ -772,7 +835,8 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
                            "preload": round(pq[i], 2), **({"free": round(fr[i], 2)} if 0 < fr[i] < 1 else {}),
                            **({"dhw": round(1 - av[i] / fr[i], 2)} if fr[i] > 0 and av[i] < fr[i] - 1e-9 else {}),
                            **({"frost": round(fg[i], 3)} if abs(fg[i] - 1) >= 0.005 else {}),
-                           **({"hold": True} if i in held else {}), **_wind_out(h)})
+                           **({"hold": True} if i in held else {}),
+                           **({"lukket": True} if not shut[i] and fr[i] > 0 and p == 0 else {}), **_wind_out(h)})
         plan.heat_kwh += p
         plan.el_kwh += e_el
         plan.cost_kr += e_el * h.price
@@ -782,6 +846,16 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
     notes: list[str] = []
     if pre_txt:
         notes.append(pre_txt)
+    first_shut = next((i for i in range(n) if not shut[i] and fr[i] > 0), None)
+    if first_shut is not None:
+        last_shut = first_shut
+        while last_shut + 1 < n and not shut[last_shut + 1] and fr[last_shut + 1] > 0:
+            last_shut += 1
+        clk = lambda ts: lab(ts).split("kl. ")[-1]  # noqa: E731
+        notes.append(f"venter {lab(hours[first_shut].ts)}–{clk(hours[last_shut].ts + 3600)}: rummene står ved telestaternes "
+                     f"lukketemperatur, og de åbne kredse kan ikke tage varmepumpens laveste effekt ({model.p_min:.2f} kW)")
+    if closed_kwh >= 0.5:
+        notes.append(f"{closed_kwh:.1f} kWh varme ikke lagt i timer, hvor gulvene ikke kan tage den")
     if plan.trimmed_kwh >= 0.5:
         notes.append(f"{plan.trimmed_kwh:.1f} kWh varme skåret fra, fordi rummene forudsiges at holde uden")
     if held:
