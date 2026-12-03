@@ -5,7 +5,7 @@
 const fs = require('fs');
 // --expect fil.json: funktionslisten – hver korttype skal vise sine afsnit (overskrifter); --write-expect fil.json skriver den
 const argv = process.argv.slice(2); const flag = (n) => { const i = argv.indexOf(n); return i < 0 ? null : argv.splice(i, 2)[1]; };
-const expectPath = flag('--expect'); const writeExpect = flag('--write-expect');
+const expectPath = flag('--expect'); const writeExpect = flag('--write-expect'); const svgDir = flag('--svg');
 const [dumpPath, jsPath = __dirname + '/../custom_components/varmemodel/frontend/varmemodel-cards.js'] = argv;
 const dump = JSON.parse(fs.readFileSync(dumpPath, 'utf8')).map((x) => x.result);
 const [states, ereg, dreg, dash] = dump;
@@ -73,6 +73,8 @@ for (const W of [1400, 420]) {
       const m = html.match(/Fejl i kortet: ([^<]*)/);
       if (m) { console.log(`FEJL [${W}px, k=${k}] ${where} · ${cfg.type}: ${m[1]}`); bad++; }
       if (W === 1400) titles(cfg.type, html, mask);
+      // --svg mappe: anlægskortets tegning gemmes, så layoutet kan ses (bred og smal)
+      if (svgDir && k === 0 && cfg.type === 'custom:varmemodel-anlaeg-card') { const sv = html.match(/<svg class="an"[\s\S]*?<\/svg>/); if (sv) fs.writeFileSync(`${svgDir}/anlaeg-${W}-${cards.indexOf(cards.find((x) => x[1] === cfg))}.svg`, sv[0]); }
     }
   }
 }

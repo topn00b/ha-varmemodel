@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.62.1';
+  const VERSION = '0.63.0';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -1511,6 +1511,14 @@
         if (fa.kilde === 'varmemåler' && mt) {
           if (mt.ind != null) p.mb = [`måler ${fmt(mt.ind, 0)} °C`, fe, { bg: BL }];
           if (mt.retur != null) p.mc = [`måler ${fmt(mt.retur, 0)} °C`, fe, { bg: BL }];
+          // 0.63.0: flowet i kortslutningen = gulvkredsens målte flow − varmepumpens flow (varmepumpen melder ca. 5 L/min, når der intet flow er)
+          const lg = fr === null ? null : fr > 6 ? fr : 0;
+          if (fv !== null && lg !== null) {
+            const df = fv - lg;
+            p.byp = Math.abs(df) < 0.8 ? { t1: 'intet flow', t2: `(${fmt(fv, 1)} ≈ ${fmt(lg, 1)} L/min)`, on: false }
+              : df > 0 ? { t1: `retur → fremløb ${fmt(df, 1)} L/min`, t2: `${Math.round((100 * df) / fv)} % af gulvets vand blandes ind`, on: true }
+              : { t1: `fremløb → retur ${fmt(-df, 1)} L/min`, t2: `${Math.round((-100 * df) / lg)} % af VP's vand går uden om`, on: true };
+          }
         } else if (mt && mt.gammel && mt.kl) {
           const tt = whenM(mt.kl).replace('kl. ', '');
           if (mt.ind != null) p.mb = [`måler ${fmt(mt.ind, 0)} °C · ${tt}`, fe, { cls: 'usikker' }];
@@ -1624,8 +1632,9 @@
         const bp = !!c.bypass, bf = !!c.buffer;
         g += PATH('M280 260 H928', 'hot', true) + PATH('M930 470 H284', 'cold', true);
         if (bp) {
-          g += PATH(bf ? 'M480 273 V370 H670 V428' : 'M480 273 V457', 'ovl', true, true) + TEE(480, 260) + TX(480, 236, c.bypass_name || 'kortslutning', 'm c');
-          g += TX(492, bf ? 392 : 360, 'fremløb → retur', 'm') + TX(492, bf ? 410 : 378, 'eller baglæns træk', 'm');
+          g += PATH(bf ? 'M480 273 V370 H670 V428' : 'M480 273 V457', p.byp && !p.byp.on ? 'idle' : 'ovl', true, true) + TEE(480, 260) + TX(480, 236, c.bypass_name || 'kortslutning', 'm c');
+          g += p.byp ? TX(492, bf ? 392 : 360, p.byp.t1, 'm', p.byp.on ? ` style="fill:${YE};font-weight:700"` : '') + TX(492, bf ? 410 : 378, p.byp.t2, 'm')
+            : TX(492, bf ? 392 : 360, 'fremløb → retur', 'm') + TX(492, bf ? 410 : 378, 'eller baglæns træk', 'm');
         }
         if (p.pump) g += '<rect x="560" y="220" width="160" height="80" rx="40" class="comp"/>' + TX(640, 252, sc.pump_name || 'Pumpe', 'ttl') + P(640, 280, 136, p.pump, 28);
         if (p.loopflow) g += p.pump ? P(640, 322, 224, p.loopflow, 26) : P(1015, 470, 150, p.loopflow, 26);
@@ -1686,8 +1695,11 @@
         g += PILL(1000, by + 76, 184, 34, ctx, sc.climate) + PILL(1000, by + 120, 184, 34, `el ${fmt(sc.el_power ? kW(h, sc.el_power) * 1000 : null, 0)} W`, sc.el_power) + TX(1000, by + 156, this.airPlan(h, s), 'm c');
         if (rows.length) { const ys = rows.map((r) => r.y); g += PATH(`M1100 ${by + 40} H1125 V${Math.max(...ys)}`, 'air'); for (const yy of ys) g += PATH(`M1125 ${yy} H1148`, 'air', true); }
       }
-      const H = Math.max(main ? 680 : 840, y + 10);
-      g += this.legend(300, Math.max(main ? 590 : 740, H - 90), 4, air.length) + TX(300, Math.max(main ? 650 : 806, H - 30), 'Tryk på en værdi for detaljer og historik', 'm');
+      // 0.63.0: står de tre COP'er i boksen under diagrammet (y 578–662), kommer forklaringen under den – før lå de oven i hinanden
+      const cmpB = main && p.cmp ? 1 : 0;
+      const H = Math.max(main ? (cmpB ? 770 : 680) : 840, y + 10);
+      const ly = Math.max(cmpB ? 692 : main ? 590 : 740, H - 90);
+      g += this.legend(cmpB ? 20 : 300, ly, 4, air.length) + TX(cmpB ? 20 : 300, ly + 60, 'Tryk på en værdi for detaljer og historik', 'm');
       return { w: 1500, h: H, g };
     }
     _setK(k) { this._k = +k || 0; this._persist(); this._draw(true); }
@@ -2079,8 +2091,9 @@
         const bp = !!c.bypass, bf = !!c.buffer;
         g += PATH('M440 360 V776', 'hot', true) + PATH('M80 780 V364', 'cold', true);
         if (bp) {
-          g += PATH(bf ? 'M427 450 H300 V560 H152' : 'M427 450 H93', 'ovl', true, true) + TEE(440, 450) + TX(424, 482, c.bypass_name || 'kortslutning', 'm r');
-          g += TX(bf ? 170 : 200, bf ? 632 : 440, 'fremløb ↔ retur', 'm');
+          g += PATH(bf ? 'M427 450 H300 V560 H152' : 'M427 450 H93', p.byp && !p.byp.on ? 'idle' : 'ovl', true, true) + TEE(440, 450) + TX(424, 482, c.bypass_name || 'kortslutning', 'm r');
+          g += p.byp ? TX(bf ? 170 : 200, bf ? 632 : 440, p.byp.t1, 'm', p.byp.on ? ` style="fill:${YE};font-weight:700"` : '') + TX(bf ? 170 : 200, bf ? 650 : 458, p.byp.t2, 'm')
+            : TX(bf ? 170 : 200, bf ? 632 : 440, 'fremløb ↔ retur', 'm');
         }
         if (p.pump) g += '<rect x="370" y="500" width="140" height="70" rx="35" class="comp"/>' + TX(450, 530, sc.pump_name || 'Pumpe', 'ttl') + P(440, 554, 112, p.pump, 24);
         // 0.61.1: gulvkredsens flow (»målt … L/min · … kW«, ca. 220 px tekst) til venstre for røret under pumpen – før 150 bred
