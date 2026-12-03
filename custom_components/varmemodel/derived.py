@@ -38,6 +38,10 @@ from .const import (
     CONF_FLOW,
     CONF_ELECTRICITY,
     CONF_FLOW_RATE,
+    CONF_LOOP_METER_DT,
+    CONF_LOOP_METER_ENERGY,
+    CONF_LOOP_METER_VOLUME,
+    LOOP_METER_FRESH_S,
     CONF_OUTDOOR,
     CONF_PIPE_HP_IN,
     CONF_PIPE_HP_OUT,
@@ -160,6 +164,64 @@ class Derived:
 
     COP_KINDS = ("lg", "central", "måler")
 
+    def meter_counters(self, s: SourceState) -> dict[str, Any] | None:
+        """Energimålerens tællere (0.64.0): volumen i liter, energi i kWh, ΔT i K og telegrammets tid. None uden volumentæller.
+        Tiden er None, når tallet kun er sat igen ved en genstart (ikke et nyt telegram)."""
+        ve = s.eid(CONF_LOOP_METER_VOLUME)
+        if not ve or (vs := self.hass.states.get(ve)) is None:
+            return None
+        v = _num(vs.state)
+        if v is None:
+            return None
+        u = str(vs.attributes.get("unit_of_measurement") or "").strip().lower()
+        v_l = v * 1000.0 if u in ("m³", "m3") else v
+        t = max(vs.last_reported.timestamp() if getattr(vs, "last_reported", None) else 0.0, vs.last_updated.timestamp())
+        if t < self._started + 60:  # type: ignore[attr-defined]
+            t = None
+        kwh = None
+        if ee := s.eid(CONF_LOOP_METER_ENERGY):
+            es = self.hass.states.get(ee)
+            if es is not None and (e := _num(es.state)) is not None:
+                eu = str(es.attributes.get("unit_of_measurement") or "").strip()
+                kwh = e * 1000.0 if eu == "MWh" else e / 1000.0 if eu == "Wh" else e
+        dtk = self._state_num(s.eid(CONF_LOOP_METER_DT) or "")
+        if dtk is None:
+            m = self.loop_meter(s)  # type: ignore[attr-defined]
+            dtk = _num((m or {}).get("dt"))
+        return {"v": v_l, "kwh": kwh, "dt": dtk, "t": t}
+
+    def _meter_interval_tick(self, s: SourceState, st: dict[str, Any], now: float, el: float | None, dhw: bool) -> None:
+        """Energimålerens varme mellem to telegrammer (0.64.0): litrene × ΔT (snit af de to telegrammer) × 4,186. Alt vand,
+        der er løbet imellem, kommer med – ikke kun øjebliksbilledet. El for samme tidsrum. Intervaller med varmt vand eller
+        længere end LOOP_METER_FRESH_S tæller ikke i COP'en; »q_alle« tæller alle intervaller til kontrollen mod energitælleren."""
+        mc = self.meter_counters(s)
+        if mc is None or mc["t"] is None:
+            return
+        mv = st.get("mv") or {}
+        mv["vv"] = bool(mv.get("vv")) or dhw
+        t0 = _num(mv.get("t"))
+        if t0 is not None and mc["t"] <= t0:
+            st["mv"] = mv
+            return
+        if t0 is not None and 0 < mc["t"] - t0 <= LOOP_METER_FRESH_S:
+            v0, d0 = _num(mv.get("v")), _num(mv.get("dt"))
+            dts = [x for x in (d0, mc["dt"]) if x is not None]
+            if v0 is not None and dts and 0.0 <= mc["v"] - v0 < 5000.0:
+                q = (mc["v"] - v0) * WATER_KJ_PER_L_K * max(0.0, sum(dts) / len(dts)) / 3600.0
+                st["q_alle"] = round(float(st.get("q_alle") or 0.0) + q, 4)
+                e0 = _num(mv.get("el"))
+                de_ = el - e0 if el is not None and e0 is not None and 0.0 <= el - e0 < 5.0 else None
+                if not mv["vv"] and de_ is not None:
+                    a = st.setdefault("måler", {"q": 0.0, "e": 0.0, "min": 0.0})
+                    a["q"] = round(float(a["q"]) + q, 4)
+                    a["e"] = round(float(a["e"]) + de_, 4)
+                    a["min"] = round(float(a["min"]) + (mc["t"] - t0) / 60.0, 1)
+        if mc["kwh"] is not None and _num(st.get("m0")) is None:
+            st["m0"] = mc["kwh"]
+        if mc["kwh"] is not None:
+            st["m1"] = mc["kwh"]
+        st["mv"] = {"t": mc["t"], "v": mc["v"], "dt": mc["dt"], "el": el, "vv": dhw}
+
     def _producing(self, s: SourceState) -> bool | None:
         """Kompressoren kører eller afrimer. None uden kompressorføler."""
         ce = s.eid(CONF_COMPRESSOR)
@@ -180,15 +242,22 @@ class Derived:
         day = loc.date().isoformat()
         if st.get("day") != day:
             if st.get("day"):
-                st["igår"] = {k: st.get(k) for k in ("day", "fra", *self.COP_KINDS)}
-            st.update({"day": day, "fra": loc.isoformat(timespec="minutes"), **{k: {"q": 0.0, "e": 0.0, "min": 0.0} for k in self.COP_KINDS}})
+                st["igår"] = {k: st.get(k) for k in ("day", "fra", "q_alle", "m0", "m1", *self.COP_KINDS)}
+            # energitælleren: døgnet starter ved sidste kendte stand (m1), så tællerens døgn og den talte varme dækker det samme
+            st.update({"day": day, "fra": loc.isoformat(timespec="minutes"), "q_alle": 0.0, "m0": st.get("m1"),
+                       **{k: {"q": 0.0, "e": 0.0, "min": 0.0} for k in self.COP_KINDS}})
         el = self._state_num(s.eid(CONF_ELECTRICITY) or "")
         dhw = (de := s.eid(CONF_DHW)) is not None and (z := self.hass.states.get(de)) is not None and z.state == "on"
         t0, e0 = _num(st.get("t")), _num(st.get("el"))
+        vol = bool(s.eid(CONF_LOOP_METER_VOLUME))
+        if vol:
+            self._meter_interval_tick(s, st, now, el, dhw)
         if t0 is not None and not st.get("vv"):
             dt = min(max(0.0, now - t0), HEAT_MAX_STEP_S)
             de_ = el - e0 if el is not None and e0 is not None and 0.0 <= el - e0 < 5.0 else None
             for k in self.COP_KINDS:
+                if k == "måler" and vol:
+                    continue  # 0.64.0: energimålerens varme tælles pr. telegram af volumentælleren
                 kw = _num((st.get("kw") or {}).get(k))
                 if kw is None or de_ is None:
                     continue
@@ -219,6 +288,10 @@ class Derived:
                 e = float(a.get("e") or 0.0)
                 out[k] = {"kwh_varme": round(float(a.get("q") or 0.0), 2), "kwh_el": round(e, 2), "minutter": round(float(a.get("min") or 0.0)),
                           "cop": round(float(a.get("q") or 0.0) / e, 2) if e >= 0.2 else None}
+            # 0.64.0: energitællerens døgn mod den talte varme (alle intervaller, også med varmt vand)
+            m0, m1 = _num(d.get("m0")), _num(d.get("m1"))
+            if m0 is not None and m1 is not None and d.get("q_alle") is not None:
+                out["tæller"] = {"kwh_varme": round(m1 - m0, 1), "talt": round(float(d.get("q_alle") or 0.0), 2)}
             return out if any(out[k]["cop"] is not None for k in self.COP_KINDS) else None
 
         m = self.loop_meter(s)  # type: ignore[attr-defined]
@@ -228,7 +301,9 @@ class Derived:
                 "måler_gammel": bool(m.get("gammel")) if m else None,
                 "forklaring": {"lg": "varmepumpens egne følere: flow × (ud − ind), trin på ca. 0,8 K",
                                "central": "varmecentralens rørfølere ved varmepumpen: flow × (rør ud − rør ind)",
-                               "måler": "gulvkredsens energimåler – kun minutter med et friskt telegram"}}
+                               "måler": ("gulvkredsens energimåler: liter mellem to telegrammer × ΔT – alt vand, der er løbet imellem"
+                                         if s.eid(CONF_LOOP_METER_VOLUME) else "gulvkredsens energimåler – kun minutter med et friskt telegram"),
+                               "tæller": "energimålerens egen tæller (hele kWh) mod den talte varme – skal følges ad over et døgn"}}
 
     def heat_flow_state(self, s: SourceState) -> dict[str, Any]:
         st = self.air.get(f"heatflow:{s.sid}") or {}

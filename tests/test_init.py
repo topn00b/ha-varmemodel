@@ -4531,3 +4531,36 @@ async def test_pump_test_switch_runs_the_loop_pump_for_an_hour(ha: HomeAssistant
     c.settings[f"{s.sid}.loop_pump_test_since"] -= 3601
     await c._pump_apply(s, time.time() + 3600)  # (kompressoren stoppede for længe siden: intet efterløb)
     assert calls == [("off", "input_boolean.pumpe")] and not c.flag("loop_pump_test", s)
+
+
+async def test_meter_heat_counted_from_volume_between_telegrams(ha: HomeAssistant) -> None:
+    """0.64.0: med varmemålerens volumentæller tælles varmen af litrene mellem to telegrammer × ΔT (snit) – ikke af
+    øjebliksbilledet – og el for samme tidsrum. Energitælleren vises som døgnets kontrol. Intervaller med varmt vand tæller
+    ikke i COP'en, men i kontrollen."""
+    for e, v, u in (("sensor.m_vol", "1.000", "m³"), ("sensor.m_dt", "4.0", "K"), ("sensor.m_kwh", "500", "kWh"),
+                    ("sensor.m_flow", "1.0", "m³/h"), ("sensor.el_tal", "100.0", "kWh")):
+        ha.states.async_set(e, v, {"unit_of_measurement": u})
+    ha.states.async_set("binary_sensor.vv", "off")
+    c, s = await _lv_entry(ha, extra_source={"electricity_energy": "sensor.el_tal", "loop_meter_flow": "sensor.m_flow",
+                                             "loop_meter_volume": "sensor.m_vol", "loop_meter_energy": "sensor.m_kwh",
+                                             "loop_meter_dt": "sensor.m_dt", "dhw": "binary_sensor.vv"})
+    c._started = time.time() - 600
+    c.air.pop(f"copcmp4:{s.sid}", None)
+    t = time.time()
+    c.cop_compare_tick(s, now=t)
+    ha.states.async_set("sensor.m_vol", "1.060", {"unit_of_measurement": "m³"})
+    ha.states.async_set("sensor.el_tal", "100.3", {"unit_of_measurement": "kWh"})
+    c.cop_compare_tick(s, now=t + 60)
+    st = c.air[f"copcmp4:{s.sid}"]
+    assert abs(st["måler"]["q"] - 60 * 4.186 * 4.0 / 3600) < 1e-3 and abs(st["måler"]["e"] - 0.3) < 1e-6
+    # varmt vand i intervallet: ikke i COP'en, men i kontrollen
+    ha.states.async_set("binary_sensor.vv", "on")
+    c.cop_compare_tick(s, now=t + 90)
+    ha.states.async_set("binary_sensor.vv", "off")
+    ha.states.async_set("sensor.m_vol", "1.120", {"unit_of_measurement": "m³"})
+    ha.states.async_set("sensor.m_kwh", "501", {"unit_of_measurement": "kWh"})
+    c.cop_compare_tick(s, now=t + 120)
+    assert abs(st["måler"]["q"] - 60 * 4.186 * 4.0 / 3600) < 1e-3
+    assert abs(st["q_alle"] - 2 * 60 * 4.186 * 4.0 / 3600) < 1e-3
+    d = c.cop_compare(s)
+    assert d["i_dag"]["tæller"] == {"kwh_varme": 1.0, "talt": round(st["q_alle"], 2)}

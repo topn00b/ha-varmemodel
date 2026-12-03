@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.63.0';
+  const VERSION = '0.64.0';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -1468,6 +1468,9 @@
       if (cd) {
         const cv = (k) => num((cd[k] || {}).cop), old = cc['måler_gammel'] && cc['måler_sidst'];
         p.cmpT = `COP uden varmt vand ${cc.i_dag ? 'i dag' : 'i går'}`;
+        // 0.64.0: energitællerens døgn mod den talte varme – skal følges ad
+        const tl = cd['tæller'];
+        p.cmpCnt = tl ? `tæller ${fmt(num(tl.kwh_varme), 0)} / talt ${fmt(num(tl.talt), 1)} kWh` : null;
         p.cmp = [['LG-følere', [fmt(cv('lg'), 2), ct]], ['rørfølere VP', [fmt(cv('central'), 2), ct]],
           ['energimåler', [old ? `${cv('måler') == null ? '–' : fmt(cv('måler'), 2)} · ${whenM(cc['måler_sidst'])}` : fmt(cv('måler'), 2), ct, { cls: old ? 'usikker' : '' }]]];
       } else p.cmp = null;
@@ -1515,9 +1518,10 @@
           const lg = fr === null ? null : fr > 6 ? fr : 0;
           if (fv !== null && lg !== null) {
             const df = fv - lg;
-            p.byp = Math.abs(df) < 0.8 ? { t1: 'intet flow', t2: `(${fmt(fv, 1)} ≈ ${fmt(lg, 1)} L/min)`, on: false }
-              : df > 0 ? { t1: `retur → fremløb ${fmt(df, 1)} L/min`, t2: `${Math.round((100 * df) / fv)} % af gulvets vand blandes ind`, on: true }
-              : { t1: `fremløb → retur ${fmt(-df, 1)} L/min`, t2: `${Math.round((-100 * df) / lg)} % af VP's vand går uden om`, on: true };
+            // 0.64.0: korte linjer, så teksten står fri af stregen ned til bufferen
+            p.byp = Math.abs(df) < 0.8 ? { t1: 'intet flow', t2: `${fmt(fv, 1)} ≈ ${fmt(lg, 1)} L/min`, on: false }
+              : df > 0 ? { t1: 'retur → fremløb', t2: `${fmt(df, 1)} L/min · ${Math.round((100 * df) / fv)} %`, on: true }
+              : { t1: 'fremløb → retur', t2: `${fmt(-df, 1)} L/min · ${Math.round((-100 * df) / lg)} %`, on: true };
           }
         } else if (mt && mt.gammel && mt.kl) {
           const tt = whenM(mt.kl).replace('kl. ', '');
@@ -1627,7 +1631,7 @@
         g += BOX(580, 20, 300, 116, 'Energi i dag') + TX(636, 64, 'kWh varme', 'm c') + TX(730, 64, 'kWh el', 'm c') + TX(824, 64, 'COP', 'm c');
         g += P(636, 88, 88, p.vdag, 28) + P(730, 88, 88, p.edag, 28) + P(824, 88, 80, p.copd, 28) + TX(730, 124, p.igaar, 'm c');
         // 0.59.1: de tre COP'er i egen boks under diagrammet (fri plads til venstre for luft-luft-boksene)
-        if (p.cmp) { g += BOX(20, 578, 860, 84, p.cmpT); p.cmp.forEach(([l, v], i) => { g += TX(160 + i * 290, 614, l, 'm c') + P(160 + i * 290, 642, 220, v, 28); }); }
+        if (p.cmp) { g += BOX(20, 578, 860, 84, p.cmpT); p.cmp.forEach(([l, v], i) => { g += TX(160 + i * 290, 614, i === 2 && p.cmpCnt ? `${l} · ${p.cmpCnt}` : l, 'm c') + P(160 + i * 290, 642, 220, v, 28); }); }
         // kredsløb: fremløb øverst, retur nederst; buffer, kortslutning og pumpe efter opsætningen
         const bp = !!c.bypass, bf = !!c.buffer;
         g += PATH('M280 260 H928', 'hot', true) + PATH('M930 470 H284', 'cold', true);
@@ -2111,10 +2115,10 @@
         g += P(95, 846, 160, p.dthus) + P(260, 846, 150, p.ab) + P(425, 846, 150, p.dc);
         if (p.ab || p.dc) g += TX(260, 886, p.balTxt, 'm c', D.bal ? ` style="fill:${GR};font-weight:700"` : '');
         // titlen står ved y+26 (stor skrift) – etiketterne under den med luft, ellers rører de hinanden
-        g += BOX(10, 915, 500, p.cmp ? 210 : 122, 'Energi i dag') + TX(95, 966, 'kWh varme', 'm c') + TX(260, 966, 'kWh el', 'm c') + TX(425, 966, 'COP', 'm c');
+        g += BOX(10, 915, 500, p.cmp ? (p.cmpCnt ? 224 : 210) : 122, 'Energi i dag') + TX(95, 966, 'kWh varme', 'm c') + TX(260, 966, 'kWh el', 'm c') + TX(425, 966, 'COP', 'm c');
         g += P(95, 992, 140, p.vdag, 30) + P(260, 992, 120, p.edag, 30) + P(425, 992, 100, p.copd, 30) + TX(260, 1026, p.igaar, 'm c');
-        if (p.cmp) { g += TX(260, 1054, p.cmpT, 'm c'); p.cmp.forEach(([l, v], i) => { g += TX(95 + i * 165, 1076, l, 'm c') + P(95 + i * 165, 1100, 150, v, 24); }); }
-        y = p.cmp ? 1156 : 1070;
+        if (p.cmp) { g += TX(260, 1054, p.cmpT, 'm c'); p.cmp.forEach(([l, v], i) => { g += TX(95 + i * 165, 1076, l, 'm c') + P(95 + i * 165, 1100, 150, v, 24); }); if (p.cmpCnt) g += TX(260, 1122, `energimåler: ${p.cmpCnt}`, 'm c'); }
+        y = p.cmp ? (p.cmpCnt ? 1170 : 1156) : 1070;
       }
       const block = (s) => {
         const ds = s.rooms.map((r) => room(h, vm, r)); const chk = ds.filter((d) => d.chk); const hit = chk.filter((d) => d.status === 'ramt').length;
