@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.64.0';
+  const VERSION = '0.65.0';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -1096,7 +1096,7 @@
       sw('red_blocks', 'Rød: ingen varme'); sw('im_cold', 'Jeg fryser'); sw('vacation', 'Ferie');
       { const e = vm.e('vacation_drop'); if (e) o += row('Ferie sænker gulvene med', numSel(h, e, '°C')); }
       for (const s2 of vm.sources.filter((x) => x.kind === 'hydronic')) {
-        for (const [k, n] of [['thermostat_control', 'Varmemodel styrer termostaterne'], ['circulation_stop', 'Cirkulation efter stop'], ['bath_now', 'Bad nu'], ['loop_pump_test', 'Test gulvkredsens pumpe (1 time)']]) {
+        for (const [k, n] of [['thermostat_control', 'Varmemodel styrer termostaterne'], ['circulation_stop', 'Cirkulation efter stop'], ['bath_now', 'Bad nu'], ['loop_pump_test', 'Test gulvkredsens pumpe (1 time)'], ['loop_pump_off_test', 'Sluk gulvkredsens pumpe (test, 1 time)']]) {
           const e = s2.e(k); const x = st(h, e); if (!x) continue; const u = (x.attributes || {}).until;
           o += row(n, `<button class="tg2${x.state === 'on' ? ' on' : ''}" data-act="${esc(e)}">${x.state === 'on' ? 'on' : 'off'}</button>${x.state === 'on' && u ? ` <span class="mut sm">til ${esc(when(u))}</span>` : ''}`);
         }
@@ -1221,6 +1221,9 @@
       const hyd = vm && vm.sources.find((x) => x.kind === 'hydronic');
       const e = hyd ? hyd.e('loop_pump_test') : null;
       if (e && st(h, e) && !out.some((a) => a.entity === e)) out.push({ entity: e, name: `Test ${(this.sc(hyd.name).pump_name || 'pumpe').toLowerCase()}` });
+      // 0.65.0: og »Sluk pumpe« – forsøg med varmepumpens egen pumpe alene (slår sig selv fra efter en time)
+      const eo = hyd ? hyd.e('loop_pump_off_test') : null;
+      if (eo && st(h, eo) && !out.some((a) => a.entity === eo)) out.push({ entity: eo, name: `Sluk ${(this.sc(hyd.name).pump_name || 'pumpe').toLowerCase()}` });
       return out;
     }
     body(h, vm) {

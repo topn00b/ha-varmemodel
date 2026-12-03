@@ -504,6 +504,9 @@
       "circulation_stop": {
         "name": "Circulation after a stop"
       },
+      "loop_pump_off_test": {
+        "name": "Stop floor loop pump (test)"
+      },
       "loop_pump_test": {
         "name": "Test floor loop pump"
       },

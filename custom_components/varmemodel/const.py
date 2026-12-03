@@ -234,6 +234,7 @@ VACATION_FLOOR_MIN = 10.0
 HOUSE_SWITCHES = (RED_BLOCKS, IM_COLD, VACATION)
 TIMED_SWITCHES = {IM_COLD: "boost_hours"}  # kontakter, der slår sig selv fra: indstillingen med antal timer
 PUMP_TEST = "loop_pump_test"  # pr. vandbåren kilde med pumpekontakt: kør gulvkredsens pumpe nu (test) – slår sig selv fra (0.62.1)
+PUMP_OFF_TEST = "loop_pump_off_test"  # pr. vandbåren kilde med pumpekontakt: sluk gulvkredsens pumpe nu (test), også mens varmepumpen kører – slår sig selv fra (0.65.0)
 PUMP_TEST_H = 1.0  # testen af gulvkredsens pumpe slår sig selv fra efter så mange timer
 BATH_NOW = "bath_now"  # »Bad nu« pr. vandbåren kilde med tankføler – Varmemodels egen kontakt med udløb efter »Bad nu gælder højst«
 CONF_ROOM_HUMIDITY = "humidity"  # valgfri: rummets luftfugtighed (%) – til udluftningsrådet (0.53.0)

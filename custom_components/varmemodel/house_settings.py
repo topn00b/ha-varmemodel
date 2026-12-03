@@ -12,6 +12,7 @@ from typing import Any
 from .common import SourceState, _num
 from .const import (
     BATH_NOW,
+    PUMP_OFF_TEST,
     PUMP_TEST,
     PUMP_TEST_H,
     CONF_BLOCK_ENTITY,
@@ -54,7 +55,7 @@ class HouseSettings:
     def _timed_hours(self, key: str) -> float | None:
         if key == BATH_NOW:
             return self.setting("dhw_boost_hours")
-        if key == PUMP_TEST:
+        if key in (PUMP_TEST, PUMP_OFF_TEST):
             return PUMP_TEST_H
         return self.setting(TIMED_SWITCHES[key]) if key in TIMED_SWITCHES else None
 
@@ -74,7 +75,7 @@ class HouseSettings:
     def _expire_flags(self, now: float) -> bool:
         """Kontakter med udløb, hvis tid er gået, slås fra (gemmes ved næste gennemregning). True = noget udløb."""
         gone = False
-        timed = (*TIMED_SWITCHES, BATH_NOW, PUMP_TEST)
+        timed = (*TIMED_SWITCHES, BATH_NOW, PUMP_TEST, PUMP_OFF_TEST)
         for k in [k for k in self.settings if k.endswith("_since")]:
             base = k[: -len("_since")]
             key = base.split(".", 1)[1] if "." in base else base

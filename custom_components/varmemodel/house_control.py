@@ -34,6 +34,7 @@ from .const import (
     CONF_COMPRESSOR,
     CONF_FLOW_RATE,
     CONF_LOOP_PUMP_SWITCH,
+    PUMP_OFF_TEST,
     PUMP_TEST,
     CONF_LOOP_RETURN,
     CONF_LOOP_SUPPLY,
@@ -316,15 +317,20 @@ class HouseControl:
         want, why = pump_wanted(comp, since, self.source_on(s), self.circulation(s), circ_on, now,
                                 hp_pump=hps.state if hps is not None else None, hp_flow=self.hp_flow(s), loop_on=cur == "on")
         test = self.flag(PUMP_TEST, s)
+        off_test = self.flag(PUMP_OFF_TEST, s)
         if test:
             want, why = True, "test (knap)"
+        elif off_test:
+            # 0.65.0: brugerens forsøg – pumpen står, også mens varmepumpen kører (varmepumpens egen pumpe trækker alene)
+            want, why = False, "slukket (test)"
         ctl = bool(self.settings.get(f"{s.sid}.{HYDRO_SWITCH}"))
         prev = self.pump_state(s)
         rec = {"ønsket": want, "hvorfor": why, "står": cur, "styrer": ctl, "skrevet": prev.get("skrevet"),
-               **({"test": True} if test or (prev.get("test") and cur == "on" and not want) else {})}
+               **({"test": True} if test or (prev.get("test") and cur == "on" and not want) else {}),
+               **({"sluk_test": True} if off_test else {})}
         # Tænd må den altid (to pumper i serie skal ikke presse mod hinanden); sluk kun, når Varmemodel styrer – eller når
         # det var testen, der tændte den (0.62.1)
-        if cur in ("on", "off") and (cur == "on") != want and (ctl or want or prev.get("test")):
+        if cur in ("on", "off") and (cur == "on") != want and (ctl or want or prev.get("test") or off_test):
             try:
                 await self.hass.services.async_call(sw.split(".")[0], "turn_on" if want else "turn_off", {"entity_id": sw}, blocking=True)
                 rec["skrevet"] = {"t": round(now), "til": "on" if want else "off", "hvorfor": why}

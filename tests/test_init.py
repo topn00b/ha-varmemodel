@@ -4564,3 +4564,35 @@ async def test_meter_heat_counted_from_volume_between_telegrams(ha: HomeAssistan
     assert abs(st["q_alle"] - 2 * 60 * 4.186 * 4.0 / 3600) < 1e-3
     d = c.cop_compare(s)
     assert d["i_dag"]["tæller"] == {"kwh_varme": 1.0, "talt": round(st["q_alle"], 2)}
+
+
+async def test_pump_off_test_stops_the_loop_pump_while_the_heat_pump_runs(ha: HomeAssistant) -> None:
+    """0.65.0: »Sluk gulvkredsens pumpe (test)« slukker pumpen, også mens kompressoren kører og varmepumpen har flow;
+    »Test« og »Sluk« udelukker hinanden; efter en time tænder flow-reglen pumpen igen."""
+    calls: list = []
+    ha.services.async_register("input_boolean", "turn_on", lambda call: calls.append(("on", call.data["entity_id"])))
+    ha.services.async_register("input_boolean", "turn_off", lambda call: calls.append(("off", call.data["entity_id"])))
+    ha.states.async_set("binary_sensor.kompressor", "on")
+    ha.states.async_set("input_boolean.pumpe", "on")
+    hyd = {**HYD, "loop_pump_switch": "input_boolean.pumpe"}
+    e = MockConfigEntry(domain=DOMAIN, title="Hus", version=2, data=HOUSE, subentries_data=[_sub(hyd, "source")])
+    e.add_to_hass(ha)
+    assert await ha.config_entries.async_setup(e.entry_id)
+    await ha.async_block_till_done()
+    c = e.runtime_data
+    s = next(iter(c.sources.values()))
+    sw_off = next(x.entity_id for x in er.async_entries_for_config_entry(er.async_get(ha), e.entry_id)
+                  if x.domain == "switch" and x.unique_id.endswith("loop_pump_off_test"))
+    sw_on = next(x.entity_id for x in er.async_entries_for_config_entry(er.async_get(ha), e.entry_id)
+                 if x.domain == "switch" and x.unique_id.endswith("loop_pump_test"))
+    await ha.services.async_call("switch", "turn_on", {"entity_id": sw_on}, blocking=True)
+    await ha.services.async_call("switch", "turn_on", {"entity_id": sw_off}, blocking=True)
+    await ha.async_block_till_done()
+    assert not c.flag("loop_pump_test", s) and c.flag("loop_pump_off_test", s)
+    assert ("off", "input_boolean.pumpe") in calls and c.pump_state(s)["hvorfor"] == "slukket (test)"
+    # en time senere: testen er slut, kompressoren kører → pumpen tændes igen
+    ha.states.async_set("input_boolean.pumpe", "off")
+    calls.clear()
+    c.settings[f"{s.sid}.loop_pump_off_test_since"] -= 3601
+    await c._pump_apply(s, time.time())
+    assert calls == [("on", "input_boolean.pumpe")] and not c.flag("loop_pump_off_test", s)
