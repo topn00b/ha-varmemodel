@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.65.0';
+  const VERSION = '0.66.0';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -1949,7 +1949,7 @@
       return (this._fhc[key] || {}).data || {};
     }
     // Graf 12 t tilbage og 12 t frem: målt fremløb (ud) og retur (ind), målet som trappe, planens timer frem, loftet,
-    // kompressor i drift (bjælke forneden) og blokerede timer (rød baggrund)
+    // og tre spor forneden: blokeret, kompressor on og gulvkredsens pumpe (0.66.0)
     flowChart(h, main, fs, f) {
       const hist = this.flowHist(h, main, f);
       const now = Date.now(), t0 = now - 12 * 3600000, t1 = now + 12 * 3600000;
@@ -1963,39 +1963,41 @@
       // Røde perioder med kvarterer (fx 06:30–10:15); ældre versioner har kun timerne
       const reds = (pa['røde_perioder'] || []).map((x) => [Date.parse(x.fra), Date.parse(x.til)]).filter((x) => !isNaN(x[0]) && !isNaN(x[1]));
       const vals = [...ud, ...ind, ...tg].map((x) => x.v).concat(fut.map((x) => x.v), [fs.loft, fs.mål, fs.bund]).filter((x) => x !== null && x !== undefined);
-      const lo = Math.floor(Math.min(20, ...vals) / 2) * 2, hi = Math.ceil(Math.max(34, ...vals) / 2) * 2;
-      const W = 640, H = 190, L = 30, R = 10, T = 8, B = 30;
-      const X = (t) => L + ((Math.min(Math.max(t, t0), t1) - t0) / (t1 - t0)) * (W - L - R), Y = (v) => T + (1 - (v - lo) / (hi - lo)) * (H - T - B);
+      const lo = Math.floor((Math.min(...vals) - 1) / 2) * 2, hi = Math.ceil((Math.max(...vals) + 1) / 2) * 2;
+      // 0.66.0: mindre lærred (større tekst på mobil), og tilstande som tre spor under grafen i stedet for baggrundsstriber
+      const W = 480, L = 78, R = 8, T = 8, P = 170, PB = T + P, LN = PB + 26, LH = 10, LG = 15, H = LN + 3 * LG + 2;
+      const B = H - PB;
+      const X = (t) => L + ((Math.min(Math.max(t, t0), t1) - t0) / (t1 - t0)) * (W - L - R), Y = (v) => T + (1 - (v - lo) / (hi - lo)) * P;
       const hhmm = (t) => { const d = new Date(t); return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
-      let g = '';
-      // Blokerede timer (rød), fortid og fremtid
-      const redBox = (a, b) => `<rect x="${X(a)}" y="${T}" width="${Math.max(0, X(b) - X(a))}" height="${H - T - B}" fill="#d6453d" opacity="0.12"/>`;
-      if (reds.length) { for (const [a, b] of reds) if (b > t0 && a < t1) g += redBox(a, b); }
-      else for (const x of [...past, ...fut]) if (x.b && x.t + 3600000 > t0 && x.t < t1) g += redBox(x.t, x.t + 3600000);
-      for (let v = lo; v <= hi; v += 2) g += `<line x1="${L}" x2="${W - R}" y1="${Y(v)}" y2="${Y(v)}" stroke="var(--divider-color,#888)" stroke-width="0.5"/>` + (v % 4 === 0 ? `<text x="${L - 4}" y="${Y(v) + 4}" text-anchor="end" class="ax">${v}</text>` : '');
-      const h0 = Math.ceil(t0 / 3600000) * 3600000;
-      for (let t = h0; t <= t1; t += 3 * 3600000) g += `<line x1="${X(t)}" x2="${X(t)}" y1="${T}" y2="${H - B}" stroke="var(--divider-color,#888)" stroke-width="0.3"/><text x="${X(t)}" y="${H - 8}" text-anchor="middle" class="ax">${hhmm(t)}</text>`;
-      // Gulvkredsen står (alle telestater lukket): grå baggrund – så kan varmen ikke komme ud i huset, og varmepumpen
-      // savtakker i sin egen kreds (1/12-2026)
-      let poff = null;
-      for (const x of [...pump, { t: now, s: 'end' }]) { if (poff !== null && x.t > poff) g += `<rect x="${X(poff)}" y="${T}" width="${Math.max(1, X(x.t) - X(poff))}" height="${H - T - B}" fill="#8a8f98" opacity="0.18"/>`; poff = x.s === 'off' ? Math.max(x.t, t0) : null; }
-      // Kompressor i drift: bjælke forneden
-      let on = null;
-      for (const x of [...comp, { t: now, s: 'end' }]) { if (on !== null && x.t > on) { g += `<rect x="${X(on)}" y="${H - B + 2}" width="${Math.max(1, X(x.t) - X(on))}" height="5" fill="${OR}" opacity="0.8"/>`; } on = x.s === 'on' ? Math.max(x.t, t0) : null; }
+      let g = '<style>.fx{font-size:13px;fill:var(--secondary-text-color,#999)}.fl{font-size:12px;fill:var(--secondary-text-color,#999)}</style>';
+      for (let v = lo; v <= hi; v += 2) g += `<line x1="${L}" x2="${W - R}" y1="${Y(v)}" y2="${Y(v)}" stroke="var(--divider-color,#888)" stroke-width="0.5" opacity="${v % 4 === 0 ? 0.8 : 0.35}"/>` + (v % 4 === 0 ? `<text x="${L - 5}" y="${Y(v) + 4}" text-anchor="end" class="fx">${v}°</text>` : '');
+      const h0 = Math.ceil(t0 / (3 * 3600000)) * 3 * 3600000;
+      for (let t = h0; t <= t1; t += 3 * 3600000) g += `<line x1="${X(t)}" x2="${X(t)}" y1="${T}" y2="${PB}" stroke="var(--divider-color,#888)" stroke-width="0.4" opacity="0.6"/><text x="${X(t)}" y="${PB + 16}" text-anchor="middle" class="fx">${hhmm(t)}</text>`;
+      // Spor: blokeret (rød), kompressor on (orange), gulvkredsens pumpe kører (blå)
+      const lane = (i, label, segs, col) => {
+        const y = LN + i * LG;
+        let r = `<text x="${L - 5}" y="${y + LH - 1}" text-anchor="end" class="fl">${label}</text><rect x="${L}" y="${y}" width="${W - L - R}" height="${LH}" fill="var(--divider-color,#888)" opacity="0.15" rx="2"/>`;
+        for (const [a, b] of segs) if (b > t0 && a < t1) r += `<rect x="${X(a)}" y="${y}" width="${Math.max(1.5, X(b) - X(a))}" height="${LH}" fill="${col}" rx="1"/>`;
+        return r;
+      };
+      const runs = (ev, want) => { const out = []; let st = null; for (const x of [...ev, { t: now, s: 'end' }]) { if (st !== null && x.t > st) out.push([st, x.t]); st = x.s === want ? Math.max(x.t, t0) : null; } return out; };
+      const blk = reds.length ? reds : [...past, ...fut].filter((x) => x.b).map((x) => [x.t, x.t + 3600000]);
+      g += lane(0, 'blokeret', blk, '#d6453d') + lane(1, 'kompressor', runs(comp, 'on'), OR);
+      if (pump.length) g += lane(2, 'gulvkreds', runs(pump, 'on'), BL);
       const line = (pts, col, w, dash) => { const p2 = pts.filter((x) => x.t >= t0 - 3600000); if (p2.length < 1) return ''; return `<polyline points="${p2.map((x) => `${X(x.t)},${Y(x.v)}`).join(' ')} ${X(now)},${Y(p2[p2.length - 1].v)}" fill="none" stroke="${col}" stroke-width="${w}"${dash ? ` stroke-dasharray="${dash}"` : ''}/>`; };
       const step = (pts, col, w, dash, end) => { if (!pts.length) return ''; let d = ''; let last = null; for (const x of pts) { const xx = X(x.t), yy = Y(x.v); d += last === null ? `M${xx},${yy}` : `H${xx}V${yy}`; last = yy; } d += `H${X(end)}`; return `<path d="${d}" fill="none" stroke="${col}" stroke-width="${w}"${dash ? ` stroke-dasharray="${dash}"` : ''}/>`; };
-      g += line(ind, BL, 1.5) + line(ud, OR, 1.5);
-      g += step(tg.filter((x) => x.t >= t0 - 12 * 3600000), 'var(--primary-text-color,#ddd)', 2.2, null, now);
+      g += line(ind, BL, 1.6) + line(ud, OR, 2.4);
+      g += step(tg.filter((x) => x.t >= t0 - 12 * 3600000), 'var(--primary-text-color,#ddd)', 2, '6 3', now);
       // Planens timer frem (fremløb i varmetimerne)
       let fp = ''; for (const x of fut) if (x.v !== null && x.t + 3600000 > now) fp += `<line x1="${X(Math.max(x.t, now))}" x2="${X(x.t + 3600000)}" y1="${Y(x.v)}" y2="${Y(x.v)}" stroke="var(--secondary-text-color,#999)" stroke-width="2.2" stroke-dasharray="4 3"/>`;
       g += fp;
       // Bunden: gulvenes neutrale retur + løftet – søgningen går aldrig under den (under den køler vandet gulvene)
-      if (fs.bund != null) g += `<line x1="${L}" x2="${W - R}" y1="${Y(fs.bund)}" y2="${Y(fs.bund)}" stroke="#2e9e5b" stroke-width="1" stroke-dasharray="4 3"/><text x="${L + 4}" y="${Y(fs.bund) + 11}" class="ax" style="fill:#2e9e5b">bund ${fmt(fs.bund, 0)} (${esc(fs.bund_fra || '')})</text>`;
-      if (fs.loft != null) g += `<line x1="${L}" x2="${W - R}" y1="${Y(fs.loft)}" y2="${Y(fs.loft)}" stroke="var(--secondary-text-color,#999)" stroke-width="1" stroke-dasharray="1 3"/><text x="${W - R - 2}" y="${Y(fs.loft) - 3}" text-anchor="end" class="ax">loft ${fmt(fs.loft, 0)}</text>`;
-      g += `<line x1="${X(now)}" x2="${X(now)}" y1="${T}" y2="${H - B}" stroke="var(--primary-text-color,#ddd)" stroke-width="1" stroke-dasharray="2 2"/><text x="${X(now) + 3}" y="${T + 10}" class="ax">nu</text>`;
+      if (fs.bund != null) g += `<line x1="${L}" x2="${W - R}" y1="${Y(fs.bund)}" y2="${Y(fs.bund)}" stroke="#2e9e5b" stroke-width="1.2" stroke-dasharray="4 3"/><text x="${L + 4}" y="${Y(fs.bund) + 14}" class="fx" style="fill:#2e9e5b">bund ${fmt(fs.bund, 0)}</text>`;
+      if (fs.loft != null) g += `<line x1="${L}" x2="${W - R}" y1="${Y(fs.loft)}" y2="${Y(fs.loft)}" stroke="var(--secondary-text-color,#999)" stroke-width="1" stroke-dasharray="1 3"/><text x="${W - R - 2}" y="${Y(fs.loft) - 4}" text-anchor="end" class="fx">loft ${fmt(fs.loft, 0)}</text>`;
+      g += `<line x1="${X(now)}" x2="${X(now)}" y1="${T}" y2="${LN + 3 * LG - 4}" stroke="var(--primary-text-color,#ddd)" stroke-width="1" stroke-dasharray="2 2"/><text x="${X(now) + 4}" y="${T + 12}" class="fx">nu</text>`;
       const loading = !Object.keys(hist).length;
       return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;margin-top:6px" role="img" aria-label="Fremløb: målt, mål og planens timer 12 timer tilbage og frem">${g}</svg>`
-        + `<div class="sm mut">${loading ? 'henter historik … · ' : ''}<span style="color:${OR}">━</span> målt fremløb (ud) · ${pump.length ? '<span style="color:#8a8f98">▇</span> gulvkredsen står · ' : ''}<span style="color:${BL}">━</span> retur (ind) · <b>━</b> mål i varmepumpen · ╌ planens timer frem · ┄ loft · <span style="color:#2e9e5b">╌</span> bund${fs.bund_fra ? ` (${esc(fs.bund_fra)})` : ''} · <span style="color:${OR}">▬</span> kompressor on · <span style="color:#d6453d">▮</span> blokeret</div>`;
+        + `<div class="sm mut">${loading ? 'henter historik … · ' : ''}<span style="color:${OR}">━</span> fremløb (ud) · <span style="color:${BL}">━</span> retur (ind) · ╍ mål i varmepumpen · ╌ planens timer frem · <span style="color:#2e9e5b">╌</span> bund${fs.bund_fra ? ` (${esc(fs.bund_fra)})` : ''} · ┄ loft</div>`;
     }
     // Søg laveste fremløb: status i klart sprog, mål/målt/loft, graf, lært pr. udetemperatur og »Sådan virker det«
     flowPanel(h, main, vm) {

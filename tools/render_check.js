@@ -75,6 +75,8 @@ for (const W of [1400, 420]) {
       if (W === 1400) titles(cfg.type, html, mask);
       // --svg mappe: anlægskortets tegning gemmes, så layoutet kan ses (bred og smal)
       if (svgDir && k === 0 && cfg.type === 'custom:varmemodel-anlaeg-card') { const sv = html.match(/<svg class="an"[\s\S]*?<\/svg>/); if (sv) fs.writeFileSync(`${svgDir}/anlaeg-${W}-${cards.indexOf(cards.find((x) => x[1] === cfg))}.svg`, sv[0]); }
+      // og fremløbsgrafen (0.66.0)
+      if (svgDir && k === 0) { const fc = html.match(/<svg viewBox="[^"]*"[^>]*aria-label="Fremløb[\s\S]*?<\/svg>/); if (fc) fs.writeFileSync(`${svgDir}/fremlob-${W}.svg`, fc[0].replace('<svg ', '<svg xmlns="http://www.w3.org/2000/svg" style="background:#1c1c1c" ')); }
     }
   }
 }
