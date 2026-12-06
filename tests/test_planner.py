@@ -506,6 +506,45 @@ def test_air_plan_only_uses_what_the_learned_step_effect_can_bear() -> None:
     assert p.el_kwh <= base.el_kwh * 1.25 and sum(1 for x in p.hours if x["el_kw"] >= 0.69) < sum(1 for x in p.hours if not x["blocked"])
 
 
+def test_air_plan_measures_ventilation_rooms_at_the_unit() -> None:
+    """0.69.0 (brugeren 6/12-2026): et rum bag en lukket dør får varmen gennem ventilationen fra rummet ved enheden – det »bør
+    ikke i sig selv kunne få varmepumpen til at skrue op«, når der er varmt, hvor den selv når hen. Sådan et rum (``via``) måles
+    ved enheden: set fra varmepumpen er det aldrig koldere end luften dér minus VENT_LIFT. Planen varmer for det, til luften
+    ved enheden kan forsyne det – ikke mere. Rummets egen forudsigelse står, som den er, og planen siger, hvis opgave det er."""
+    from custom_components.varmemodel.planner import VENT_LIFT, make_air_plan, seen_now
+
+    hs = hours(n=12, price=lambda i: 1.0 + 0.01 * i, t_out=lambda i: 4.0)
+    unit = PlanRoom(name="Gangen", t_now=20.6, t_min=-99.0, heat_now=1.0, heat_delayed=0.0, cool_per_hk=0.01, margin=0.3)
+    # værelset bag døren: næsten ingen varme fra varmepumpen, lidt fra gangen – og 1,5 °C under sit gulv
+    room = PlanRoom(name="Værelse", t_now=18.0, t_min=19.5, heat_now=0.05, heat_delayed=0.0, cool_per_hk=0.01, margin=0.3, t_max=22.5,
+                    neighbours=[(0.05, 20.6, "Gangen", None)])
+    old = make_air_plan(hs, [unit, room], e_min=0.2, e_max=0.8)
+    new = make_air_plan(hs, [unit, replace(room, via="Gangen")], e_min=0.2, e_max=0.8)
+    # som før: planen jager en temperatur, der ikke kan hæves – fuld effekt i næsten alle timer og 27 °C på gangen
+    assert old.el_kwh > 8 and max(old.rooms["Gangen"]) > 25 and old.problems and old.problems[0]["rum"] == "Værelse"
+    # nu: der varmes, til gangen er 1 °C over det, værelset skal holde – ikke mere
+    assert 0 < new.el_kwh < 0.4 * old.el_kwh and not new.problems and not new.warnings
+    need = 19.5 + 0.3 + VENT_LIFT  # gulv + rummodellens usikkerhed + det, ventilationen skal have at flytte med
+    assert max(new.rooms["Gangen"]) < 23 and all(t >= need - 0.05 for t in new.rooms["Gangen"][5:])
+    # rummets egen forudsigelse vises, som den er – og planen siger, hvem der har opgaven
+    assert min(new.rooms["Værelse"]) < 19.5 and "Værelse forudsiges under gulvet" in new.reason and "ventilationens opgave" in new.reason
+    assert "på gulvet igen" not in new.reason
+    # er der varmt nok ved enheden fra start, varmes der slet ikke for værelset
+    warm = make_air_plan(hs[:3], [replace(unit, t_now=22.5), replace(room, via="Gangen")], e_min=0.2, e_max=0.8)
+    assert warm.el_kwh == 0 and not warm.problems
+    # et rum, varmepumpen selv når, bestemmer som altid – også ved siden af et ventilationsrum
+    direct = PlanRoom(name="Stue", t_now=19.0, t_min=19.5, heat_now=1.0, heat_delayed=0.0, cool_per_hk=0.01, margin=0.3, t_max=22.5)
+    both = make_air_plan(hs[:3], [replace(unit, t_now=22.5), replace(room, via="Gangen"), direct], e_min=0.2, e_max=0.8)
+    assert both.el_kwh > 0 and both.rooms["Stue"][-1] >= 19.5
+    # et rum ved enheden, der ikke er med i planen (eller rummet selv), giver ingen regel: rummet måles som før
+    lone = make_air_plan(hs, [replace(room, via="Gangen")], e_min=0.2, e_max=0.8)
+    assert lone.problems and lone.problems[0]["rum"] == "Værelse"
+    # temperaturen nu, set fra varmepumpen (stigen og »hold i rød« bruger den)
+    assert round(seen_now(replace(room, via="Gangen"), [unit, room]), 2) == 19.6 and seen_now(room, [unit, room]) == 18.0
+    assert seen_now(replace(room, via="Gangen", t_now=19.8), [unit, room]) == 19.8  # rummet selv er varmere end luften − 1
+    assert seen_now(replace(room, via="Gangen"), [room]) == 18.0  # rummet ved enheden er ikke med
+
+
 def test_preload_window_shows_red_with_quarters() -> None:
     """Rød med kvarterer: planen regner i hele timer (blokeret 9–17), men vinduet viser den røde periodes præcise start
     og slut (08:30–17:15), når de røde perioder kendes."""

@@ -87,6 +87,10 @@ class PlanRoom:
     # Rummets skævhed (0.61.0): målt − ventet over 6 timer som glidende snit (K pr. time). Lægges til forudsigelsen og
     # aftager lineært over BIAS_FADE_H timer – modellen rettes, hvor den rammer skævt, men planen bygger ikke langt frem på det
     bias_per_h: float = 0.0
+    # Ventilationens rum (0.69.0): rummet får kildens varme gennem ventilationen fra dette rum (rummet ved enheden – navnet
+    # på et rum i samme plan). Set fra varmepumpen er det aldrig koldere end luften dér minus ``VENT_LIFT``: er der varmt nok
+    # ved enheden, er resten ventilationens opgave, og rummet får ikke varmepumpen til at varme mere. None = varmes direkte
+    via: str | None = None
 
 
 @dataclass
@@ -131,6 +135,9 @@ class Plan:
 STEP = 0.25  # kWh pr. portion
 PRELOAD_MAX = 1.0  # forvarmning: højst så mange °C ekstra krav sidst i en lang blokering
 AIR_STEP = 0.1  # kWh el pr. portion for luft-luft
+# Så meget varmere end rummets mål skal luften ved enheden være, før ventilationen kan løfte et rum derop (det, ventilationen
+# selv kræver for at starte). Et ventilationsrum (``PlanRoom.via``) kalder kun på varmepumpen, når luften er koldere end det
+VENT_LIFT = 1.0
 FLOW_MIN, FLOW_MAX = 25.0, 45.0  # fremløbsmål, varmepumpen kan sætte
 PART_MIN = 0.05  # mindste åbne del af gulvet, der regnes med (så fremløbet for en næsten lukket fordeler ikke deler med nul)
 LOOP_GAIN_MAX = 5.0  # et rum får højst så mange gange sin gennemsnitlige andel af varmen, når kun få kredse er åbne
@@ -289,6 +296,13 @@ BIAS_FADE_H = 24  # rummets skævhed aftager lineært til 0 over så mange timer
 BIAS_W = 0.1  # rummets skævhed: den nyeste times vægt i det glidende snit (opdateres én gang i timen)
 BIAS_CAP = 0.6  # K over 6 timer: én time trækker højst så meget (fx en udluftning eller en åben dør)
 NB_MAX_PULL = 0.5  # naboernes samlede træk pr. time (Σk) må højst være så stort – ellers skaleres det, så ét timeskridt er stabilt
+
+
+def seen_now(r: PlanRoom, rooms: list[PlanRoom]) -> float:
+    """Rummets temperatur nu, set fra varmepumpen: et ventilationsrum (``via``) er aldrig koldere end luften ved enheden
+    minus ``VENT_LIFT``. Andre rum – og et ventilationsrum, hvis rum ved enheden ikke er med – er deres egen temperatur."""
+    unit = next((x.t_now for x in rooms if r.via and x.name == r.via and x is not r), None)
+    return r.t_now if unit is None else max(r.t_now, unit - VENT_LIFT)
 
 
 def neighbour_pull(r: PlanRoom, t: float, i: int, start: dict[str, float]) -> float:
@@ -1135,6 +1149,11 @@ def make_air_plan(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 0
     (ved samme pris så sent som muligt), og aldrig så meget, at et rum kommer over sit loft (``t_max``).
     Rum uden gulv (``t_min`` −99, ikke med i planen) har kun loft. Der varmes aldrig i blokerede timer.
     ``e_min``/``e_max``: laveste og højeste el pr. time, når varmepumpen kører.
+
+    Ventilationens rum (``PlanRoom.via``, 0.69.0 – brugeren 6/12-2026: et rum bag en lukket dør »bør ikke i sig selv kunne få
+    varmepumpen til at skrue op«, når der er varmt, hvor den selv når hen): de måles ved enheden. Set fra varmepumpen er
+    rummet aldrig koldere end luften ved enheden minus ``VENT_LIFT`` – planen varmer kun for det, til luften dér er varm nok
+    til at forsyne det. Resten er ventilationens opgave; rummets egen forudsigelse vises stadig, som den er.
     """
     n = len(hours)
     plan = Plan()
@@ -1150,6 +1169,8 @@ def make_air_plan(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 0
     free = [i for i, h in enumerate(hours) if not h.blocked]
     planned = [r for r in rooms if r.t_min > -50]
     capped = [r for r in rooms if r.t_max is not None]
+    names = {r.name for r in rooms}
+    via = {r.name: r.via for r in planned if r.via and r.via != r.name and r.via in names}
     heat_of = eff_heat(eff_curve, e_min, e_max)
     use_eff = heat_of is not None
 
@@ -1159,6 +1180,13 @@ def make_air_plan(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 0
 
     def sim_q() -> dict[str, list[float]]:
         return simulate_rooms(rooms, hours, [qe(x) for x in q], past_q)
+
+    def seen(sim: dict[str, list[float]]) -> dict[str, list[float]]:
+        """Rummenes temperaturer, set fra varmepumpen: ventilationens rum er aldrig koldere end luften ved enheden minus
+        ``VENT_LIFT`` (se ``PlanRoom.via``)."""
+        if not via:
+            return sim
+        return {**sim, **{k: [max(t, u - VENT_LIFT) for t, u in zip(sim[k], sim[v])] for k, v in via.items()}}
 
     blocks = blocks_of(hours)
     # Den frie periode efter en blokering (0.49.2): for hver fri time den første frie time efter blokeringen før den
@@ -1230,9 +1258,10 @@ def make_air_plan(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 0
 
     for _ in range(800):
         tg = pre_targets(sim)
+        view = seen(sim)
         worst: tuple[int, PlanRoom] | None = None
         for r in planned:
-            for i, t in enumerate(sim[r.name]):
+            for i, t in enumerate(view[r.name]):
                 if t < need_at(r, i, tg) and (r.name, i) not in skip:
                     if worst is None or i < worst[0]:
                         worst = (i, r)
@@ -1243,7 +1272,7 @@ def make_air_plan(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 0
         # På vej op efter en blokering (rummet har ikke været oppe siden): kun timerne efter blokeringen kan hjælpe – mere
         # forvarmning før den er netop det, økonomiens/rødts tal skal spare (0.49.2). Så varmes der fra blokeringens slut
         b = after[i_bad]
-        lo = b if b is not None and all(sim[r.name][j] < need_at(r, j, tg) for j in range(b, i_bad)) else 0
+        lo = b if b is not None and all(view[r.name][j] < need_at(r, j, tg) for j in range(b, i_bad)) else 0
         # Billigste frie time før behovet; ved samme pris den seneste (stabil sortering af en omvendt liste)
         cands = sorted((j for j in reversed(free) if lo <= j <= i_bad and j not in full and q[j] < e_max - 1e-9), key=mcost)
         added = False
@@ -1265,7 +1294,8 @@ def make_air_plan(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 0
     held: set[int] = set()
     if hold_hours:
         for _ in range(4 * n):
-            bad = min((i for r in planned for i, t in enumerate(sim[r.name])
+            view = seen(sim)
+            bad = min((i for r in planned for i, t in enumerate(view[r.name])
                        if hours[i].blocked and hours[i].ts in hold_hours and t < floor_at(r, i) - 0.05), default=None)
             if bad is None:
                 break
@@ -1282,37 +1312,45 @@ def make_air_plan(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 0
                 break
             sim = sim2
             held.add(j)
-    plan.rooms = sim
+    plan.rooms = sim  # rummenes egne forudsigelser, som de er
+    view = seen(sim)  # … og som varmepumpen ser dem: det er dem, den står til ansvar for
     lab = label or (lambda ts: f"om {(ts - hours[0].ts) // 3600} t")
     back: dict[str, int] = {}
+    left: list[str] = []  # ventilationens rum, der forudsiges under gulvet i en fri time, mens der er varmt nok ved enheden
     for r in planned:
-        s = sim[r.name]
+        s, own = view[r.name], sim[r.name]
         rec = recovering(r, s)
-        if rec:
+        if rec and r.name not in via:
             j = min(rec)
             while j + 1 in rec:
                 j += 1
             back[r.name] = j + 1  # første time, rummet er oppe igen efter den første blokering
+        if r.name in via and any(not hours[j].blocked and own[j] < floor_at(r, j) - 0.05 <= s[j] for j in range(n)):
+            left.append(r.name)
         rest = [j for j in range(n) if j not in rec]
         if not rest:
             continue
         k = min(rest, key=lambda j: s[j] - floor_at(r, j))
         if s[k] < floor_at(r, k) - 0.05:  # under følernes 0,1 °C er ikke et problem (»17,5 er under 17,5«)
             al = allowance(economy, red_allowance, hours[k].blocked)
-            plan.warnings.append(f"{r.name}: {s[k]:.1f} °C {lab(hours[k].ts)} er under "
+            plan.warnings.append(f"{r.name}: {own[k]:.1f} °C {lab(hours[k].ts)} er under "
                                  + (f"grænsen {floor_at(r, k):.1f} °C (gulvet {r.t_min:.1f} må gå {al:.1f} under)" if al
-                                    else f"gulvet ({r.t_min:.1f})"))
+                                    else f"gulvet ({r.t_min:.1f})")
+                                 + (f", og der er ikke varmt nok ved enheden ({r.via}) til at forsyne det" if r.name in via else ""))
             first = next((j for j in rest if s[j] < floor_at(r, j)), k)
-            plan.problems.append({"rum": r.name, "ts": hours[k].ts, "temp": round(s[k], 1), "grænse": round(floor_at(r, k), 1),
+            # (et ventilationsrum: temperaturen er rummets egen; »under« er det, varmepumpen mangler – luften ved enheden)
+            plan.problems.append({"rum": r.name, "ts": hours[k].ts, "temp": round(own[k], 1), "grænse": round(floor_at(r, k), 1),
                                   "under": round(floor_at(r, k) - s[k], 2), "fra_ts": hours[first].ts, "blokeret": bool(hours[k].blocked)})
     notes: list[str] = []
     for r in capped:
         if r.t_now > r.t_max:
             notes.append(f"{r.name} er over loftet ({r.t_now:.1f} mod {r.t_max:.1f} °C) – varmer ikke, før det er faldet")
+    both = lambda nm: nm[0] if len(nm) == 1 else ", ".join(nm[:-1]) + " og " + nm[-1]  # noqa: E731
     if back:
-        nm = sorted(back)
-        nm_txt = nm[0] if len(nm) == 1 else ", ".join(nm[:-1]) + " og " + nm[-1]
-        notes.append(f"efter blokeringen er {nm_txt} på gulvet igen {lab(hours[max(back.values())].ts + 3600)}")
+        notes.append(f"efter blokeringen er {both(sorted(back))} på gulvet igen {lab(hours[max(back.values())].ts + 3600)}")
+    if left:
+        # (uden tankestreg: kortet deler begrundelsen i punkter ved dem)
+        notes.append(f"{both(sorted(left))} forudsiges under gulvet, men der er varmt nok ved enheden: ventilationens opgave")
     sp =(min(r.t_max for r in capped) - 0.5) if capped else None
     pq, plan.preload, pre_txt = _preload_window(hours, q, lab, red_spans)
     for i, h in enumerate(hours):
@@ -1350,7 +1388,9 @@ def plan_input_dump(hours: list[PlanHour], model: SourceModel, rooms: list[PlanR
                    **({"sun": h.sun} if h.sun is not None else {}), **({"sun_kw": h.sun_kw} if h.sun_kw else {}),
                    **({"est": True} if h.est else {})} for h in hours],
         "model": asdict(model),
-        "rooms": [{**asdict(r), "name": f"rum_{i + 1}"} for i, r in enumerate(rooms)],
+        "rooms": [{**asdict(r), "name": f"rum_{i + 1}",
+                   "via": next((f"rum_{k + 1}" for k, x in enumerate(rooms) if r.via and x.name == r.via), None)}
+                  for i, r in enumerate(rooms)],
         "target": target,
         "kw": {**{k: v for k, v in kw.items() if k not in ("label", "red_spans", "hold_hours")},
                "red_spans": [[a - t0, b - t0] for a, b in spans] if spans else None,

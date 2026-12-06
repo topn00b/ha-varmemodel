@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.68.0';
+  const VERSION = '0.69.0';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -1855,6 +1855,13 @@
           + (vctl
             ? sel('air_vent_rooms', 'Henter varme til') + sel('air_vent_day', 'Maks. hastighed dag') + sel('air_vent_night', 'Maks. hastighed nat')
               + `<div class="sm" style="margin-top:4px">Varmemodel: ${vs.til ? `<b>on</b> · højst hastighed ${esc(vs.maks)} (${vs.nat ? 'nat' : 'dag'})` : '<b>off</b>'} · ${esc(da(vs.grund || ''))}</div>`
+              // Ventilationens rum, der lige nu måles ved enheden (0.69.0): varmepumpen går efter luften dér, ikke efter rummene
+              + (() => {
+                const ve2 = va.ved_enheden; const ks = ve2 ? Object.keys(ve2) : [];
+                if (!ks.length) return '';
+                const low = Math.min(...ks.map((k) => num(ve2[k].margen)));
+                return `<div class="sm" style="margin-top:4px">${esc(ks.join(' og '))} måles ved ${esc(ve2[ks[0]].rum)} (gulv + 1 °C): ${Number.isFinite(low) ? sgn(low, 1) : '–'} °C</div>`;
+              })()
             : `<div class="sr"><span>Tilstand</span><span>${ctl(va.ventilation_entitet)}</span></div>`
               + (va.ventilation_hastighed_entitet ? `<div class="sr"><span>Hastighed</span><span>${ctl(va.ventilation_hastighed_entitet)}</span></div>` : ''))
           + `<div class="sm mut" style="margin-top:4px">${va.ventilation_virkning_pct != null ? `Med ventilation ${va.ventilation_virkning_pct >= 0 ? '+' : ''}${fmt(va.ventilation_virkning_pct, 0)} % varme i rummene pr. kWh el` : 'Virkningen pr. kWh el læres endnu (samme trin med og uden ventilation)'}</div>`

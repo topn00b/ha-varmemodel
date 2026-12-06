@@ -3843,6 +3843,82 @@ async def test_ventilation_follows_night_and_day_and_room_need(ha: HomeAssistant
     assert v["til"] and "venter" in v["grund"]
 
 
+async def test_ventilation_rooms_are_measured_at_the_unit(ha: HomeAssistant) -> None:
+    """0.69.0 (brugeren 6/12-2026): de rum, ventilationen henter varmen til, får den fra rummet ved enheden – et rum bag en
+    lukket dør »bør ikke i sig selv kunne få varmepumpen til at skrue op«, når der er varmt, hvor den selv når hen. Styrer
+    Varmemodel ventilationen, og er føleren ved enheden et af kildens rum, måles de rum ved enheden: set fra varmepumpen er de
+    aldrig koldere end luften dér minus 1 °C. Stigen skruer ikke op for dem, planen varmer ikke for dem, og begge siger hvorfor.
+    Er luften ved enheden for kold til at forsyne dem, tæller de som før."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from custom_components.varmemodel.planner import PlanRoom
+
+    c, s, air = await _air_ref_entry(ha)
+    c.settings[f"{air}.air_priority"] = "economy"
+    names = ["Loft", "Reposen"]
+    # uden ventilation – eller uden at Varmemodel styrer den – står varmepumpen selv for rummene
+    assert c._vent_via(s, names) is None  # noqa: SLF001
+    ha.states.async_set("select.vent_mode", "Off", {"options": ["Auto", "Off", "On"]})
+    s.conf["assist_fan"] = "select.vent_mode"
+    c.settings[f"{air}.air_vent_rooms"] = "Loft"
+    assert c._vent_via(s, names) is None  # noqa: SLF001
+    c.settings[f"{air}.air_vent_control"] = True
+    assert c._vent_via(s, names) is None  # noqa: SLF001 – føleren ved enheden er enhedens egen: luften dér kendes ikke i planen
+    c.settings[f"{air}.air_ref"] = "Reposen"
+    assert c._vent_via(s, names) == ("Reposen", {"Loft"})  # noqa: SLF001
+    assert c._vent_via(s, ["Loft"]) is None  # noqa: SLF001 – rummet ved enheden er ikke med (ingen måling eller model)
+    ha.states.async_set("select.vent_mode", "unavailable")
+    assert c._vent_via(s, names) is None  # noqa: SLF001 – ventilationen svarer ikke
+    ha.states.async_set("select.vent_mode", "Off", {"options": ["Auto", "Off", "On"]})
+
+    # Stigen: værelset er 0,5 °C under gulvet, men der er 21,2 °C ved enheden (1,7 °C over gulvet) – der skrues ikke op
+    p = SimpleNamespace(hours=[{"blocked": False, "t_out": 2.0, "el_kw": None} for _ in range(6)],
+                        rooms={"Loft": [19.0] * 6, "Reposen": [21.2] * 6})
+    unit = PlanRoom("Reposen", 21.2, -99.0, 1.0, 0.0, 0.02, margin=0.3)
+    cold = PlanRoom("Loft", 19.0, 19.5, 0.1, 0.0, 0.02, margin=0.3, t_max=22.5)
+    ha.states.async_set("climate.ll", "off", {**LL_ATTRS, "current_temperature": 21.0, "temperature": 20, "fan_mode": "Mid"})
+    t = time.time()
+    c._air_step(s, "climate.ll", p, [cold, unit], True, False, t)  # noqa: SLF001 – som før: rummet selv bestemmer
+    v = c.air[air]["view"]
+    assert v["margen"] == {"Loft": -0.5} and v["ved_enheden"] is None and "højeste blæser" in v["grund"]
+    c.air[air].update(on=False, rung=None)
+    c._air_step(s, "climate.ll", p, [replace(cold, via="Reposen"), unit], True, False, t)  # noqa: SLF001
+    v = c.air[air]["view"]
+    assert v["margen"] == {"Loft": -0.5} and v["ved_enheden"] == {"Loft": {"rum": "Reposen", "margen": 0.7}}
+    assert "højeste blæser" not in v["grund"] and "under gulvet" not in v["grund"]
+    assert "Loft mangler varme, men der er varmt nok ved enheden (21,2 °C): ventilationens opgave" in v["grund"]
+    # … men er luften ved enheden for kold til at forsyne det (under gulvet + 1 °C), er rummets behov et krav til luften dér:
+    # stigen går efter rummet ved enheden (dets temperatur og tendens) og siger det, som det er
+    c.air[air].update(on=False, rung=None)
+    low = [replace(cold, via="Reposen"), replace(unit, t_now=20.2)]
+    c._air_step(s, "climate.ll", p, low, True, False, t)  # noqa: SLF001
+    v = c.air[air]["view"]
+    assert v["ved_enheden"] == {"Loft": {"rum": "Reposen", "margen": -0.3}} and "ventilationens opgave" not in v["grund"]
+    assert "højeste blæser" in v["grund"]  # starten: alt, varmepumpen skal varme, mangler varme
+    c._air_rise[air] = {"Loft": 0.5, "Reposen": -0.1}  # noqa: SLF001 – værelset stiger, men luften ved enheden gør ikke
+    c._air_step(s, "climate.ll", p, low, True, False, t + 1900)  # noqa: SLF001
+    g = c.air[air]["view"]["grund"]
+    assert "Reposen er 0,3 °C for kold til at forsyne Loft (gulv + 1 °C)" in g and "stiger kun −0,10 °C/t" in g and "et trin op" in g
+    c._air_rise[air] = {"Loft": -0.5, "Reposen": 0.4}  # noqa: SLF001 – luften ved enheden stiger: trinnet virker og holdes
+    c._air_step(s, "climate.ll", p, low, True, False, t + 3800)  # noqa: SLF001
+    g = c.air[air]["view"]["grund"]
+    assert "Reposen er 0,3 °C for kold til at forsyne Loft (gulv + 1 °C), men stiger 0,40 °C/t" in g and "holder" in g
+    c._air_rise[air] = {}  # noqa: SLF001
+
+    # Planen: rummene får »via«, når reglen gælder – og planen varmer ikke for værelset, når der er varmt nok ved enheden
+    c.rooms["sensor.rum_2"] = {"value": 0.2, "extra": {"sources": {"Luft-luft": {"now": 0.05, "delayed": 0.0}}, "accuracy_6h_k": 0.3}}
+    c.rooms["sensor.rum_3"] = {"value": 0.2, "extra": {"sources": {"Luft-luft": {"now": 1.0, "delayed": 0.0}}, "accuracy_6h_k": 0.3}}
+    ha.states.async_set("sensor.rum_3", "23.5", {"state_class": "measurement"})
+    await c.async_replan()
+    pl = c.plans[air]
+    assert pl["rooms_planned"] == ["Loft"] and "ventilationens opgave" in pl["reason"] and not pl["problems"]
+    with_rule = pl["el_kwh"]
+    c.settings[f"{air}.air_vent_control"] = False
+    await c.async_replan()
+    assert c.plans[air]["el_kwh"] > with_rule + 1.0 and "ventilationens opgave" not in c.plans[air]["reason"]
+
+
 async def test_air_start_with_all_rooms_below_the_floor_goes_straight_to_the_top_fan(ha: HomeAssistant) -> None:
     """Efter en lang blokering, når alle rum er under gulvet: starten går direkte på højeste blæser (powerful, når den er
     tilladt) på stigens laveste temperatur – også i økonomi."""
