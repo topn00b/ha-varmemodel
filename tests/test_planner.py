@@ -1008,7 +1008,7 @@ def test_floor_plan_holds_rooms_in_blocked_hours_on_balance() -> None:
     assert all(h["heat_kw"] == 0 for h in none.hours if h["blocked"])
 
 
-def _closed_floor_case(bad_now: float, shares: bool = True):
+def _closed_floor_case(bad_now: float, shares: bool = True, **kw):
     """2/12-2026 kl. 14: rummene med telestat står over lukketemperaturen (gulv + bånd), kun badet (altid åbent, lille andel)
     kan tage varme – og en lang blokering venter. Varmepumpens laveste effekt 2,65 kW."""
     m = SourceModel(heat_loss_w_k=76, gains_w=0, p_max=3.2, p_min=2.65, emission_kw_k=0.3, flow_c0=35.3, flow_slope=-0.12)
@@ -1016,7 +1016,7 @@ def _closed_floor_case(bad_now: float, shares: bool = True):
     mk = lambda n, t, sh, tc: PlanRoom(name=n, t_now=t, t_min=20.0, heat_now=0.03, heat_delayed=0.02, cool_per_hk=0.006,  # noqa: E731
                                        margin=0.2, share=sh if shares else None, t_close=tc if shares else None)
     rooms = [mk("Stue", 21.3, 0.45, 21.0), mk("Gang", 21.4, 0.40, 21.0), mk("Bad", bad_now, 0.15, None)]
-    return make_plan(hs, m, rooms, 20.0, flow_margin=0.0)
+    return make_plan(hs, m, rooms, 20.0, flow_margin=0.0, **kw)
 
 
 def test_no_heat_when_only_a_small_open_loop_could_take_it() -> None:
@@ -1042,6 +1042,14 @@ def test_single_room_under_does_not_start_the_heat_pump() -> None:
                                        margin=0.2, share=sh, t_close=tc)
     p = make_plan(hs, m, [mk("Stue", 20.3, 0.45, 21.0), mk("Gang", 21.4, 0.40, 21.0), mk("Bad", 19.8, 0.15, None)], 20.0, flow_margin=0.0)
     assert p.hours[0]["heat_kw"] > 0 and not p.hours[0].get("lukket")
+
+
+def test_im_cold_overrides_the_closed_floor_rule() -> None:
+    """0.67.0 (brugeren 6/12-2026: »jeg fryser« startede ikke varmepumpen): »jeg fryser« er en manuel tilsidesættelse – i dens
+    timer flytter lukketemperaturen med målet, og reglen om for få åbne kredse gælder ikke. Efter timerne gælder den igen."""
+    p = _closed_floor_case(20.4, boost=1.0, boost_hours=3)
+    assert p.hours[0]["heat_kw"] > 0 and not p.hours[0].get("lukket")
+    assert _closed_floor_case(20.4).hours[0]["heat_kw"] == 0  # uden »jeg fryser« som før
 
 
 def test_room_bias_is_a_capped_moving_average() -> None:

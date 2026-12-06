@@ -295,12 +295,14 @@ def bias_step(b: float, dev: float, w: float = BIAS_W, cap: float = BIAS_CAP) ->
     return round((1 - w) * b + w * max(-cap, min(cap, dev)), 3)
 
 
-def simulate_rooms(rooms: list[PlanRoom], hours: list[PlanHour], q: list[float], past_q: list[float] | None = None) -> dict[str, list[float]]:
+def simulate_rooms(rooms: list[PlanRoom], hours: list[PlanHour], q: list[float], past_q: list[float] | None = None,
+                   close_raise: list[float] | None = None) -> dict[str, list[float]]:
     """Forudsagt temperatur ved udgangen af hver time for hvert rum.
 
     Termostater: et rum med målt varmeandel (``share``) og lukketemperatur (``t_close``) får ingen varme, mens det er
     over lukketemperaturen; dets andel fordeles på de åbne rum i forhold til deres målte andele (højst 3×). Sådan går
-    vandet i virkeligheden til de kredse, der stadig kalder. Rum uden andel får altid deres faste del (som før)."""
+    vandet i virkeligheden til de kredse, der stadig kalder. Rum uden andel får altid deres faste del (som før).
+    ``close_raise``: pr. time så mange °C over lukketemperaturen (»jeg fryser« hæver den med målet, 0.67.0)."""
     past = list(past_q or [0.0] * 6)[-6:]
     past = [0.0] * (6 - len(past)) + past
     temps = {r.name: r.t_now for r in rooms}
@@ -309,13 +311,14 @@ def simulate_rooms(rooms: list[PlanRoom], hours: list[PlanHour], q: list[float],
     shared = [r for r in rooms if r.share and r.t_close is not None]
     total = sum(r.share for r in shared)
     for i, h in enumerate(hours):
-        open_share = sum(r.share for r in shared if temps[r.name] < r.t_close)
+        up = close_raise[i] if close_raise and i < len(close_raise) else 0.0
+        open_share = sum(r.share for r in shared if temps[r.name] < r.t_close + up)
         scale = min(3.0, total / open_share) if shared and open_share > 0 else 1.0
         start = dict(temps)  # alle rums temperatur ved timens begyndelse: naboerne læses herfra, så rækkefølgen er ligegyldig
         for r in rooms:
             t = temps[r.name]
             if r.share and r.t_close is not None:
-                qe = 0.0 if t >= r.t_close else q[i] * scale
+                qe = 0.0 if t >= r.t_close + up else q[i] * scale
             else:
                 qe = q[i]
             q_delay = given[r.name][i - 6] if i >= 6 else past[i]
@@ -629,10 +632,15 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
         """Rummenes temperatur ved begyndelsen af time i."""
         return {r.name: (sim[r.name][i - 1] if i > 0 else r.t_now) for r in rooms}
 
-    def taking(st: dict[str, float]) -> float:
+    # »Jeg fryser« (0.67.0, brugeren 6/12-2026): en manuel tilsidesættelse – i dens timer flytter lukketemperaturen med
+    # målet, og reglen om for få åbne kredse gælder ikke (før stod varmepumpen stille, selv med »jeg fryser« slået til)
+    cr = [boost if i < boost_hours else 0.0 for i in range(n)] if boost > 0 and boost_hours > 0 else None
+
+    def taking(st: dict[str, float], i: int = 0) -> float:
         """Den del af gulvet, der tager varme (målte andele): de altid åbne kredse og de åbne telestat-kredse, hvis andel
         løftes som i simuleringen (højst 3×)."""
-        open_t = sum(r.share or 0.0 for r in sh if r.t_close is not None and st[r.name] < r.t_close)
+        up = cr[i] if cr else 0.0
+        open_t = sum(r.share or 0.0 for r in sh if r.t_close is not None and st[r.name] < r.t_close + up)
         return min(1.0, (s_all - s_tele + min(s_tele, 3.0 * open_t)) / s_all)
 
     def floors(sim: dict[str, list[float]]) -> list[bool]:
@@ -641,20 +649,23 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
             return [True] * n
         out = []
         for i in range(n):
+            if cr and cr[i] > 0:
+                out.append(True)
+                continue
             st = starts(sim, i)
-            out.append(taking(st) * pcap[i] >= model.p_min - 1e-9)
+            out.append(taking(st, i) * pcap[i] >= model.p_min - 1e-9)
         return out
 
     def reaches(r: PlanRoom, sim: dict[str, list[float]], j: int) -> bool:
         """Varme i time j når rummet: dets kreds er åben ved timens start (rum uden telestat: altid)."""
-        return not (r.share and r.t_close is not None and starts(sim, j)[r.name] >= r.t_close)
+        return not (r.share and r.t_close is not None and starts(sim, j)[r.name] >= r.t_close + (cr[j] if cr else 0.0))
 
     def drop_closed() -> float:
         """Fjern varmen i timer, hvor gulvene ikke kan tage den – forfra, da en senere time kan åbne, når en tidligere
         falder væk. Giver den fjernede varme (kWh)."""
         gone = 0.0
         for _ in range(n + 1):
-            g = floors(simulate_rooms(rooms, hours, q, past_q))
+            g = floors(simulate_rooms(rooms, hours, q, past_q, cr))
             i = next((k for k in range(n) if q[k] > 0 and not g[k]), None)
             if i is None:
                 gate[:] = g
@@ -690,7 +701,7 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
 
     # 2) vandfyldning til husets behov – kun i timer, hvor gulvene kan tage varmen (regnet uden ny varme)
     if gated and rooms:
-        gate[:] = floors(simulate_rooms(rooms, hours, q, past_q))
+        gate[:] = floors(simulate_rooms(rooms, hours, q, past_q, cr))
     need = sum(demand)
     guard = 0
     while sum(q) < need - 1e-6 and guard < 2000:
@@ -712,7 +723,7 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
     extra: dict[str, float] = {}
     cap = 10.0 + sum(d for d, h in zip(demand, hours) if h.blocked)
     for _ in range(1500):
-        sim = simulate_rooms(rooms, hours, q, past_q)
+        sim = simulate_rooms(rooms, hours, q, past_q, cr)
         worst: tuple[int, PlanRoom] | None = None
         for r in rooms:
             for i, t in enumerate(sim[r.name]):
@@ -745,7 +756,7 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
             return all(t >= limit(r, i) + _mg(r, i) + pre[i] - 1e-6 or t >= b - 1e-6
                        for r in rooms for i, (t, b) in enumerate(zip(sim2[r.name], base[r.name])))
 
-        sim = simulate_rooms(rooms, hours, q, past_q)
+        sim = simulate_rooms(rooms, hours, q, past_q, cr)
         for _ in range(400):
             # Dyreste sidste portion først (pris × ekstra el for den, inkl. lavere COP ved højere fremløb)
             cands = sorted((i for i in free if q[i] > 0), key=lambda i: -hours[i].price * (el(i, q[i]) - el(i, max(q[i] - STEP, 0.0))))
@@ -757,7 +768,7 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
                 gone = {j: q[j] for j in orphans()}
                 for j in gone:
                     q[j] = 0.0
-                sim2 = simulate_rooms(rooms, hours, q, past_q)
+                sim2 = simulate_rooms(rooms, hours, q, past_q, cr)
                 if need_ok(sim2, sim):
                     sim, cut = sim2, True
                     plan.trimmed_kwh = round(plan.trimmed_kwh + old - q[i] + sum(gone.values()), 2)
@@ -794,7 +805,7 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
     #     efter forvarmningen: varme før en blokering er billigere end varme i den.
     held: set[int] = set()
     if hold_hours and rooms:
-        sim = simulate_rooms(rooms, hours, q, past_q)
+        sim = simulate_rooms(rooms, hours, q, past_q, cr)
         for _ in range(12 * n):
             bad = min((i for r in rooms for i, t in enumerate(sim[r.name])
                        if hours[i].blocked and hours[i].ts in hold_hours and t < limit(r, i)), default=None)
@@ -810,7 +821,7 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
                 fr[j] = 1.0
                 av[j] = 1.0 - min(0.9, max(0.0, busy[j])) if busy and j < len(busy) else 1.0
             q[j] = min(model.p_max, old + (max(STEP, model.p_min) if old <= 0 else 2 * STEP))
-            sim2 = simulate_rooms(rooms, hours, q, past_q)
+            sim2 = simulate_rooms(rooms, hours, q, past_q, cr)
             if min(sim2[r.name][bad] - sim[r.name][bad] for r in rooms if sim[r.name][bad] < limit(r, bad)) < 0.005:
                 q[j], fr[j], av[j] = old, old_fr, old_av  # varmen når ikke rummet: intet at hente i rød
                 break
@@ -818,7 +829,7 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
             held.add(j)
 
     # 5) resultat time for time. Der advares kun, når et rum ventes under selve min. (ikke min. + usikkerhed).
-    plan.rooms = simulate_rooms(rooms, hours, q, past_q)
+    plan.rooms = simulate_rooms(rooms, hours, q, past_q, cr)
     lab = label or (lambda ts: f"om {(ts - hours[0].ts) // 3600} t")
     for r in rooms:
         s = plan.rooms[r.name]

@@ -1442,7 +1442,8 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
             # Forudsigelse for alle rum: varmekildens rum med planens varme, luft-luft-kilders rum med
             # samme tilførsel som de seneste 24 timer (de har ingen plan endnu)
             hyd_names = {x.name for x in show}  # kildens egne rum (luft-luft-rummene lægges til nedenfor)
-            fc_all = simulate_rooms(show, hours, [x["heat_kw"] for x in p.hours], past_q) if show else {}
+            fc_all = simulate_rooms(show, hours, [x["heat_kw"] for x in p.hours], past_q,
+                                    [boost if i < boost_h else 0.0 for i in range(len(hours))] if boost else None) if show else {}
             measured: dict[str, tuple[dict[int, float], str]] = {r.name: (recent_q, "målt varme") for r in show}
             for s2 in self.sources.values():
                 if s2.kind == SOURCE_HYDRONIC:
