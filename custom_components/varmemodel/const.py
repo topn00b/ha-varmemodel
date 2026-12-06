@@ -86,6 +86,7 @@ FIT_KEYS: dict[str, str | None] = {
     "max_power": "kW",
     "min_power": "kW",
     "flow_learned": "°C",
+    "floor": "kWh/K",
     "defrost": None,
     "cooling": "h",
     "wind_effect": "%",
@@ -199,6 +200,10 @@ ANTI_STOP_GAP = 2.0  # stopværn: mens kompressoren kører, holdes målet højst
 # Delvist åbent gulv (0.68.0): planens fremløb for timen er regnet af kredsenes andele, ikke målt – stopværnet må følge
 # fremløbet så meget over det, før varmepumpens egen termostat får lov at stoppe kompressoren
 PART_GUARD_K = 3.0
+# Økonomi og effekt (0.70.0): i en time, hvor planen har valgt mere end den rolige effekt, står målet så mange °C over planens
+# fremløb – så det er løftet over returen (planens effekt), der bestemmer, og ikke målet, når gulvet er lidt varmere end regnet
+FULL_FLOW_K = 1.0
+FLOOR_HIST_H = 48  # så mange timers varme regnes gulvets temperatur af (gulvets hukommelse er nogle få timer)
 DF_VALVE_S = 120  # et stop så kort efter en afrimning er 4-vejsventilens skift – intet rigtigt stop
 RESTART_S = 600  # en genstart så kort efter et stop, der ikke tæller (ventilskift, afrimning, varmt vand), er samme kørsel
 DHW_SHIFT_S = 120  # et stop højst så længe før varmt vand melder tændt er skiftet til varmt vand – intet rigtigt stop

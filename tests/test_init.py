@@ -3474,16 +3474,192 @@ async def test_economy_plans_with_the_heat_pumps_calm_power(ha: HomeAssistant) -
     assert c.plan_inputs[s.sid][1].p_max == 5.7 and "rolige område" not in c.plans[s.sid]["reason"]
     c.air.setdefault(f"hydro:{s.sid}", {})["lift"] = {"t": time.time(), "tabel": LIFT_TABLE}
     await c.async_replan()
-    assert c.plan_inputs[s.sid][1].p_max == 3.59
+    # planen får den fulde model og den rolige effekt ved siden af (0.70.0): uden gulvets lager-tal gælder den rolige effekt
+    assert c.plan_inputs[s.sid][1].p_max == 5.7 and c.plan_inputs[s.sid][4]["calm_kw"] == 3.59
     assert "økonomi: varmepumpen holdes i sit rolige område (ca. 3.6 kW)" in c.plans[s.sid]["reason"]
-    assert all(x["heat_kw"] <= 3.59 + 1e-6 for x in c.plans[s.sid]["hours"])
-    assert c.air[f"hydro:{s.sid}"]["need_kw"] > 0
+    assert all(x["heat_kw"] <= 3.59 + 1e-6 for x in c.plans[s.sid]["hours"]) and c.plans[s.sid]["power"] is None
+    assert c.air[f"hydro:{s.sid}"]["need_kw"] > 0 and "eco_full" not in c.air[f"hydro:{s.sid}"]
+    # isvagten holder varmepumpen i det rolige område: planen får den rolige effekt som sin største
+    s.ice = {"status": "watch"}
+    await c.async_replan()
+    assert c.plan_inputs[s.sid][1].p_max == 3.59 and "calm_kw" not in c.plan_inputs[s.sid][4]
+    assert "rolige område" in c.plans[s.sid]["reason"] and c.air[f"hydro:{s.sid}"]["ice_hold"]
+    s.ice = {}
     c.settings["priority"] = "comfort"
     await c.async_replan()
     assert c.plan_inputs[s.sid][1].p_max == 5.7 and "rolige område" not in c.plans[s.sid]["reason"]
     st = ha.states.get(er.async_get(ha).async_get_entity_id("sensor", DOMAIN, f"{c.entry.entry_id}_status"))
     assert st.attributes["følere"]["prisloft"] == "input_number.loft" and st.attributes["følere"]["kvarterer_over_loft"] == "sensor.kvarterer"
     assert st.attributes["prisloft"] == {"kvarterer": 0, "regnet_af": "entitet"}
+
+
+async def _slab_entry(ha: HomeAssistant, price) -> tuple:
+    """Et hus med gulvvarme, ét rum med rummodel, lært løft og lært gulvlager – priserne time for time af ``price(k)``."""
+    from datetime import datetime as _dt
+
+    from homeassistant.config_entries import ConfigSubentry
+
+    h0 = int(time.time() // 3600 * 3600)
+    loc = dt_util.get_default_time_zone()
+    items = [{"t": _dt.fromtimestamp(h0 + k * 3600, loc).strftime("%Y-%m-%dT%H"), "el": price(k)} for k in range(24)]
+    ha.states.async_set("sensor.pris", str(price(0)), {"timer": items})
+    for eid, v in (("sensor.ude", "-2.0"), ("sensor.retur", "21.5"), ("sensor.rum_1", "20.2")):
+        ha.states.async_set(eid, v, {"state_class": "measurement"})
+    ha.states.async_set("input_number.min_1", "20")
+    ha.states.async_set("climate.vp_flow", "heat", {"temperature": 33, "min_temp": 20, "max_temp": 45})
+    e = MockConfigEntry(domain=DOMAIN, title="Hus", version=2, data={**HOUSE, "price_entity": "sensor.pris"},
+                        subentries_data=[_sub({**HYD, "flow_target": "climate.vp_flow", "return_temp": "sensor.retur"}, "source")])
+    e.add_to_hass(ha)
+    hyd = next(iter(e.subentries))
+    ha.config_entries.async_add_subentry(e, ConfigSubentry(data={"name": "Stue", "temperature": "sensor.rum_1", "minimum_entity": "input_number.min_1",
+                                                                 "heat_source": hyd}, subentry_type="room", title="Stue", unique_id=None))
+    assert await ha.config_entries.async_setup(e.entry_id)
+    await ha.async_block_till_done()
+    c = e.runtime_data
+    s = next(iter(c.sources.values()))
+    c.rooms["sensor.rum_1"] = {"value": 0.1, "extra": {"sources": {"Luft-vand": {"now": 0.03, "delayed": 0.03}}, "accuracy_6h_k": 0.2}}
+    c.flow_mode = lambda _s: "lavest"  # økonomi/balance med rum at søge efter
+    s.accepted["min_power"], s.accepted["max_power"] = {"value": 3.16}, {"value": 5.7}
+    s.accepted["cop_steady"] = {"value": 3.0, "extra": {"a": 4.6, "b": 0.15, "c": -0.07, "d": 0.0}}
+    s.accepted["floor"] = {"value": 2.5, "extra": {"c": 2.5, "h": 0.4, "kp": 1.5, "tau_h": 6.2}}
+    c.air.setdefault(f"hydro:{s.sid}", {})["lift"] = {"t": time.time(), "tabel": LIFT_TABLE}
+    # de seneste to døgn: 1 kWh varme i timen – gulvet står 1 ÷ 0,4 = 2,5 °C over rummet
+    c._recent_sync = lambda _s, a, b: ({h: 1.0 for h in range(int(a), int(b), 3600)}, {})  # noqa: SLF001
+    c.settings["priority"] = "economy"
+    return c, s
+
+
+async def test_economy_weighs_calm_against_full_power_with_the_floor_as_storage(ha: HomeAssistant) -> None:
+    """Økonomi og effekt (0.70.0): planen får gulvets lager-tal og gulvets temperatur nu (af de seneste to døgns varme), lægger
+    planen med den rolige effekt og prøver selv fuld effekt i de billige timer. Tre billige timer før dyre: fuld effekt er
+    billigere – timerne mærkes, fremløbet følger effekten (planens fremløb + 1 °C), og valget huskes til næste plan. Valget og
+    gulvets tal står på planen og dens føler; balance regner som altid med det, varmepumpen kan yde."""
+    c, s = await _slab_entry(ha, lambda k: 1.0 if k < 3 else 5.0)
+    hs = c.air[f"hydro:{s.sid}"]
+    await c.async_replan()
+    await ha.async_block_till_done()
+    hh, model, _rooms, _target, kw = c.plan_inputs[s.sid]
+    assert model.p_max == 5.7 and model.floor == (2.5, 0.4, 1.5) and kw["calm_kw"] == 3.59 and kw["floor_x"] == 2.5
+    assert kw["full_prev"] is False and len(hh) >= 20
+    pl = c.plans[s.sid]
+    pw = pl["power"]
+    assert pl["floor"] == {"x": 2.5, "c": 2.5, "h": 0.4, "kp": 1.5} and pl["rooms_planned"] == ["Stue"]
+    assert pw["valg"] == "fuld" and pw["kw"] == 3.59 and pw["spar"] >= 1.0 and hs["eco_full"] is True
+    full = [x for x in pl["hours"] if x.get("fuld")]
+    assert full and all(x["fuld"] > 3.59 and x["price"] == 1.0 for x in full)
+    assert all(x["heat_kw"] <= 3.59 + 1e-6 for x in pl["hours"] if not x.get("fuld"))
+    # fremløbet i de timer følger effekten: over søgningens mål, og aldrig over det, varmepumpen kan sættes til
+    calm_flow = [x["flow"] for x in pl["hours"] if x["heat_kw"] and not x.get("fuld") and not x.get("åben")]
+    assert calm_flow and all(max(calm_flow) <= x["flow"] <= 45 for x in full) and max(x["flow"] for x in full) > max(calm_flow)
+    assert "økonomi: mere effekt i" in pl["reason"] and "rolige område" not in pl["reason"]
+    st = next(x for x in ha.states.async_all("sensor") if x.entity_id.endswith("plan_now"))
+    assert st.attributes["effekt"]["valg"] == "fuld" and st.attributes["gulv"]["x"] == 2.5
+    # næste plan ved, at fuld effekt blev valgt (ingen skift frem og tilbage om småpenge)
+    await c.async_replan()
+    assert c.plan_inputs[s.sid][4]["full_prev"] is True and c.plans[s.sid]["power"]["valg"] == "fuld"
+    # planen kan genkøres uden for huset med samme valg
+    import json
+
+    from custom_components.varmemodel.planner import plan_from_dump, plan_input_dump
+    hh, model, rooms, target, kw = c.plan_inputs[s.sid]
+    again = plan_from_dump(json.loads(json.dumps(plan_input_dump(hh, model, rooms, target, **kw))))
+    assert again.power["valg"] == "fuld" and again.cost_kr == c.plans[s.sid]["cost_kr"]
+    # balance: ingen rolig effekt at veje imod, og valget glemmes
+    c.settings["priority"] = "balance"
+    await c.async_replan()
+    assert c.plans[s.sid]["power"] is None and "eco_full" not in hs and c.plan_inputs[s.sid][4]["full_prev"] is False
+    # flad pris på økonomi: rolig drift, og det står i begrundelsen
+    c2 = c
+    items = ha.states.get("sensor.pris").attributes["timer"]
+    ha.states.async_set("sensor.pris", "2.0", {"timer": [{**x, "el": 2.0} for x in items]})
+    c2.settings["priority"] = "economy"
+    await c2.async_replan()
+    pl = c2.plans[s.sid]
+    assert pl["power"]["valg"] == "rolig" and hs["eco_full"] is False and not any(x.get("fuld") for x in pl["hours"])
+    assert all(x["heat_kw"] <= 3.59 + 1e-6 for x in pl["hours"]) and "økonomi: rolig drift (højst 3.6 kW) er billigst" in pl["reason"]
+    # uden målt varme de seneste døgn kendes gulvets temperatur ikke: som før, uden valg
+    c._recent_sync = lambda _s, a, b: ({}, {})  # noqa: SLF001
+    await c.async_replan()
+    assert "floor_x" not in c.plan_inputs[s.sid][4] and c.plans[s.sid]["power"] is None and c.plans[s.sid]["floor"] is None
+    assert "rolige område" in c.plans[s.sid]["reason"]
+
+
+@pytest.mark.parametrize("expected_lingering_timers", [True])
+async def test_control_follows_the_plan_in_hours_with_full_power(ha: HomeAssistant) -> None:
+    """I en time, hvor planen på økonomi har valgt mere end den rolige effekt, gælder planens fremløb frem for søgningens mål,
+    løftet over returen følger planens effekt (lært tabel), og søgningen lærer ikke imens. Når tabellen ikke så højt, er der
+    intet loft. Timen efter gælder søgningens mål og økonomiens løft igen."""
+    from custom_components.varmemodel.const import EXP_SETTLE_S
+
+    c, s = await _lv_entry(ha)
+    s.conf.update(compressor="binary_sensor.komp", flow_temp="sensor.frem")
+    for eid, v in (("sensor.frem", "31.0"), ("binary_sensor.komp", "on"), ("sensor.retur", "28.0")):
+        ha.states.async_set(eid, v)
+    c.flow_mode = lambda _s: "lavest"
+    c.settings["priority"] = "economy"
+    s.accepted["min_power"], s.accepted["max_power"] = {"value": 3.16}, {"value": 5.7}
+    hs = c.air.setdefault(f"hydro:{s.sid}", {})
+    hs.update(low_loft=35.0, comp_on_t=time.time() - 3600, start_t=time.time() - 3600, lift={"t": time.time(), "tabel": LIFT_TABLE})
+    _exp(hs, 32.0)
+    rooms = [{"navn": "Gang", "margen": 0.3, "tendens": 0.0, "om_3t": 0.3}]
+    c._low_rooms_sync = lambda _s: [dict(x) for x in rooms]  # noqa: SLF001
+    c._comp_stops_sync = lambda _s, _since: []  # noqa: SLF001
+    calls: list = []
+    ha.services.async_register("climate", "set_temperature", lambda call: calls.append(call.data["temperature"]))
+    c.commands[s.sid] = {}
+    # rolig time: søgningens mål, økonomiens løft (retur + 4 °C = 32 → målet 32 nås)
+    await c._flow_apply(s, [{"flow": 32.0, "blocked": False, "heat_kw": 3.5}], False)  # noqa: SLF001
+    assert calls[-1] == 32.0 and "low_part" not in hs and hs["appr"]["løft"] == 4.0 and not hs["appr"]["fuld"]
+    # fuld time: planen har valgt 5,2 kW – planens fremløb (38) gælder, og løftet er tabellens for 5,2 kW (retur + 7 °C)
+    full = [{"flow": 38.0, "blocked": False, "heat_kw": 5.2, "fuld": 5.2}]
+    ha.states.async_set("climate.vp_flow", "heat", {"temperature": 32, "min_temp": 20, "max_temp": 45})
+    await c._flow_apply(s, full, False)  # noqa: SLF001
+    a = hs["appr"]
+    assert hs["low_part"] == {"flow": 38.0, "fuld": 5.2} and a["løft"] == 7.0 and a["kw"] == 5.2 and a["fuld"] and a["v"] == 35.0
+    assert calls[-1] == 35.0 and a["aktiv"] and hs["low"] == 32.0
+    v = c.flow_search(s)
+    assert "Økonomi: planen har valgt 5,2 kW i timen, fordi det er billigere end rolig drift: højst 38 °C" in v["tekst"]
+    assert v["tekst"].startswith("Opvarmning (økonomi): retur + 7 °C ≈ 5,2 kW, op mod 38 °C.") and v["opvarmning"]["fuld_nu"]
+    # returen følger med op: målet når planens fremløb og går ikke over
+    ha.states.async_set("sensor.retur", "32.0")
+    ha.states.async_set("climate.vp_flow", "heat", {"temperature": 35, "min_temp": 20, "max_temp": 45})
+    await c._flow_apply(s, full, False)  # noqa: SLF001
+    assert calls[-1] == 38.0 and not hs["appr"]["aktiv"]
+    # ingen læring imens: timerne tæller ikke som holdt
+    e = hs["exp"]["-5"]
+    e["since"] -= EXP_SETTLE_S + 5
+    hs["low_tick"] = time.time() - 600
+    assert await c._low_flow(s, hs, 35.0) == 32.0 and e["held_s"] == 0  # noqa: SLF001
+    # planen vil have mere, end tabellen har set (7,6 kW): intet loft – planens fremløb direkte
+    ha.states.async_set("sensor.retur", "26.0")
+    hs.pop("appr", None)
+    await c._flow_apply(s, [{"flow": 40.0, "blocked": False, "heat_kw": 8.0, "fuld": 8.0}], False)  # noqa: SLF001
+    assert calls[-1] == 40.0 and "appr" not in hs
+    # timen efter: søgningens mål igen (returen er fulgt med op: retur + 4 °C rækker til målet)
+    ha.states.async_set("sensor.retur", "29.0")
+    ha.states.async_set("climate.vp_flow", "heat", {"temperature": 40, "min_temp": 20, "max_temp": 45})
+    await c._flow_apply(s, [{"flow": 32.0, "blocked": False, "heat_kw": 3.5}], False)  # noqa: SLF001
+    assert calls[-1] == 32.0 and "low_part" not in hs and "Økonomi: planen har valgt" not in c.flow_search(s)["tekst"]
+
+
+async def test_floor_storage_is_accepted_as_it_is_fitted(ha: HomeAssistant) -> None:
+    """Gulvets lager er tre tal, der hører sammen: de følger tilpasningen uden ±10 %-grænsen. Uden svar (for få fulde timer)
+    beholdes de lærte tal; svaret 0 (intet lager at se) fjerner dem, så planen regner som i ligevægt."""
+    c, s = await _lv_entry(ha)
+    now = time.time()
+    c._accept(s, "floor", Fit(2.5, 150, None, 1.7, -2.0, 9.0, "fit", {"c": 2.5, "h": 0.4, "kp": 1.6}), now)  # noqa: SLF001
+    assert s.accepted["floor"]["value"] == 2.5 and s.accepted["floor"]["extra"]["h"] == 0.4 and s.accepted["floor"]["guard"] == "ny"
+    c._accept(s, "floor", Fit(3.4, 150, None, 0.9, -2.0, 9.0, "fit", {"c": 3.4, "h": 0.35, "kp": 1.3}), now + 86400)  # noqa: SLF001
+    a = s.accepted["floor"]
+    assert a["value"] == 3.4 and a["extra"] == {"c": 3.4, "h": 0.35, "kp": 1.3} and a["guard"] == "ny"  # +36 %: ingen grænse
+    c._accept(s, "floor", Fit(None, 20, note="for få fulde driftstimer med fremløb og rumtemperatur"), now + 2 * 86400)  # noqa: SLF001
+    a = s.accepted["floor"]
+    assert a["value"] == 3.4 and a["extra"]["c"] == 3.4 and a["source"] == "beholdt"
+    c._accept(s, "floor", Fit(0.0, 150, None, 2.7, -2.0, 9.0, "fit", {"rmse_steady": 2.7}, "gulvets lager kan ikke ses"), now + 3 * 86400)  # noqa: SLF001
+    a = s.accepted["floor"]
+    assert a["value"] == 0.0 and "c" not in a["extra"]
+    st = ha.states.get(er.async_get(ha).async_get_entity_id("sensor", DOMAIN, f"{c.entry.entry_id}_{s.sid}_floor"))
+    assert st is not None and st.attributes["unit_of_measurement"] == "kWh/K"
 
 
 async def test_compare_with_even_operation_is_kept_per_day(ha: HomeAssistant) -> None:

@@ -529,8 +529,9 @@ class Learning:
         prev = s.accepted.get(key)
         if self.mode == MODE_FROZEN and prev:
             return
-        if key == "cop_loss":
-            # Ekstra el er en måling (målt mod målt), ikke en model: ingen ±10 %-grænse
+        if key == "cop_loss" or (key == "floor" and fit.value is not None):
+            # Ekstra el er en måling (målt mod målt), ikke en model: ingen ±10 %-grænse. Gulvets lager (0.70.0) er tre tal, der
+            # hører sammen og findes på et net af værdier – de følger tilpasningen, når den er god nok (ellers beholdes de)
             prev = None
         prev_v = prev.get("value") if prev else None
         prev_rng = (prev.get("t_out_min"), prev.get("t_out_max")) if prev else (None, None)

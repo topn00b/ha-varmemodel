@@ -24,7 +24,7 @@ from __future__ import annotations
 from bisect import bisect_left
 from collections import deque
 from dataclasses import dataclass, field
-from math import floor, sqrt
+from math import exp, floor, sqrt
 from statistics import median
 from typing import Any
 
@@ -395,6 +395,112 @@ def fit_flow(hours: list[Hour], min_n: int = 24, min_spread: float = 3.0,
     return Fit(round(a, 2), len(s), r2, rmse and round(rmse, 2), lo, hi, "fit", extra)
 
 
+# ---------------------------------------------------------------- gulvet som lager
+FLOOR_C = (0.5, 0.75, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 14.0, 20.0, 30.0)  # kWh varme pr. °C
+FLOOR_H = (0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4, 0.5, 0.6, 0.8, 1.0, 1.5, 2.0)  # kW pr. °C
+FLOOR_KP = (0.3, 4.0)  # °C fremløb pr. kW straks: uden for det er tilpasningen ikke fysisk
+FLOOR_WARMUP_H = 48  # så mange timer skal gulvets tilstand have at bygge sig op i, før en time tæller
+FLOOR_BETTER = 0.9  # lageret skal ramme fremløbet mindst så meget bedre end ligevægtsformlen (typisk fejl)
+FLOOR_MAX_N = 150  # de seneste så mange fulde driftstimer bruges: anlægget, som det står nu (pumper, ventiler, følere)
+
+
+def floor_series(hours: list[Hour]) -> tuple[list[float], list[bool], list[Hour | None]]:
+    """Rumvarmen time for time uden huller (kWh, uden varmt vand), om timen er kendt, og timens måling (None i et hul)."""
+    by = {h.ts: h for h in hours}
+    if not by:
+        return [], [], []
+    q: list[float] = []
+    known: list[bool] = []
+    rows: list[Hour | None] = []
+    for ts in range(min(by), max(by) + 1, 3600):
+        h = by.get(ts)
+        v = None if h is None or h.q is None else max(h.q, 0.0)
+        if v is not None and h is not None and h.q_src != "rør" and h.dhw:
+            v *= 1 - min(h.dhw, 60.0) / 60  # varmemåleren tæller varmt vand med: den del går ikke i gulvet
+        q.append(v or 0.0)
+        known.append(v is not None)
+        rows.append(h)
+    return q, known, rows
+
+
+def floor_mid(q: list[float], c: float, h: float) -> list[float]:
+    """Gulvets temperatur over rummet midt i hver time (°C), når det får ``q`` kWh varme pr. time: et lager med
+    kapaciteten ``c`` (kWh pr. °C), der afgiver ``h`` kW pr. °C, det er varmere end rummet. Begynder ved 0."""
+    k, k2 = exp(-h / c), exp(-h / (2 * c))
+    out, x = [], 0.0
+    for v in q:
+        u = v / h
+        out.append(u + (x - u) * k2)
+        x = u + (x - u) * k
+    return out
+
+
+def fit_floor(hours: list[Hour], min_n: int = 60) -> Fit:
+    """Gulvet som lager (0.70.0): fremløb = rum + gulvets temperatur over rummet + kp · effekt.
+
+    Varmen lægges i gulvet, og fremløbet følger gulvets temperatur – ikke timens effekt alene. Ligevægtsformlen (fremløb =
+    rum + effekt ÷ afgivelse) passer kun på lange, rolige kørsler: en kraftig time mod et koldt gulv får et alt for højt
+    fremløb, en lang kørsel et for lavt. Her læres tre tal af husets egne fulde driftstimer:
+    - ``c``: gulvets varmekapacitet (kWh varme pr. °C)
+    - ``h``: gulvets afgivelse til rummet (kW pr. °C, gulvet er varmere end rummet)
+    - ``kp``: °C fremløb pr. kW i timen selv (vandets løft over varmepumpen + rørenes overgang til gulvet)
+    Gulvets temperatur regnes time for time af al den varme, det har fået; ``c`` og ``h`` findes ved at prøve et net af
+    værdier og forfine omkring det bedste, ``kp`` ved mindste kvadrater – på de seneste ``FLOOR_MAX_N`` fulde timer, så
+    tallene følger anlægget, som det står nu. De bruges kun, når de rammer det målte fremløb tydeligt bedre end
+    ligevægtsformlen (``FLOOR_BETTER``) – ellers er der intet lager at se i målingerne (værdien 0), og planen regner som
+    før. Med for få fulde timer beholdes de tal, der er lært."""
+    q, known, rows = floor_series(hours)
+    pts: list[int] = []
+    gap = FLOOR_WARMUP_H  # timer siden sidste hul (begyndelsen tæller som et hul)
+    for i, h in enumerate(rows):
+        gap = gap - 1 if known[i] else FLOOR_WARMUP_H
+        if (gap <= 0 and h is not None and None not in (h.q, h.t_flow, h.t_in, h.t_out) and h.q >= 1.5 and _space_heating(h)
+                and (h.comp is None or h.comp >= 55) and h.t_flow - h.t_in > 3):
+            pts.append(i)
+    pts = pts[-FLOOR_MAX_N:]
+    lo, hi = _range([rows[i].t_out for i in pts])  # type: ignore[union-attr]
+    if len(pts) < min_n:
+        return Fit(None, len(pts), t_out_min=lo, t_out_max=hi, note="for få fulde driftstimer med fremløb og rumtemperatur")
+    y = [rows[i].t_flow - rows[i].t_in for i in pts]  # type: ignore[union-attr,operator]
+    p = [q[i] for i in pts]
+    spp = sum(v * v for v in p)
+
+    def err(c: float, h: float) -> tuple[float, float]:
+        x = floor_mid(q, c, h)
+        kp = sum((yy - x[i]) * v for yy, i, v in zip(y, pts, p)) / spp
+        return sqrt(sum((yy - x[i] - kp * v) ** 2 for yy, i, v in zip(y, pts, p)) / len(pts)), kp
+
+    best: tuple[float, float, float, float] | None = None  # (fejl, c, h, kp)
+
+    def look(cs: tuple[float, ...] | list[float], hs: tuple[float, ...] | list[float]) -> None:
+        nonlocal best
+        for c in cs:
+            for h in hs:
+                e, kp = err(c, h)
+                if FLOOR_KP[0] <= kp <= FLOOR_KP[1] and (best is None or e < best[0] - 1e-9):
+                    best = (e, c, h, kp)
+
+    look(FLOOR_C, FLOOR_H)
+    if best is not None:
+        for step in (1.2, 1.08):  # forfin omkring det bedste
+            _e, c0, h0, _kp = best
+            look([c0 / step, c0, c0 * step], [h0 / step, h0, h0 * step])
+    # Ligevægtsformlen på de samme timer: fremløb − rum = effekt ÷ afgivelse
+    k_ss = sum(yy * v for yy, v in zip(y, p)) / spp
+    e_ss = sqrt(sum((yy - k_ss * v) ** 2 for yy, v in zip(y, p)) / len(pts))
+    if best is None or best[0] > FLOOR_BETTER * e_ss:
+        # Et svar, ikke en mangel: 0 = intet lager at se (fx radiatorer) – planen regner fremløbet som i ligevægt
+        return Fit(0.0, len(pts), None, round(e_ss, 2), lo, hi, "fit",
+                   {"rmse_steady": round(e_ss, 2), "steady_k_per_kw": round(k_ss, 2),
+                    "value_is": "0 = intet lager at se i målingerne: fremløbet regnes som i ligevægt"},
+                   "gulvets lager kan ikke ses i målingerne: fremløbet følger effekten lige så godt")
+    e, c, h, kp = best
+    return Fit(round(c, 2), len(pts), None, round(e, 2), lo, hi, "fit",
+               {"c": round(c, 3), "h": round(h, 3), "kp": round(kp, 3), "tau_h": round(c / h, 1), "rmse_steady": round(e_ss, 2),
+                "steady_k_per_kw": round(k_ss, 2), "value_is": "gulvets varmekapacitet (kWh varme pr. °C)",
+                "formula": "fremløb = rum + gulvets temperatur over rummet + kp·effekt(kW); gulvet: c·dT/dt = varme − h·T"})
+
+
 # ---------------------------------------------------------------- afrimning
 DEFROST_BANDS = (0.0, 3.0, 6.0)  # udetemperaturens bånd til afrimningsstatistikken (°C)
 FROST_MIN_KWH = 20.0  # så meget varme skal et bånd have, før dets afrimninger pr. kWh bruges
@@ -562,6 +668,7 @@ def calibrate(hours: list[Hour], plant_w_k: float = 0.0, ground: float = DEFAULT
         "max_power": pmax,
         "min_power": pmin,
         "flow_learned": fit_flow(hours, skip=flow_skip),
+        "floor": fit_floor(hours),
         "defrost": fit_defrost(hours),
         "cooling": fit_cooling(hours),
     }

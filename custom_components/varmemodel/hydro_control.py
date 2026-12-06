@@ -29,6 +29,7 @@ from .calibration import (
     frost_fade,
     frost_points,
     ice_watch,
+    lift_for,
     lift_levels,
     steady_slots,
 )
@@ -438,7 +439,9 @@ class HydroControl:
             return
         # Kun en del af gulvet er åbent i timen (0.68.0): planens fremløb er det, den del skal have for at tage varmepumpens
         # laveste effekt – det gælder frem for søgningens mål, som er lært med hele gulvet
-        part_flow = float(hx["flow"]) if hx is not None and hx.get("åben") else None
+        # – og har planen på økonomi valgt mere end den rolige effekt i timen, fordi det er billigere (0.70.0, ``fuld``), er
+        # planens fremløb det, den effekt kræver med gulvet, som det står: det gælder også frem for søgningens mål
+        part_flow = float(hx["flow"]) if hx is not None and (hx.get("åben") or hx.get("fuld")) else None
         # Fremløbet efter start følger husets prioritet (flow_mode): økonomi og balance søger det laveste fremløb, der holder
         # rummene – så kompressoren ikke går til fuld effekt mod et koldt gulv (bedre COP, færre afrimninger i kulde);
         # komfort skriver planens fremløb direkte
@@ -446,7 +449,7 @@ class HydroControl:
         if self.flow_mode(s) == "lavest" and (pre_start or st.state == "heat" or dom != "climate"):
             plan_now = want
             if part_flow is not None:
-                hs["low_part"] = {"åben": hx["åben"], "flow": part_flow}
+                hs["low_part"] = {"flow": part_flow, **{k_: hx[k_] for k_ in ("åben", "fuld") if hx.get(k_)}}
             else:
                 hs.pop("low_part", None)
             want = await self._low_flow(s, hs, hs.get("low_loft") or want, pre_start)
@@ -929,6 +932,12 @@ class HydroControl:
         (trinnets effekt dækker husets behov nu med ``APPR_NEED`` i margen – ellers bestemmer rummene) og ``aktiv``."""
         prio = self.priority()
         lv = (self._lift_levels(s) or {}).get(prio) if prio != "comfort" else None
+        full = _num((hs.get("low_part") or {}).get("fuld"))
+        if lv is not None and full:
+            # Planen har valgt mere end den rolige effekt i timen, fordi det er billigere (0.70.0): løftet følger planens
+            # effekt – når tabellen ikke så højt, er der intet loft (målet direkte)
+            lf = lift_for((hs.get("lift") or {}).get("tabel") or [], full)
+            lv = None if lf is None else {"løft": max(lv["løft"], float(ceil(lf - 1e-6))), "kw": max(lv["kw"], round(full, 2))}
         boost = self.hass.states.get(self._id(CONF_BOOST_ENTITY) or "")
         if lv is None or (boost is not None and boost.state == "on"):
             hs.pop("appr", None)
@@ -974,7 +983,7 @@ class HydroControl:
             v = cand if v is None else max(v, cand)
         need = _num(hs.get("need_kw"))
         a.update(v=None if v is None else round(v, 1), løft=lv["løft"], kw=lv["kw"], trin=prio, mål=goal, retur=ret, t=round(now),
-                 dækker=need is None or lv["kw"] >= need * APPR_NEED)
+                 dækker=need is None or lv["kw"] >= need * APPR_NEED, fuld=bool(full))
         hs["appr"] = a
         return v
 
@@ -1287,7 +1296,7 @@ class HydroControl:
             if (hs.get("appr") or {}).get("aktiv"):
                 rule = "opvarmning"
             elif hs.get("low_part"):
-                rule = "delvist åbent gulv"
+                rule = "delvist åbent gulv" if hs["low_part"].get("åben") else "mere effekt (billigere)"
             elif hs.get("low_raise"):
                 rule = "forvarmning"
             elif stops:
@@ -1444,9 +1453,12 @@ class HydroControl:
             text = f"Holder {f(low)} °C. {exp_txt}."
         if k and not off:
             text = f"Forvarmer: {f(goal_full)} °C (søgningens {f(low)} °C + {k:.0f} °C) – ellers holder rummene ikke gennem næste blokering. " + text
-        if part_on:
+        if part_on and lp.get("åben"):
             text = (f"Kun {round(100 * float(lp.get('åben') or 0))} % af gulvet er åbent: {f(goal_full)} °C "
                     f"(søgningens {f(low)} °C gælder hele gulvet og lærer ikke imens). ") + text
+        elif part_on:
+            text = (f"Økonomi: planen har valgt {_k_txt(lp.get('fuld') or 0)} kW i timen, fordi det er billigere end rolig drift: højst "
+                    f"{f(goal_full)} °C (søgningens {f(low)} °C lærer ikke imens). ") + text
         if ap_on and text.startswith("Holder "):
             # opvarmningen holder det skrevne mål lavere: »Holder 35 °C« passer ikke, mens varmepumpen kører 30 (gennemgang 1/12-2026)
             text = "Søgningens mål " + text[len("Holder "):]
@@ -1517,6 +1529,8 @@ class HydroControl:
             "aktiv": bool(ap and ap.get("aktiv")), "loft_nu": (ap or {}).get("v"), "løft": (ap or {}).get("løft"),
             "kw": (ap or {}).get("kw"), "trim": (ap or {}).get("trim") or 0, "kw_målt": (ap or {}).get("kw_målt"),
             "mål": goal, "rummene_bestemmer": bool(ap and ap.get("dækker") is False), "behov_kw": hs.get("need_kw"),
+            # Økonomiens valg af effekt (0.70.0): rolig drift eller fuld effekt i de billigste timer – og om timen nu er en af dem
+            "effekt": (self.plans.get(s.sid) or {}).get("power"), "fuld_nu": bool(ap and ap.get("fuld")),
         }
 
     def hydro_control(self, s: SourceState) -> bool:

@@ -136,6 +136,8 @@ from .const import (
     DHW_HEATER_SETTINGS,
     DHW_SETTINGS,
     DOMAIN,
+    FLOOR_HIST_H,
+    FULL_FLOW_K,
     HISTORY_DAYS,
     HYDRO_SWITCH,
     IM_COLD,
@@ -173,6 +175,7 @@ from .planner import (
     SourceModel,
     bias_step,
     estimate_room,
+    floor_state,
     flow_boost_step,
     make_plan,
     merge_choices,
@@ -1298,6 +1301,10 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
                 flow_c0=v("flow_learned", 34.0),
                 flow_slope=float(((a.get("flow_learned") or {}).get("extra") or {}).get("slope", -0.6)),
                 frost=tuple(self._frost_points(s)),
+                # Gulvet som lager (0.70.0): lært af husets egne timer – uden det regnes fremløbet som i ligevægt
+                floor=(lambda fx: (float(fx["c"]), float(fx["h"]), float(fx["kp"]))
+                       if all(_num(fx.get(k)) and float(fx[k]) > 0 for k in ("c", "h", "kp")) else None)(
+                           (a.get("floor") or {}).get("extra") or {}),
             )
             rooms: list[PlanRoom] = []  # rum med komfortgulv: styrer planen
             show: list[PlanRoom] = []  # alle varmekildens rum: forudsiges og vises
@@ -1334,10 +1341,14 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
             target = (sum(mins) / len(mins) + offset) if mins else 20.5
             # Gulvet afgiver varmen fra de seneste 6 timer med forsinkelse: den målte varme går med i forudsigelsen
             try:
-                recent_q, recent_out = await get_instance(self.hass).async_add_executor_job(self._recent_sync, s, h0 - 12 * 3600, h0)
+                recent_q, recent_out = await get_instance(self.hass).async_add_executor_job(
+                    self._recent_sync, s, h0 - FLOOR_HIST_H * 3600, h0)
             except Exception:  # noqa: BLE001 – uden statistik regnes som før uden de seneste timers varme
                 recent_q, recent_out = {}, {}
             past_q = [recent_q.get(h0 - k * 3600, 0.0) for k in range(6, 0, -1)]
+            # Gulvets temperatur over rummet nu (0.70.0): regnet af de seneste to døgns varme – planens fremløb følger den
+            floor_x = (round(floor_state([recent_q.get(h0 - k * 3600, 0.0) for k in range(FLOOR_HIST_H, 0, -1)], model.floor), 2)
+                       if model.floor is not None and recent_q else None)
             fm, raise_max, raise_free, low_cap = fb["k"], None, 0, None
             hs = self.air.setdefault(f"hydro:{sid}", {})
             # Så højt kan planen hæve fremløbet (prioriteten afgør, hvor meget af det den bruger)
@@ -1398,7 +1409,8 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
                        "hold_hours": [h.ts for h in hh if h.blocked and h.ts not in cap_h],
                        "economy": self.economy_for(s), "comfort": offset, "flow_margin": fm, "red_spans": self.red_spans,
                        "running": running, "priority": self.priority(), "flow_raise_free": raise_free,
-                       **({"flow_raise_max": raise_max} if raise_max is not None else {}), **({"busy": busy} if busy else {})}
+                       **({"flow_raise_max": raise_max} if raise_max is not None else {}), **({"busy": busy} if busy else {}),
+                       **({"floor_x": floor_x} if floor_x is not None else {})}
             # Husets behov lige nu (til opvarmningens loft: dækker trinnets effekt ikke behovet, bestemmer rummene selv)
             if hours:
                 hs["need_kw"] = round(max(0.0, (model.heat_loss_w_k * (target - hours[0].t_out) - model.gains_w) / 1000), 2)
@@ -1407,26 +1419,38 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
             lv = self._lift_levels(s) if low_cap is not None else None
             eco_kw = _num(((lv or {}).get("economy") or {}).get("kw"))
             prio = self.priority()
-            model_e = (replace(model, p_max=max(model.p_min, eco_kw))
-                       if eco_kw and eco_kw < model.p_max - 0.05 and not boost else None)
-            use = model_e if model_e is not None and prio == "economy" else model
+            calm = bool(eco_kw and eco_kw < model.p_max - 0.05 and not boost)
             pause = int(self.setting(CONF_MAX_PAUSE))
+            # Økonomi og effekt (0.70.0): planen lægges med den rolige effekt som loft og prøver så selv, om mere effekt i
+            # billigere timer er billigere (``make_plan``: calm_kw). Under isvagten holdes varmepumpen i det rolige område.
+            # ``full_prev``: valget fra sidste plan, så planen ikke skifter frem og tilbage om småpenge
+            m_eco = model
+            if calm and hs.get("ice_hold"):
+                m_eco = replace(model, p_max=max(model.p_min, eco_kw))
+            elif calm:
+                plan_kw["calm_kw"] = eco_kw
+            eco_prev = prio == "economy" and bool(hs.get("eco_full"))
 
-            def _mk(m: SourceModel, pr: str) -> Any:
-                return partial(make_plan, hh, m, rooms, target, pause, label=_clock, **{**plan_kw, "priority": pr})
+            def _mk(pr: str) -> Any:
+                return partial(make_plan, hh, m_eco if pr == "economy" else model, rooms, target, pause, label=_clock,
+                               **{**plan_kw, "priority": pr, "full_prev": eco_prev and pr == prio})
 
             # Planens input gemmes (kun i hukommelsen) til diagnostikken, så planen kan genkøres uden for huset
-            self.plan_inputs[sid] = (hh, use, rooms, target, {**plan_kw, "max_pause": pause})
-            p = await self.hass.async_add_executor_job(_mk(use, prio))
+            self.plan_inputs[sid] = (hh, m_eco if prio == "economy" else model, rooms, target,
+                                     {**plan_kw, "max_pause": pause, "full_prev": eco_prev})
+            p = await self.hass.async_add_executor_job(_mk(prio))
+            if prio == "economy" and p.power is not None:
+                hs["eco_full"] = p.power.get("valg") == "fuld"
+            else:
+                hs.pop("eco_full", None)
             try:
                 self._compare_update(s, model, target)
             except Exception:  # noqa: BLE001 – oversigten må aldrig vælte planen
                 _LOGGER.debug("%s: oversigten mod jævn drift kunne ikke regnes", s.name, exc_info=True)
-            if model_e is not None:
+            if calm:
                 # De tre trins valg til visning: økonomi regnet med sin egen (rolige) effekt, de to andre med den fulde –
                 # hver med sit eget trin (0.68.0: trinene afgør også, hvor meget af varmen der skal gå til rum, som mangler den)
-                alt = {pr: p if pr == prio else await self.hass.async_add_executor_job(_mk(model_e if pr == "economy" else model, pr))
-                       for pr in PRIORITIES}
+                alt = {pr: p if pr == prio else await self.hass.async_add_executor_job(_mk(pr)) for pr in PRIORITIES}
                 p.choices = merge_choices(alt["economy"], alt["balance"], alt["comfort"])
             if low_cap is not None:
                 k = float(p.flow_raise or 0.0)
@@ -1436,11 +1460,17 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
                         # varmepumpen kører søgningens mål (+ planens forvarmning) i varmetimerne
                         f_low = float(round(min(low_cap + k, hs.get("low_top") or hs["low_loft"])))
                         # … men er kun en del af gulvet åbent, tager den del først varmepumpens laveste effekt ved planens
-                        # (højere) fremløb: så gælder det (0.68.0)
-                        x["flow"] = max(f_low, float(math.ceil(x["flow"] - 1e-6))) if x.get("åben") else f_low
+                        # (højere) fremløb: så gælder det (0.68.0). Det samme i en time, hvor planen på økonomi har valgt mere
+                        # end den rolige effekt, fordi det er billigere (0.70.0): fremløbet følger effekten – med én grad
+                        # at gå på, så det er løftet over returen (planens effekt), der bestemmer, ikke målet
+                        if x.get("fuld"):
+                            x["flow"] = max(f_low, min(self._flow_max(s), float(math.ceil(x["flow"] - 1e-6)) + FULL_FLOW_K))
+                        else:
+                            x["flow"] = max(f_low, float(math.ceil(x["flow"] - 1e-6))) if x.get("åben") else f_low
                 p.reason += (f" – søger laveste fremløb: planen regner med {low_cap:.0f} °C (loft {hs['low_loft']:.0f} °C)"
                              + (f"; forvarmer +{k:.0f} °C, fordi {low_cap:.0f} °C i flere timer ikke holder rummene" if k else ""))
-                if use is model_e:
+                if calm and prio == "economy" and p.power is None:
+                    # uden gulvets lager-tal kan høj effekt ikke prissættes ærligt: den rolige effekt gælder
                     p.reason += (f" – økonomi: varmepumpen holdes i sit rolige område (ca. {eco_kw:.1f} kW), så planen regner "
                                  f"kun med den effekt")
             elif sid:
@@ -1561,7 +1591,9 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
                           "boost": boost_on, "boost_until": boost_note,
                           "boost_delta": boost, "red_allowance": self.setting(CONF_RED_ALLOWANCE), "economy": self.economy_for(s),
                           "preload_window": p.preload, "flow_boost": fb if fb["k"] or fb["rooms"] else None, "flow_raise": p.flow_raise or None, "max_pause": int(self.setting(CONF_MAX_PAUSE)), "comfort_offset": offset,
-                          "priority": self.priority(), "choices": p.choices}
+                          "priority": self.priority(), "choices": p.choices, "power": p.power,
+                          "floor": ({"x": floor_x, "c": model.floor[0], "h": model.floor[1], "kp": model.floor[2]}
+                                    if model.floor is not None and floor_x is not None else None)}
             hst = self.air.setdefault(f"hydro:{sid}", {})
             try:
                 # Kompressoren kører siden … (fra historikken – en genstart nulstiller last_changed, så COP ellers skjules)

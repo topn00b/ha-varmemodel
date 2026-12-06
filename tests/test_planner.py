@@ -13,6 +13,7 @@ from custom_components.varmemodel.planner import (
     SourceModel,
     bias_step,
     compare_even,
+    floor_state,
     make_air_plan,
     make_plan,
     merge_choices,
@@ -1244,3 +1245,112 @@ def test_room_bias_warms_the_forecast_and_fades_out() -> None:
     assert 0.24 <= round(b[5] - a[5], 2) <= 0.27
     assert b[23] - a[23] == b[29] - a[29]  # aftaget til 0 efter 24 timer
     assert 0.5 <= round(b[29] - a[29], 2) <= 0.6  # i alt ca. halvdelen af 24 timers fuld rettelse
+
+
+# ---------------------------------------------------------------- gulvet som lager, økonomi og effekt (0.70.0)
+SLAB = SourceModel(heat_loss_w_k=90, gains_w=200, p_max=6, p_min=2, cop=(4.6, 0.15, -0.07, 0.0), emission_kw_k=0.3,
+                   flow_c0=31.0, flow_slope=-0.4, floor=(2.5, 0.4, 1.5))
+SLAB_ROOM = PlanRoom("Stue", t_now=20.2, t_min=20.0, heat_now=0.03, heat_delayed=0.03, cool_per_hk=0.006, margin=0.2)
+SLAB_KW = {"priority": "economy", "flow_margin": 3.0, "flow_raise_max": 8, "floor_x": 2.0}
+
+
+def test_floor_state_follows_the_heat_put_into_the_floor() -> None:
+    """Gulvets temperatur over rummet: jævn varme giver varme ÷ afgivelse, uden varme falder den med gulvets tidskonstant,
+    og de seneste timer vejer mest."""
+    fl = (2.5, 0.4, 1.5)
+    assert abs(floor_state([2.0] * 48, fl) - 2.0 / 0.4) < 1e-6  # ligevægt: 5 °C over rummet
+    assert floor_state([], fl) == 0.0 and floor_state([0.0] * 48, fl) == 0.0
+    cold = floor_state([2.0] * 60 + [0.0] * 6, fl)  # seks timer uden varme: e^(−6 · 0,4 ÷ 2,5) af de 5 °C
+    assert abs(cold - 5.0 * 2.718281828 ** (-6 * 0.4 / 2.5)) < 1e-3
+    assert floor_state([0.0] * 24 + [4.0] * 3, fl) > floor_state([4.0] * 3 + [0.0] * 24, fl) + 2
+    assert floor_state([3.0] * 5, (0.0, 0.4, 1.5)) == 0.0  # uden lager: intet at regne
+
+
+def test_floor_storage_prices_a_run_by_the_floor_not_the_power_alone() -> None:
+    """Med gulvet som lager følger timens fremløb den varme, der er lagt i gulvet: det stiger gennem en kørsel ved samme
+    effekt, og en kraftig time mod et koldt gulv er billigere end ligevægtsformlen siger. Uden gulvets temperatur (eller
+    uden lærte tal) regnes der som før."""
+    hs = hours(8, price=lambda i: 1.0 if i < 4 else 9.0, t_out=lambda i: -2.0)
+    room = replace(SLAB_ROOM, t_now=19.7)
+    cold = make_plan(hs, SLAB, [room], 20.5, priority="balance", flow_margin=20.0, floor_x=0.0)
+    run = [x for x in cold.hours if x["heat_kw"] > 0]
+    assert len(run) >= 3 and run[0]["heat_kw"] == run[1]["heat_kw"] == run[2]["heat_kw"]
+    assert run[0]["flow"] < run[1]["flow"] < run[2]["flow"] and run[0]["cop"] > run[1]["cop"] > run[2]["cop"]
+    # et varmt gulv fra start: samme varme, højere fremløb og højere pris
+    warm = make_plan(hs, SLAB, [room], 20.5, priority="balance", flow_margin=20.0, floor_x=8.0)
+    w0 = next(x for x in warm.hours if x["heat_kw"] > 0)
+    assert w0["heat_kw"] == run[0]["heat_kw"] and w0["flow"] >= run[0]["flow"] + 5 and w0["cop"] < run[0]["cop"]
+    # ligevægtsformlen (ingen lager-tal, eller gulvets temperatur ukendt): første time står straks ved det høje fremløb
+    for old in (make_plan(hs, replace(SLAB, floor=None), [room], 20.5, priority="balance", flow_margin=20.0, floor_x=0.0),
+                make_plan(hs, SLAB, [room], 20.5, priority="balance", flow_margin=20.0)):
+        o = [x for x in old.hours if x["heat_kw"] > 0]
+        assert o[0]["flow"] == o[1]["flow"] > run[0]["flow"] + 5 and o[0]["cop"] < run[0]["cop"] and old.power is None
+
+
+def test_economy_takes_full_power_only_when_it_is_cheaper() -> None:
+    """Økonomi og effekt: planen lægges med den rolige effekt som loft og prøver så selv, om mere effekt i billigere timer er
+    billigere. Fire billige timer før dyre: fuld effekt i dem sparer penge, timerne mærkes »fuld«, og rummene holder mindst
+    lige så godt. Flad pris: rolig drift. En lille prisforskel: besparelsen er under grænsen – rolig drift, med mindre fuld
+    effekt blev valgt sidst (så planen ikke skifter frem og tilbage om småpenge)."""
+    kw = {**SLAB_KW, "calm_kw": 2.6}
+    hs = hours(18, price=lambda i: 1.0 if i < 4 else 4.5, t_out=lambda i: -2.0)
+    p = make_plan(hs, SLAB, [SLAB_ROOM], 20.5, **kw)
+    pw = p.power
+    assert pw["valg"] == "fuld" and pw["kw"] == 2.6 and pw["fuld"]["timer_fuld"] == 4 and pw["fuld"]["kw"] == 6.0
+    assert abs(pw["spar"] - (pw["rolig"]["kr"] - pw["fuld"]["kr"])) < 0.11 and pw["spar"] > 10 and p.cost_kr == pw["fuld"]["kr"]
+    assert [x.get("fuld") for x in p.hours[:5]] == [6.0, 6.0, 6.0, 6.0, None] and all(x["heat_kw"] <= 2.6 for x in p.hours[4:])
+    assert "økonomi: mere effekt i 4 timer (op til 6.0 kW) er" in p.reason
+    assert "billigere end rolig drift (højst 2.6 kW i 18 timer" in p.reason
+    calm = make_plan(hs, replace(SLAB, p_max=2.6), [SLAB_ROOM], 20.5, **SLAB_KW)  # den rolige plan alene (samme prisning)
+    assert calm.power is None and max(x["heat_kw"] for x in calm.hours) <= 2.6 and calm.cost_kr > p.cost_kr + 10
+    assert min(p.rooms["Stue"]) >= min(calm.rooms["Stue"]) - 1e-6
+    # flad pris: intet at hente ved mere effekt
+    flat = make_plan(hours(18, t_out=lambda i: -2.0), SLAB, [SLAB_ROOM], 20.5, **kw)
+    assert flat.power["valg"] == "rolig" and flat.power["fuld"]["timer_fuld"] == 0 and not any(x.get("fuld") for x in flat.hours)
+    assert max(x["heat_kw"] for x in flat.hours) <= 2.6 and "økonomi: rolig drift (højst 2.6 kW) er billigst" in flat.reason
+    assert "gør ikke planen billigere" in flat.power["grund"]
+    # lille prisforskel: under grænsen (1 kr og 5 %) – med mindre fuld effekt blev valgt sidst
+    hs2 = hours(18, price=lambda i: 2.0 if i < 4 else 2.6, t_out=lambda i: -2.0)
+    small = make_plan(hs2, SLAB, [SLAB_ROOM], 20.5, **kw)
+    assert small.power["valg"] == "rolig" and 0.05 < small.power["spar"] < 0.05 * small.power["rolig"]["kr"]
+    assert "ville kun spare" in small.power["grund"] and max(x["heat_kw"] for x in small.hours) <= 2.6
+    assert small.cost_kr == small.power["rolig"]["kr"]
+    kept = make_plan(hs2, SLAB, [SLAB_ROOM], 20.5, full_prev=True, **kw)
+    assert kept.power["valg"] == "fuld" and any(x.get("fuld") for x in kept.hours) and kept.cost_kr == kept.power["fuld"]["kr"]
+
+
+def test_the_search_for_more_power_has_a_budget(monkeypatch) -> None:
+    """Forsøget med mere effekt må kun bruge et begrænset antal gennemregninger: løber det tør, gælder den rolige plan, som
+    den står – planen er stadig hel, og intet er flyttet."""
+    import custom_components.varmemodel.planner as planner
+
+    hs = hours(18, price=lambda i: 1.0 if i < 4 else 4.5, t_out=lambda i: -2.0)
+    kw = {**SLAB_KW, "calm_kw": 2.6}
+    monkeypatch.setattr(planner, "FULL_SIM_BUDGET", 0)
+    p = make_plan(hs, SLAB, [SLAB_ROOM], 20.5, **kw)
+    calm = make_plan(hs, replace(SLAB, p_max=2.6), [SLAB_ROOM], 20.5, **SLAB_KW)
+    assert p.power["valg"] == "rolig" and p.power["spar"] == 0.0 and not any(x.get("fuld") for x in p.hours)
+    assert [x["heat_kw"] for x in p.hours] == [x["heat_kw"] for x in calm.hours] and p.cost_kr == calm.cost_kr
+    monkeypatch.setattr(planner, "FULL_SIM_BUDGET", 1500)
+    assert make_plan(hs, SLAB, [SLAB_ROOM], 20.5, **kw).power["valg"] == "fuld"
+
+
+def test_calm_power_without_floor_numbers_and_on_other_priorities() -> None:
+    """Uden gulvets lager-tal kan høj effekt ikke prissættes ærligt: økonomi holder den rolige effekt, præcis som planen med
+    den som største effekt. Balance og komfort regner altid med det, varmepumpen kan yde, og »jeg fryser« ligeså."""
+    hs = hours(18, price=lambda i: 1.0 if i < 4 else 4.5, t_out=lambda i: -2.0)
+    base = {k: v for k, v in SLAB_KW.items() if k != "floor_x"}
+    m = replace(SLAB, floor=None)
+    eco = make_plan(hs, m, [SLAB_ROOM], 20.5, calm_kw=2.6, **base)
+    same = make_plan(hs, replace(m, p_max=2.6), [SLAB_ROOM], 20.5, **base)
+    assert eco.power is None and [x["heat_kw"] for x in eco.hours] == [x["heat_kw"] for x in same.hours]
+    assert max(x["heat_kw"] for x in eco.hours) <= 2.6 and eco.cost_kr == same.cost_kr
+    # lager-tallene findes, men gulvets temperatur kendes ikke: også som før
+    eco2 = make_plan(hs, SLAB, [SLAB_ROOM], 20.5, calm_kw=2.6, **base)
+    assert eco2.power is None and [x["heat_kw"] for x in eco2.hours] == [x["heat_kw"] for x in same.hours]
+    for pr in ("balance", "comfort"):
+        p = make_plan(hs, SLAB, [SLAB_ROOM], 20.5, calm_kw=2.6, **{**SLAB_KW, "priority": pr})
+        assert p.power is None and max(x["heat_kw"] for x in p.hours) > 2.6 and not any(x.get("fuld") for x in p.hours)
+    cold = make_plan(hs, SLAB, [SLAB_ROOM], 20.5, calm_kw=2.6, boost=1.0, boost_hours=3, **SLAB_KW)
+    assert cold.power is None and max(x["heat_kw"] for x in cold.hours) > 2.6
+

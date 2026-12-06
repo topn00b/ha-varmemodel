@@ -215,6 +215,9 @@
       "flow_learned": {
         "name": "Learned flow at 0 °C outdoor"
       },
+      "floor": {
+        "name": "Floor heat storage"
+      },
       "air_step": {
         "name": "Ladder step"
       },

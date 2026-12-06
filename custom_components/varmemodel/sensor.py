@@ -42,7 +42,7 @@ from .coordinator import SourceState, VarmemodelCoordinator, after_red
 from .entity import VarmemodelEntity
 
 PRECISION = {"heat_loss": 0, "cop_steady": 2, "cop_loss": 1, "emission": 3, "max_power": 2, "min_power": 2,
-             "flow_learned": 1, "defrost": 2, "cooling": 0, "wind_effect": 1}
+             "flow_learned": 1, "floor": 1, "defrost": 2, "cooling": 0, "wind_effect": 1}
 
 
 def _ts_local(ts: float | None) -> str | None:
@@ -945,6 +945,8 @@ class PlanNowSensor(SourceEntity, SensorEntity):
                                           "blokering_til": _ts_local(w["block_to"]), "kwh": w["kwh"]} if w else None)(p.get("preload_window")),
             "flow_boost": (lambda b: {"grader": b["k"], "rum": b["rooms"], "siden": _ts_local(b["t"])} if b else None)(p.get("flow_boost")),
             "flow_raise": p.get("flow_raise"),
+            # Økonomiens valg af effekt (0.70.0): rolig drift mod fuld effekt i billigere timer – og gulvets lager, det er regnet med
+            "effekt": p.get("power"), "gulv": p.get("floor"),
             # Prioriteten og hvad hvert trin ville vælge lige nu (pris og virkning) – tom liste: alle trin giver samme plan
             "prioritet": ({"valgt": p.get("priority"),
                            "trin": [{**{k: v for k, v in c.items() if k != "ts"}, "kl": _ts_local(c.get("ts"))} for c in p.get("choices") or []]}

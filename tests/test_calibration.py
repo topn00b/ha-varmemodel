@@ -11,8 +11,11 @@ from custom_components.varmemodel.calibration import (
     Slot,
     calibrate,
     fit_cooling,
+    fit_floor,
     fit_flow,
     fit_heat_loss,
+    floor_mid,
+    floor_series,
     fit_lift,
     frost_cycles,
     frost_fade,
@@ -125,7 +128,8 @@ def test_cooling_time_constant() -> None:
 
 def test_calibrate_returns_all_keys() -> None:
     res = calibrate(synth())
-    assert set(res) == {"heat_loss", "emission", "max_power", "min_power", "flow_learned", "defrost", "cooling", "wind_effect"}
+    assert set(res) == {"heat_loss", "emission", "max_power", "min_power", "flow_learned", "floor", "defrost", "cooling",
+                        "wind_effect"}
     assert res["emission"].value is not None
 
 
@@ -769,3 +773,74 @@ def test_heat_days_break_and_new_level() -> None:
     assert not d["2026-12-02"]["ok"]  # 0,60 – endnu ikke et stabilt niveau
     assert d["2026-12-03"]["ok"] and d["2026-12-03"]["niveau"] == 0.61 and d["2026-12-04"]["ok"]
     assert "2026-12-05" not in d  # for lidt varme til at vurdere
+
+
+# ---------------------------------------------------------------- gulvet som lager (0.70.0)
+def slab_hours(days: int = 40, c: float = 3.0, h: float = 0.4, kp: float = 1.5, seed: int = 3, noise: float = 0.3,
+               dhw_every: int = 0) -> list[Hour]:
+    """Kørsler på 3–9 timer med 3–5,5 kW og pauser imellem; fremløbet følger et gulv med de givne tal."""
+    rnd = random.Random(seed)
+    qs: list[float] = []
+    while len(qs) < days * 24:
+        qs += [rnd.choice([3.0, 3.6, 4.2, 5.0, 5.5])] * rnd.randint(3, 9) + [0.0] * rnd.randint(2, 10)
+    qs = qs[:days * 24]
+    x = floor_mid(qs, c, h)
+    out = []
+    for i, q in enumerate(qs):
+        t_in = 20.5 + rnd.gauss(0, 0.05)
+        dhw = 15.0 if dhw_every and q and i % dhw_every == 0 else 0.0
+        # varmemåleren tæller varmt vand med: timens måling er rumvarmen ÷ den del af timen, der gik til den
+        out.append(Hour(ts=1_700_000_000 + i * 3600, q=q / (1 - dhw / 60) if q else 0.0, e=q / 3.0 if q else 0.02, t_out=2.0, t_in=t_in,
+                        t_flow=(t_in + x[i] + kp * q + rnd.gauss(0, noise)) if q else 24.0, comp=60.0 if q else 0.0, dhw=dhw, defrost=0))
+    return out
+
+
+def test_fit_floor_recovers_the_slab() -> None:
+    """Gulvets lager læres af de fulde driftstimer: kapacitet, afgivelse og °C pr. kW findes igen, og tilpasningen er
+    tydeligt bedre end ligevægtsformlen (fremløb = rum + effekt ÷ afgivelse)."""
+    f = fit_floor(slab_hours())
+    e = f.extra
+    assert f.source == "fit" and f.value == round(e["c"], 2) and f.n == 150  # de seneste 150 fulde timer
+    assert abs(e["c"] - 3.0) < 0.6 and abs(e["h"] - 0.4) < 0.06 and abs(e["kp"] - 1.5) < 0.25 and abs(e["tau_h"] - 7.5) < 2
+    assert f.rmse < 0.5 and e["rmse_steady"] > 2 * f.rmse
+    # et andet gulv giver andre tal
+    g = fit_floor(slab_hours(c=1.2, h=0.6, kp=2.2, seed=5)).extra
+    assert abs(g["c"] - 1.2) < 0.3 and abs(g["h"] - 0.6) < 0.1 and abs(g["kp"] - 2.2) < 0.3
+
+
+def test_fit_floor_says_so_when_there_is_no_storage_to_see() -> None:
+    """Følger fremløbet effekten lige så godt (fx radiatorer), er svaret 0: planen regner som i ligevægt. Med for få fulde
+    timer er der intet svar – de lærte tal beholdes."""
+    hrs = slab_hours()
+    flat = [Hour(ts=x.ts, q=x.q, e=x.e, t_out=x.t_out, t_in=x.t_in, t_flow=x.t_in + 3.0 * x.q if x.q else 24.0, comp=x.comp, dhw=0, defrost=0)
+            for x in hrs]
+    f = fit_floor(flat)
+    assert f.value == 0.0 and f.source == "fit" and "c" not in f.extra and "kan ikke ses" in f.note
+    assert abs(f.extra["steady_k_per_kw"] - 3.0) < 0.01
+    few = fit_floor(hrs[:24 * 4])
+    assert few.value is None and few.source == "fallback" and "for få" in few.note
+    assert fit_floor([]).value is None
+
+
+def test_fit_floor_counts_only_space_heat_and_full_hours() -> None:
+    """Varmt vand går ikke i gulvet: timens varme regnes uden den del (rørfølernes varme er allerede uden). Timer lige efter
+    et hul i målingerne og timer, hvor kompressoren ikke kørte hele timen, tæller ikke som punkter."""
+    hrs = slab_hours(dhw_every=7)
+    q, known, rows = floor_series(hrs)
+    i = next(k for k, x in enumerate(hrs) if x.dhw)
+    assert abs(q[i] - hrs[i].q * 0.75) < 1e-9 and all(known) and rows[i] is hrs[i]
+    pipe = Hour(ts=hrs[i].ts, q=hrs[i].q, t_out=2.0, t_in=20.5, dhw=15.0, q_src="rør")
+    assert floor_series([pipe])[0] == [hrs[i].q]
+    e = fit_floor(hrs).extra
+    assert abs(e["c"] - 3.0) < 0.6 and abs(e["h"] - 0.4) < 0.06
+    # et hul: de næste 48 timer bygger gulvets tilstand op og tæller ikke
+    cut = hrs[:300] + hrs[320:]
+    q2, known2, _rows = floor_series(cut)
+    assert len(q2) == len(hrs) and not any(known2[300:320]) and q2[300:320] == [0.0] * 20
+    n_all, n_cut = fit_floor(hrs[:240], min_n=10).n, fit_floor(hrs[:100] + hrs[110:240], min_n=10).n
+    assert 10 < n_cut < n_all < 150
+    # kompressoren kørte kun en del af timen: ikke et punkt
+    part = [Hour(ts=x.ts, q=x.q, e=x.e, t_out=x.t_out, t_in=x.t_in, t_flow=x.t_flow, comp=50.0 if x.q else 0.0, dhw=0, defrost=0)
+            for x in slab_hours()]
+    assert fit_floor(part).value is None and fit_floor(part).n == 0
+

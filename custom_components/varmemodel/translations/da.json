@@ -215,6 +215,9 @@
       "flow_learned": {
         "name": "Lært fremløb ved 0 °C ude"
       },
+      "floor": {
+        "name": "Gulvets varmelager"
+      },
       "air_step": {
         "name": "Trin på stigen"
       },

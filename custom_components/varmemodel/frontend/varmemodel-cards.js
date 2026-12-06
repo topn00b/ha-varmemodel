@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.69.0';
+  const VERSION = '0.70.0';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -81,7 +81,7 @@
   // »kl. 10« på hele timer, »kl. 10:15« midt i en time (rød og starttider følger kvartererne)
   // Navnene på de tal, der kan mangle (sensor.*_status → venter)
   const WAIT_NAMES = { wind_effect: 'vind og sol for huset', sun: 'sol i rummene', heat_loss: 'husets varmetab', emission: 'gulvenes afgivelse',
-    max_power: 'største effekt', min_power: 'laveste effekt', flow_learned: 'lært fremløb', defrost: 'afrimning', cooling: 'husets afkøling',
+    max_power: 'største effekt', min_power: 'laveste effekt', flow_learned: 'lært fremløb', floor: 'gulvets varmelager', defrost: 'afrimning', cooling: 'husets afkøling',
     cop_steady: 'COP i stabil drift', cop_loss: 'ekstra el ved start og stop' };
   const when = (iso) => { const d = new Date(iso); return isNaN(d) ? '–' : `${dayTxt(d)}kl. ${hh(d.getHours())}${d.getMinutes() ? ':' + hh(d.getMinutes()) : ''}`; };
   const whenM = (iso) => { const d = new Date(iso); return isNaN(d) ? '–' : `${dayTxt(d)}kl. ${hh(d.getHours())}:${hh(d.getMinutes())}`; };
@@ -814,6 +814,10 @@
       o += row('Laveste stabile effekt', V(h, s.e('min_power'), 2, 'kW'));
       o += row('Gulvets afgivelse', V(h, s.e('emission'), 3, 'kW/K'));
       o += row('Lært fremløb ved 0 °C ude', V(h, s.e('flow_learned'), 1, '°C'));
+      // Gulvet som lager (0.70.0): fremløbet følger den varme, der er lagt i gulvet – ikke timens effekt alene
+      const fl = s.e('floor'), fa = at(h, fl);
+      if (st(h, fl)) o += row('Gulvets varmelager', num(fa.c) ? `${A(h, fl, fa.c, 1, 'kWh/K')} <span class="mut sm" title="Fremløb = rum + gulvets temperatur over rummet + ${fmt(fa.kp, 1)} °C pr. kW. Lært af ${fmt(fa['målinger'], 0)} fulde driftstimer; typisk fejl ${fmt(fa.typisk_fejl, 1)} °C mod ${fmt(fa.rmse_steady, 1)} °C, når fremløbet regnes af effekten alene.">afgiver ${fmt(fa.h, 2)} kW/K · ${fmt(fa.kp, 1)} °C pr. kW</span>`
+        : `<span class="mut sm">${num(st(h, fl).state) === 0 ? 'ikke set i målingerne' : 'ikke lært endnu'}</span>`);
       return o + '</div>';
     }
     air(h, vm, s) {
@@ -2029,7 +2033,7 @@
       // Målet, der faktisk står i varmepumpen; venter et nyt (fx forvarmning, der højst ændres hvert kvarter): »→ 35 °C kl. 13:47«
       const want = fs.mål_nu ?? fs.mål, inVp = fs.mål_vp;
       const op = fs.opvarmning || null;
-      const opNu = op && op.aktiv && !fs.slukket ? `opvarmning (${OPT_NAMES[op.trin] || op.trin}): retur + ${fmt((op['løft'] ?? 0) + (op.trim || 0), 0)} °C` : null;
+      const opNu = op && op.aktiv && !fs.slukket ? `opvarmning (${OPT_NAMES[op.trin] || op.trin}${op.fuld_nu ? ' – mere effekt, billigere' : ''}): retur + ${fmt((op['løft'] ?? 0) + (op.trim || 0), 0)} °C` : null;
       const why = værn || opNu || (fs.forvarmer ? `forvarmer +${fmt(fs.forvarmer, 0)} °C (søgning ${fmt(fs.mål, 0)})` : 'søger laveste');
       // Opvarmning: prioritetens løft over returen (lært) – så hårdt presses varmepumpen på vej mod planens fremløb
       let opBox = '';
@@ -2040,9 +2044,13 @@
         const tab = (op.tabel || []).map((r) => `<tr><td class="n">+${fmt(r[0], 0)} °C</td><td class="n"><b>${fmt(r[1], 1)} kW</b></td><td class="n mut">${r[2]}</td></tr>`).join('');
         const cv = (op.valg || {})[op.trin];
         const head = 'Opvarmning efter prioritet'; void cv;
+        // Økonomi og effekt (0.70.0): planens eget regnestykke – rolig drift mod mere effekt i billigere timer
+        const ef = op.trin === 'economy' ? op.effekt : null;
+        const efRow = (n, x, b) => `<tr><td>${b ? '<b>' : ''}${n}${b ? ' ◆</b>' : ''}</td><td class="n">${x.timer} t</td><td class="n">${fmt(x.kwh, 1)} kWh varme</td><td class="n"><b>${fmt(x.kr, 1)} kr</b></td></tr>`;
+        const efBox = ef ? `<div class="sm" style="margin-top:6px"><b>Økonomi: rolig drift eller mere effekt?</b> Planen regner begge ud med gulvet, som det står, og de samme rum.</div><div class="wrap"><table>${efRow(`rolig drift (højst ca. ${fmt(ef.kw, 1)} kW)`, ef.rolig, ef.valg === 'rolig')}${efRow(ef.fuld.timer_fuld ? `mere effekt i ${ef.fuld.timer_fuld} ${ef.fuld.timer_fuld === 1 ? 'time' : 'timer'} (op til ${fmt(ef.fuld.kw, 1)} kW)` : 'mere effekt i billigere timer', ef.fuld, ef.valg === 'fuld')}</table></div><div class="sm mut">${ef.valg === 'fuld' ? `Mere effekt sparer ${fmt(ef.spar, 1)} kr.` : esc(da((ef.grund || '').replace(/^./, (c) => c.toUpperCase())) + '.')} Mere effekt bruges kun, når den sparer mindst 1 kr og 5 %.</div>` : '';
         opBox = (op.rummene_bestemmer ? `<div class="sm amber" style="margin-top:6px">Trinnets effekt dækker ikke husets behov nu (${fmt(op.behov_kw, 1)} kW) med margen – rummene bestemmer selv.</div>` : '')
           + `<details id="fsLift"><summary class="sm">${esc(head)}</summary><div class="sm" style="margin-top:4px">Så højt står målet over returen på vej mod planens fremløb: ${lv('economy')} · ${lv('balance')} · ${komf}.${esc(nu)}</div><div class="wrap"><table><tr><th class="n">mål over retur</th><th class="n">varme</th><th class="n">portioner</th></tr>${tab}</table></div>`
-          + `<div class="sm mut" style="margin-top:4px">Varmepumpen regulerer selv fremløbet til målet, så løftet over returen bestemmer effekten. Median af husets egne 5-minutters portioner i stabil drift${op['lært'] ? `, lært ${esc(when(op['lært']))}` : ''}. Økonomi: løftet, der giver 15 % over den laveste effekt, varmepumpen holder stabilt – lavere taber den, højere koster mere pr. kWh varme og giver flere afrimninger. Balance: midt imellem det og dens største effekt. Fremløbet følger returen op, til planens mål er nået; opstartsløft og stopværn gælder stadig.</div></details>`;
+          + `<div class="sm mut" style="margin-top:4px">Varmepumpen regulerer selv fremløbet til målet, så løftet over returen bestemmer effekten. Median af husets egne 5-minutters portioner i stabil drift${op['lært'] ? `, lært ${esc(when(op['lært']))}` : ''}. Økonomi: løftet, der giver 15 % over den laveste effekt, varmepumpen holder stabilt – lavere taber den, højere koster mere pr. kWh varme og giver flere afrimninger. Balance: midt imellem det og dens største effekt. Fremløbet følger returen op, til planens mål er nået; opstartsløft og stopværn gælder stadig.</div>${efBox}</details>`;
       }
       const pend = !fs.slukket && inVp != null && want != null && Math.abs(want - inVp) >= 1;
       // Gulvenes neutrale retur: returen ved fordeleren, når gulvkredsen cirkulerer uden varme – bunden for målet er den + 3 °C
