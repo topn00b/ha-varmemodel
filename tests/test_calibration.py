@@ -765,7 +765,7 @@ def test_heat_days_break_and_new_level() -> None:
             ("2026-12-04", 24.0, 40.0), ("2026-12-05", 1.0, 2.0)]
     d = heat_days(rows)
     assert all(d[x]["ok"] for x in ("2026-11-26", "2026-11-27", "2026-11-28", "2026-11-29", "2026-11-30"))
-    assert not d["2026-12-01"]["ok"] and d["2026-12-01"]["lg_rør"] == 2.6
+    assert not d["2026-12-01"]["ok"] and d["2026-12-01"]["vp_rør"] == 2.6
     assert not d["2026-12-02"]["ok"]  # 0,60 – endnu ikke et stabilt niveau
     assert d["2026-12-03"]["ok"] and d["2026-12-03"]["niveau"] == 0.61 and d["2026-12-04"]["ok"]
     assert "2026-12-05" not in d  # for lidt varme til at vurdere

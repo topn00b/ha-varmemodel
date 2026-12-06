@@ -160,11 +160,11 @@ class Learning:
                 before = [v for d, v in s.heat_days.items() if v["ok"] and d < bad[0]]
                 pct = lambda v: f"{v * 100:.0f} %"  # noqa: E731
                 self._drift_msg(key, "Varme: LG's varme passer ikke med rørfølerne",
-                                f"{s.name}: LG's egne følere viser {pct(b['lg_rør'])} af rørfølernes varme – en målekæde har ændret sig.",
+                                f"{s.name}: LG's egne følere viser {pct(b['vp_rør'])} af rørfølernes varme – en målekæde har ændret sig.",
                                 f"{s.name}: LG's egne følere (flow × ud − ind) og rørfølerne ved varmepumpen måler det samme vand, så "
                                 f"forholdet mellem dem plejer at ligge fast"
                                 + (f" ({pct(before[-1]['niveau'])} før {bad[0]})" if before else "") + ".\n\n"
-                                + "".join(f"- {d}: LG {v['kwh_lg']} kWh varme, rør {v['kwh_rør']} kWh varme ({pct(v['lg_rør'])})"
+                                + "".join(f"- {d}: LG {v['kwh_lg']} kWh varme, rør {v['kwh_rør']} kWh varme ({pct(v['vp_rør'])})"
                                           f"{'' if v['ok'] else ' – brud'}\n" for d, v in list(s.heat_days.items())[-6:])
                                 + "\nVarmemodel lærer af rørfølernes varme og springer brud-dagene over. LG's egne tal vises som før "
                                 "(COP med LG-følere) – forskellen er en ledetråd: en føler, der sidder løst eller er flyttet, eller "

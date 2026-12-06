@@ -4455,11 +4455,11 @@ async def test_pipe_heat_is_collected_used_for_learning_and_breaks_are_flagged(h
     ha.states.async_set("sensor.flow", "15.0", {"unit_of_measurement": "L/min", "state_class": "measurement"})
     ha.states.async_set("sensor.ror_ud", "35.0", {"unit_of_measurement": "°C", "state_class": "measurement"})
     ha.states.async_set("sensor.ror_ind", "30.0", {"unit_of_measurement": "°C", "state_class": "measurement"})
-    ha.states.async_set("sensor.lg_ud", "33.0", {"unit_of_measurement": "°C", "state_class": "measurement"})
-    ha.states.async_set("sensor.lg_ind", "30.0", {"unit_of_measurement": "°C", "state_class": "measurement"})
+    ha.states.async_set("sensor.vp_ud", "33.0", {"unit_of_measurement": "°C", "state_class": "measurement"})
+    ha.states.async_set("sensor.vp_ind", "30.0", {"unit_of_measurement": "°C", "state_class": "measurement"})
     await async_wait_recording_done(ha)
     hyd = {**HYD, "flow_rate": "sensor.flow", "pipe_hp_out": "sensor.ror_ud", "pipe_hp_in": "sensor.ror_ind",
-           "flow_temp": "sensor.lg_ud", "return_temp": "sensor.lg_ind"}
+           "flow_temp": "sensor.vp_ud", "return_temp": "sensor.vp_ind"}
     e = MockConfigEntry(domain=DOMAIN, title="Hus", version=2, data=HOUSE, subentries_data=[_sub(hyd, "source")])
     e.add_to_hass(ha)
     assert await ha.config_entries.async_setup(e.entry_id)
@@ -4491,7 +4491,7 @@ async def test_pipe_heat_is_collected_used_for_learning_and_breaks_are_flagged(h
         s.collected[str(ts)] = {"qp": 10.0, "ql": 10.0 * ratio}
     c._heat_check()
     bad = [d for d, v in s.heat_days.items() if not v["ok"]]
-    assert len(bad) == 1 and s.heat_days[bad[0]]["lg_rør"] == 0.6
+    assert len(bad) == 1 and s.heat_days[bad[0]]["vp_rør"] == 0.6
     assert (c.air.get("varsel") or {}).get("drift", {}).get(f"varmemaaling:{s.sid}")
     # en brud-dag bruges ikke til læring
     bad_ts = next(int(k) for k, v in s.collected.items() if v.get("ql") == 6.0)

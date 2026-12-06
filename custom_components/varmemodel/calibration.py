@@ -713,7 +713,7 @@ def heat_days(days: list[tuple[str, float, float]], tol: float = HEAT_DAY_TOL, m
             ok, prev_bad = False, r
         if ok:
             good.append(r)
-        out[day] = {"lg_rør": round(r, 2), "ok": ok, "niveau": round(median(good[-5:]), 2) if good else round(ref or r, 2),
+        out[day] = {"vp_rør": round(r, 2), "ok": ok, "niveau": round(median(good[-5:]), 2) if good else round(ref or r, 2),
                     "kwh_rør": round(qp, 1), "kwh_lg": round(ql, 1)}
     return out
 
