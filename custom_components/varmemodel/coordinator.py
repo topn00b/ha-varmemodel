@@ -332,19 +332,40 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
     # ------------------------------------------------------------ livscyklus
     def _find_thermostats(self) -> dict[str, str]:
         """Rummenes termostater fundet af sig selv (0.47.0): sidder telestaten på en enhed med præcis én klimaentitet (fx en
-        rumtermostat, der også melder sin aktuator), er det rummets termostat – så den ikke skal vælges i opsætningen."""
+        rumtermostat, der også melder sin aktuator), er det rummets termostat – så den ikke skal vælges i opsætningen.
+
+        0.71.1: rummets temperatur- og fugtføler tæller på samme måde. Et rum, hvor telestaten er taget af (kredsen står altid
+        åben), har stadig sin termostat – den skal have sit mål skrevet som de andre, så den viser, om rummet kalder på varme
+        (brugeren 6/12-2026: »hvis den har en termostat man kan sætte, så skal den sættes«). Via følerne findes kun
+        termostater til rum ved en vandbåren kilde, og en varmekildes egen klimaentitet er aldrig et rums termostat."""
         out: dict[str, str] = {}
         try:
             reg = er.async_get(self.hass)
-            for sid, sub in self.entry.subentries.items():
-                if sub.subentry_type != SUBENTRY_ROOM or sub.data.get(CONF_ROOM_THERMOSTAT) or not (v := sub.data.get(CONF_ROOM_VALVE)):
+
+            def climates(vals: Any) -> set[str]:
+                return {x for v in vals for x in (v if isinstance(v, (list, tuple)) else [v]) if isinstance(x, str) and x.startswith("climate.")}
+
+            own = climates(self.conf.values())
+            for sub in self.entry.subentries.values():
+                if sub.subentry_type != SUBENTRY_ROOM:
+                    own |= climates(sub.data.values())
+            for sub in self.entry.subentries.values():
+                d = sub.data
+                if sub.subentry_type != SUBENTRY_ROOM or d.get(CONF_ROOM_THERMOSTAT):
                     continue
-                ent = reg.async_get(v)
-                if ent is None or not ent.device_id:
-                    continue
-                cl = [x.entity_id for x in er.async_entries_for_device(reg, ent.device_id) if x.domain == "climate" and not x.disabled_by]
-                if len(cl) == 1:
-                    out[sub.data[CONF_ROOM_TEMP]] = cl[0]
+                src = self.sources.get(d.get(CONF_ROOM_SOURCE))
+                if src is None and (d.get(CONF_ROOM_VALVE) or d.get(CONF_ROOM_ALWAYS_OPEN)):
+                    src = self.hydronic
+                via_sensor = [d.get(CONF_ROOM_TEMP), d.get(CONF_ROOM_HUMIDITY)] if src is not None and src.kind == SOURCE_HYDRONIC else []
+                for eid, skip in [(d.get(CONF_ROOM_VALVE), set())] + [(x, own) for x in via_sensor]:
+                    ent = reg.async_get(eid) if eid else None
+                    if ent is None or not ent.device_id:
+                        continue
+                    cl = [x.entity_id for x in er.async_entries_for_device(reg, ent.device_id)
+                          if x.domain == "climate" and not x.disabled_by and x.entity_id not in skip]
+                    if len(cl) == 1:
+                        out[d[CONF_ROOM_TEMP]] = cl[0]
+                        break
         except Exception:  # noqa: BLE001
             _LOGGER.debug("Termostaterne kunne ikke findes", exc_info=True)
         return out

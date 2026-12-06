@@ -4239,6 +4239,76 @@ async def test_thermostat_found_from_the_valve_device(ha: HomeAssistant) -> None
     assert any(x.entity_id.endswith("controls_the_thermostats") for x in ha.states.async_all("switch"))
 
 
+async def test_thermostat_found_from_the_room_sensors_when_the_valve_is_gone(ha: HomeAssistant, monkeypatch) -> None:
+    """0.71.1 – et rum, hvor telestaten er taget af (kredsen står altid åben), har stadig sin termostat: den findes via
+    rummets temperaturføler – eller fugtføler – på samme enhed og får sit mål skrevet som de andre, så den viser, om rummet
+    kalder på varme. En varmekildes egen klimaentitet er aldrig et rums termostat, en enhed med flere klimaentiteter giver
+    ingen, rum ved en luft-luft-kilde findes ikke via følerne, og en valgt termostat går forud."""
+    from homeassistant.helpers import device_registry as dr
+
+    from custom_components.varmemodel import house_control
+
+    async def _nosleep(_s):  # noqa: ANN001
+        return None
+
+    monkeypatch.setattr(house_control.asyncio, "sleep", _nosleep)
+    other = MockConfigEntry(domain="termo")
+    other.add_to_hass(ha)
+    reg, devs = er.async_get(ha), dr.async_get(ha)
+
+    def device(key: str, *ents: tuple[str, str]) -> None:
+        dev = devs.async_get_or_create(config_entry_id=other.entry_id, identifiers={("termo", key)})
+        for domain, oid in ents:
+            reg.async_get_or_create(domain, "termo", f"{key}_{domain}_{oid}", device_id=dev.id, suggested_object_id=oid)
+
+    device("stue", ("sensor", "stue_temp"), ("climate", "stue"))  # termostaten melder selv rummets temperatur
+    device("entre", ("sensor", "entre_fugt"), ("climate", "entre"))  # … eller kun dets fugt (temperaturen måles et andet sted)
+    device("to", ("sensor", "rum_c_temp"), ("climate", "c1"), ("climate", "c2"))  # to klimaentiteter: ikke entydig
+    device("vp", ("sensor", "rum_d_temp"), ("climate", "vp"))  # varmepumpens egen enhed: dens climate er ikke en rumtermostat
+    device("ll", ("sensor", "loft_temp"), ("climate", "ll"))  # luft-luft-enheden måler selv sit rum
+    device("valgt", ("sensor", "rum_e_temp"), ("climate", "e_auto"))
+    for eid in ("sensor.stue_temp", "sensor.entre_temp", "sensor.rum_c_temp", "sensor.rum_d_temp", "sensor.loft_temp", "sensor.rum_e_temp"):
+        ha.states.async_set(eid, "20.4", {"state_class": "measurement", "unit_of_measurement": "°C"})
+    ha.states.async_set("sensor.ude", "3.0", {"state_class": "measurement"})
+    for eid in ("climate.stue", "climate.entre", "climate.e_valgt"):
+        ha.states.async_set(eid, "heat", {"temperature": 18.0, "min_temp": 5.0, "max_temp": 30.0, "target_temp_step": 0.5})
+    ha.states.async_set("climate.vp", "heat", {"temperature": 30})
+    ha.states.async_set("climate.ll", "heat", {"temperature": 21})
+    hyd = {"name": "VP", "source_type": "hydronic", "electricity_energy": "sensor.vp_el", "onoff_target": "climate.vp"}
+    air = {"name": "LL", "source_type": "air_air", "electricity_energy": "sensor.ll_el"}
+    e = MockConfigEntry(domain=DOMAIN, title="Hus", version=2, data={"name": "Hus", "outdoor_temp": "sensor.ude"},
+                        subentries_data=[_sub(hyd, "source"), _sub(air, "source")])
+    e.add_to_hass(ha)
+    from homeassistant.config_entries import ConfigSubentry
+
+    sid_h, sid_a = (next(k for k, x in e.subentries.items() if x.data["source_type"] == kind) for kind in ("hydronic", "air_air"))
+    rooms = [{"name": "Stue", "temperature": "sensor.stue_temp", "always_open": True, "minimum": 20.0},
+             {"name": "Entre", "temperature": "sensor.entre_temp", "humidity": "sensor.entre_fugt", "always_open": True, "minimum": 19.0},
+             {"name": "Rum C", "temperature": "sensor.rum_c_temp", "always_open": True, "minimum": 20.0},
+             {"name": "Rum D", "temperature": "sensor.rum_d_temp", "always_open": True, "minimum": 20.0},
+             {"name": "Loft", "temperature": "sensor.loft_temp", "heat_source": sid_a, "minimum": 20.0},
+             {"name": "Rum E", "temperature": "sensor.rum_e_temp", "always_open": True, "thermostat": "climate.e_valgt", "minimum": 20.0},
+             {"name": "Uden", "temperature": "sensor.ude", "minimum": 20.0}]  # hverken telestat, altid åben eller kilde: ikke et rum ved gulvvarmen
+    for r in rooms:
+        ha.config_entries.async_add_subentry(e, ConfigSubentry(data=r, subentry_type="room", title=r["name"], unique_id=None))
+    assert await ha.config_entries.async_setup(e.entry_id)
+    await ha.async_block_till_done()
+    c = e.runtime_data
+    got = {r["name"]: r["thermostat"] for r in c.rooms_cfg}
+    assert got == {"Stue": "climate.stue", "Entre": "climate.entre", "Rum C": None, "Rum D": None, "Loft": None,
+                   "Rum E": "climate.e_valgt", "Uden": None}
+    s = c.sources[sid_h]
+    assert [r["name"] for r in c.thermostat_rooms(s)] == ["Stue", "Entre", "Rum E"] and not c.thermostat_rooms(c.sources[sid_a])
+    # målet skrives som til de andre: varmepumpen varmer → gulv + bånd + 0,5
+    calls: list = []
+    ha.services.async_register("climate", "set_temperature", lambda call: calls.append((call.data["entity_id"], call.data["temperature"])))
+    sw = next(x.entity_id for x in ha.states.async_all("switch") if x.entity_id.endswith("_controls_the_thermostats"))
+    await ha.services.async_call("switch", "turn_on", {"entity_id": sw}, blocking=True)
+    await ha.async_block_till_done(wait_background_tasks=True)
+    band = c.setting("comfort_offset")
+    assert sorted(calls) == [("climate.e_valgt", 20.0 + band + 0.5), ("climate.entre", 19.0 + band + 0.5), ("climate.stue", 20.0 + band + 0.5)]
+
+
 async def test_reserve_lag_gets_no_extra_command(ha: HomeAssistant) -> None:
     """0.48.0: efter Varmemodels eget skift står den primære som ønsket, mens reserven (producentens sky) først viser det
     nogle minutter senere – den får ingen ekstra kommando i den tid (30/11-2026: et unødigt »tænd« til skyen ca. 2 min. efter
