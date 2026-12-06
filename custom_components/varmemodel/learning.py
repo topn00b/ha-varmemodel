@@ -6,6 +6,7 @@ Opsamling og den natlige kalibrering: timerne, varmekildens tal og rummodellerne
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from dataclasses import replace
 from functools import partial
 import logging
 from math import cos, radians, sin
@@ -36,6 +37,7 @@ from .calibration import (
     fit_lift,
     fit_room,
     guard,
+    pool_out_gain,
     share_ready_at,
     steady_slots,
     sun_factor,
@@ -62,6 +64,10 @@ from .const import (
     CONF_PIPE_HP_IN,
     CONF_PIPE_HP_OUT,
     HEAT_FLOW_MIN_LPM,
+    HEAT_UNIT_DAYS,
+    HEAT_UNIT_MIN_HOURS,
+    HEAT_UNIT_MIN_KWH,
+    HEAT_UNIT_RANGE,
     WATER_KJ_PER_L_K,
     CONF_HEAT,
     CONF_OUTDOOR,
@@ -360,6 +366,8 @@ class Learning:
                         partial(calibrate, hours, *self.plant(), flow_skip=self._flow_own(s)))
                     steady, loss, lift = await get_instance(self.hass).async_add_executor_job(self._steady_sync, s)
                     fits["cop_steady"], fits["cop_loss"] = steady, loss
+                    if getattr(s, "heat_unit", None) is not None:
+                        fits["heat_unit"] = s.heat_unit  # rørfølernes varme ÷ varmemålerens (0.71.0)
                     if lift:
                         # Opvarmningen: løftet (fremløbsmål − retur) → effekt, lært af husets egne portioner
                         self.air.setdefault(f"hydro:{sid}", {})["lift"] = {"t": round(time.time()), "tabel": lift}
@@ -367,7 +375,20 @@ class Learning:
                     fits = {}
                 results[sid] = fits
             room_hours: dict[str, list[RoomHour]] = {}
-            room_fits = await self.hass.async_add_executor_job(self._rooms_fit, hours_by_source, room_hours)
+            out_gains: dict[str, dict[str, Any]] = {}
+            room_fits = await self.hass.async_add_executor_job(self._rooms_fit, hours_by_source, room_hours, out_gains)
+            for sid, g in out_gains.items():
+                # Luft-luft: varme pr. kWh el efter udetemperaturen (0.71.0) – kildens tal, som rummenes modeller er regnet med
+                share = round(100 * g["data_share"])
+                results[sid]["out_gain"] = Fit(
+                    round(100 * g["gain"], 2), g["rooms"], source="fit",
+                    extra={"reference_ude": g["ref"], "målingernes_vægt_pct": share, "standardtal_pct_pr_grad": round(100 * g["prior"], 2),
+                           "målingernes_skøn_pct_pr_grad": None if g["data_gain"] is None else round(100 * g["data_gain"], 2),
+                           "målingernes_usikkerhed": None if g["data_se"] is None else round(100 * g["data_se"], 2),
+                           "rum": g["room_probes"] or None,
+                           "value_is": "% mere varme pr. kWh el for hver grad varmere ude (i forhold til ved referencen)"},
+                    note=("" if share >= 50 else
+                          f"mest standardtallet: husets målinger tæller {share} %" + (" (rummene er uenige)" if g["rooms"] > 1 else "")))
         except Exception as err:  # noqa: BLE001 – vis fejlen i status i stedet for at stoppe
             _LOGGER.exception("Kalibrering fejlede")
             self.status, self.status_note = "error", str(err)
@@ -386,10 +407,11 @@ class Learning:
             s.fits = {k: f.as_dict() for k, f in fits.items()}
             st = fits.get("cop_steady")
             if s.kind == SOURCE_HYDRONIC:
+                hu = self.heat_factor(s, fits.get("heat_unit"))  # timernes varme er rørfølernes: modellen i samme enhed
                 s.daily = {
-                    "yesterday": daily_cop(hours, day_of, st, yday),
-                    "week": daily_cop(hours, day_of, st, week),
-                    "days": [daily_cop(hours, day_of, st, [(today - timedelta(days=i)).isoformat()]) for i in range(1, 15)],
+                    "yesterday": daily_cop(hours, day_of, st, yday, hu),
+                    "week": daily_cop(hours, day_of, st, week, hu),
+                    "days": [daily_cop(hours, day_of, st, [(today - timedelta(days=i)).isoformat()], hu) for i in range(1, 15)],
                 }
             else:
                 s.daily = {"yesterday": daily_el(hours, day_of, yday), "week": daily_el(hours, day_of, week)}
@@ -416,6 +438,9 @@ class Learning:
                 or set((pe.get("neighbours") or {})) != set((f.extra.get("neighbours") or {}))
                 # luft-luft-kildens kører-led (0.43.0) kommer til eller forsvinder: også en ny opbygning
                 or any(("run" in ((pe.get("sources") or {}).get(k) or {})) != ("run" in (v or {}))
+                       for k, v in (f.extra.get("sources") or {}).items())
+                # varmen pr. kWh el efter udetemperaturen (0.71.0) kommer til eller forsvinder: kildens tal betyder noget andet
+                or any(("out_gain" in ((pe.get("sources") or {}).get(k) or {})) != ("out_gain" in (v or {}))
                        for k, v in (f.extra.get("sources") or {}).items())
                 # rummets eget vindled (0.43.0) kommer til eller forsvinder
                 or (pe.get("wind_k_per_ms") is None) != (f.extra.get("wind_k_per_ms") is None))
@@ -529,9 +554,11 @@ class Learning:
         prev = s.accepted.get(key)
         if self.mode == MODE_FROZEN and prev:
             return
-        if key == "cop_loss" or (key == "floor" and fit.value is not None):
+        if key in ("cop_loss", "out_gain") or (key == "floor" and fit.value is not None):
             # Ekstra el er en måling (målt mod målt), ikke en model: ingen ±10 %-grænse. Gulvets lager (0.70.0) er tre tal, der
-            # hører sammen og findes på et net af værdier – de følger tilpasningen, når den er god nok (ellers beholdes de)
+            # hører sammen og findes på et net af værdier – de følger tilpasningen, når den er god nok (ellers beholdes de).
+            # Luft-luft-kildens varme pr. kWh el efter ude (0.71.0) er det tal, rummenes modeller er regnet med – det er
+            # allerede vejet mod standardtallet, så det er roligt nok i sig selv
             prev = None
         prev_v = prev.get("value") if prev else None
         prev_rng = (prev.get("t_out_min"), prev.get("t_out_max")) if prev else (None, None)
@@ -583,6 +610,35 @@ class Learning:
             sb = sum(b for _, b in both)
             ratio = (sum(m for m, _ in both) / sb) if len(both) >= 48 and sb > 1 else 1.0
             s.el_backup = {"factor": round(ratio, 3), "overlap_hours": len(both), "used_hours": 0}
+        # 0.71.0: én varmeenhed – rørfølernes varme ÷ varmemålerens i de fælles timer (se ``HEAT_UNIT_*``)
+        unit: dict[str, float] = {}
+        first = end.timestamp() - HEAT_UNIT_DAYS * 86400
+        for sid, s in self.sources.items():
+            s.heat_unit = None
+            heat = s.eid(CONF_HEAT)
+            if not (self._pipes(s) and heat):
+                continue
+            hd = getattr(s, "heat_days", None) or {}
+            qp_sum = qm_sum = 0.0
+            n = 0
+            for ts, r in rows.items():
+                sc = s.collected.get(str(ts)) or {}
+                qp, qm = _num(sc.get("qp")), _num((r.get(heat) or {}).get("change"))
+                if ts < first or qp is None or qm is None or qp < 0.1 or qm < 0.1 or (sc.get("dhw") or 0) > 0:
+                    continue
+                if not (hd.get(dt_util.as_local(dt_util.utc_from_timestamp(ts)).date().isoformat()) or {}).get("ok", True):
+                    continue
+                qp_sum, qm_sum, n = qp_sum + qp, qm_sum + qm, n + 1
+            ex = {"timer": n, "kwh_rør": round(qp_sum, 1), "kwh_måler": round(qm_sum, 1), "døgn": HEAT_UNIT_DAYS,
+                  "value_is": "rørfølernes varme ÷ varmemålerens i de samme timer (uden varmt vand)"}
+            if n < HEAT_UNIT_MIN_HOURS or qp_sum < HEAT_UNIT_MIN_KWH:
+                s.heat_unit = Fit(None, n, extra=ex, note="for få timer med varme fra både rørfølere og varmemåler")
+            elif not HEAT_UNIT_RANGE[0] <= (ratio := qp_sum / qm_sum) <= HEAT_UNIT_RANGE[1]:
+                s.heat_unit = Fit(None, n, extra={**ex, "forhold": round(ratio, 3)},
+                                  note=f"rørfølere og varmemåler er for uenige ({ratio:.2f}) – en af målekæderne er forkert")
+            else:
+                s.heat_unit = Fit(round(ratio, 4), n, source="fit", extra=ex)
+            unit[sid] = self.heat_factor(s, s.heat_unit)
         indoor = self._indoor_for_mean()
         self._room_t = {}
         out: dict[str, list[Hour]] = {sid: [] for sid in self.sources}
@@ -607,6 +663,8 @@ class Learning:
                 q, q_src = val(s.eid(CONF_HEAT), "change"), None
                 if (qp := _num(sc.get("qp"))) is not None:
                     q, q_src = qp, "rør"
+                elif q is not None and sid in unit:
+                    q *= unit[sid]  # kun varmemåleren kendes: dens varme i rørfølernes enhed (0.71.0) – stadig med varmt vand
                 hd = getattr(s, "heat_days", None) or {}
                 if hd and not (hd.get(dt_util.as_local(dt_util.utc_from_timestamp(ts)).date().isoformat()) or {}).get("ok", True):
                     q, q_src = None, None
@@ -624,6 +682,23 @@ class Learning:
         self.plant_week = round(sum(week) / len(week), 2) if week else None
         # Målefejl (spring i måleren) sorteres fra
         return {sid: [h for h in hs if not ((h.q or 0) > 15 or (h.e or 0) > 8 or (h.q or 0) < -0.5)] for sid, hs in out.items()}
+
+    def heat_factor(self, s: SourceState, fit: Fit | None = None) -> float:
+        """Én varmeenhed (0.71.0, se ``HEAT_UNIT_*``): det, varmemålerens varme – og COP-modellen, der er lært af den – ganges
+        med for at stå i timernes enhed (rørfølernes). ``fit``: nattens eget bud, ellers det godkendte tal. 1 uden rørfølere
+        og før tallet er lært."""
+        if not self._pipes(s):
+            return 1.0
+        v = fit.value if fit is not None and fit.value is not None else (s.accepted.get("heat_unit") or {}).get("value")
+        return float(min(HEAT_UNIT_RANGE[1], max(HEAT_UNIT_RANGE[0], v))) if v else 1.0
+
+    def _good_slots(self, s: SourceState) -> list[Slot]:
+        """Kildens portioner i stabil drift – uden dage med brud i varmemålingen (0.71.0, ``heat_days``): dér er en af
+        målekæderne forkert, så dagens portioner tæller ikke i COP-modellen, ligesom dagens timer ikke tæller i resten af
+        læringen."""
+        hd = getattr(s, "heat_days", None) or {}
+        day = lambda ts: dt_util.as_local(dt_util.utc_from_timestamp(ts)).date().isoformat()  # noqa: E731
+        return [Slot(int(k), *v) for k, v in s.slots.items() if not hd or (hd.get(day(int(k))) or {}).get("ok", True)]
 
     def _steady_sync(self, s: SourceState) -> tuple[Fit, Fit, list[list[float]]]:
         """5-minutters portioner fra de seneste 14 dage lægges til de gemte; COP regnes på alle. Sidst i svaret: løftet
@@ -657,10 +732,13 @@ class Learning:
             s.slots[str(sl.ts)] = [round(sl.q, 4), round(sl.e, 4), round(sl.t_out, 2), round(sl.t_flow, 2), sl.run_min]
         cutoff = end.timestamp() - COLLECT_KEEP_DAYS * 86400
         s.slots = {k: v for k, v in s.slots.items() if int(k) >= cutoff}
-        steady = fit_cop_steady([Slot(int(k), *v) for k, v in s.slots.items()])
+        good = self._good_slots(s)
+        steady = fit_cop_steady(good)
         lift: list[list[float]] = []
         try:
-            lift = fit_lift([Slot(int(k), *v) for k, v in s.slots.items() if int(k) in ret5], ret5, self._target_series_sync(s, start, end))
+            # Løftet → effekt bruges mod planens varme: i timernes enhed (rørfølernes), ikke varmemålerens
+            hu = self.heat_factor(s, getattr(s, "heat_unit", None))
+            lift = fit_lift([replace(x, q=x.q * hu) for x in good if x.ts in ret5], ret5, self._target_series_sync(s, start, end))
         except Exception:  # noqa: BLE001 – løftet er et tillæg; kalibreringen må ikke vælte på det
             _LOGGER.debug("%s: løftet kunne ikke læres", s.name, exc_info=True)
         return steady, fit_cop_loss(steady, five, comp, defrost, dhw), lift
@@ -699,16 +777,19 @@ class Learning:
         st = self.hass.states.get(eid)
         return st.name if st else eid
 
-    def _rooms_fit(self, hours_by_source: dict[str, list[Hour]], keep: dict[str, list[RoomHour]] | None = None) -> dict[str, Fit]:
+    def _rooms_fit(self, hours_by_source: dict[str, list[Hour]], keep: dict[str, list[RoomHour]] | None = None,
+                   gains: dict[str, dict[str, Any]] | None = None) -> dict[str, Fit]:
         """Én model pr. rum med alle varmekilder som input. Timer med udluftning i rummet udelades.
 
-        ``keep`` får rummenes timer med, så en model, vagten beholder, kan afprøves bagefter."""
+        ``keep`` får rummenes timer med, så en model, vagten beholder, kan afprøves bagefter. ``gains`` får hver luft-luft-
+        kildes varme pr. kWh el efter udetemperaturen (0.71.0, se ``_out_gains``) – rummenes modeller regnes med den."""
         if not self.sources:
             return {}
         idx = {sid: {h.ts: h for h in hs} for sid, hs in hours_by_source.items()}
         first = next(iter(self.sources))
         base = hours_by_source.get(first, [])
-        out: dict[str, Fit] = {}
+        run_keys = {x.name for x in self.sources.values() if x.kind != SOURCE_HYDRONIC}
+        data: dict[str, list[RoomHour]] = {}
         for room in self.rooms_cfg:
             eid = room["key"]
             # Rummet lærer af sin egen varmekilde og de valgte ekstra kilder; uden valg af alle kilder.
@@ -725,7 +806,16 @@ class Learning:
                 nb = {self._label(n): rt.get(n) for n in room.get("neighbours") or []}
                 rh.append(RoomHour(ts=h.ts, t_room=rt.get(eid), t_out=h.t_out, sun=sun_factor(h),
                                    aired=eid in (c.get("air") or []), inputs=inputs, neighbours=nb or None, wind=c.get("ws")))
-            out[eid] = fit_room(rh, run_keys={x.name for x in self.sources.values() if x.kind != SOURCE_HYDRONIC})
+            data[eid] = rh
+        og = self._out_gains(hours_by_source, data, run_keys)
+        if gains is not None:
+            gains.update(og)
+        by_name = {self.sources[sid].name: (g["gain"], g["ref"]) for sid, g in og.items()}
+        out: dict[str, Fit] = {}
+        for room in self.rooms_cfg:
+            eid = room["key"]
+            rh = data[eid]
+            out[eid] = fit_room(rh, run_keys=run_keys, out_gain=by_name or None)
             if keep is not None:
                 keep[eid] = rh
             # Ærlig præcision: modellen afprøvet 6 timer frem med målt tilførsel, som planen og tjekket bruger den
@@ -736,6 +826,39 @@ class Learning:
                     # Afprøvet i vinduer uden varme (fx røde perioder): her viser det sig, om den gratis varme er reel
                     out[eid].extra.update(validated_off_6h_k=off["rmse"], validated_off_bias_6h_k=off["bias"], validated_off_windows=off["n"])
                 out[eid].extra["validated_windows"] = val["n"]
+        return out
+
+    def _out_gains(self, hours_by_source: dict[str, list[Hour]], data: dict[str, list[RoomHour]],
+                   run_keys: set[str]) -> dict[str, dict[str, Any]]:
+        """Hver luft-luft-kildes varme pr. kWh el efter udetemperaturen (0.71.0): {kilde-id: {gain, ref, data_share, …}}.
+
+        Referencen er den udetemperatur, kildens el er brugt ved (vægtet med el). Hvert af kildens egne rum giver et skøn
+        (``fit_room`` med ``probe``), og ``pool_out_gain`` vejer dem sammen med standardtallet. En kilde uden el i
+        perioden får intet tal (faktoren er så 1)."""
+        out: dict[str, dict[str, Any]] = {}
+        for sid, s in self.sources.items():
+            if s.kind == SOURCE_HYDRONIC or s.eid(CONF_HEAT):
+                continue  # kun kilder, der måles på el: en målt varme har allerede udetemperaturen i sig
+            pts = [(v, h.t_out) for h in hours_by_source.get(sid, [])
+                   if h.t_out is not None and (v := self._source_input(s, h)) is not None and v > 0]
+            tot = sum(v for v, _t in pts)
+            if tot <= 0:
+                continue
+            ref = round(sum(v * t for v, t in pts) / tot, 2)
+            probes: dict[str, dict[str, float]] = {}
+            for room in self.rooms_cfg:
+                if room.get("source") != sid or room["key"] not in data:
+                    continue
+                try:
+                    f = fit_room(data[room["key"]], run_keys=run_keys, probe={s.name: ref})
+                except Exception:  # noqa: BLE001 – et rums skøn må ikke vælte kalibreringen: så tæller rummet ikke med
+                    _LOGGER.debug("%s: skøn over varme pr. kWh el efter ude kunne ikke regnes", room.get("name"), exc_info=True)
+                    continue
+                if f.value is not None and (pr := (f.extra.get("out_probe") or {}).get(s.name)):
+                    probes[room["name"] or room["key"]] = pr
+            out[sid] = {**pool_out_gain([(p["gain"], p["se"]) for p in probes.values()]), "ref": ref,
+                        "room_probes": {k: {"pct_pr_grad": round(100 * p["gain"], 1), "usikkerhed": round(100 * p["se"], 1)}
+                                        for k, p in probes.items()}}
         return out
 
     def _room_heat(self, hours_by_source: dict[str, list[Hour]]) -> dict[str, dict[str, Any]]:

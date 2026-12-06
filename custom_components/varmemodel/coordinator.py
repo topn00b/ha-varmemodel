@@ -209,6 +209,7 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
         self._room_t: dict[int, dict[str, float | None]] = {}
         self.plans: dict[str, dict[str, Any]] = {}
         self.plan_inputs: dict[str, tuple] = {}  # seneste input til planen pr. vandbåren kilde (til diagnostikken)
+        self.air_plan_inputs: dict[str, tuple] = {}  # … og pr. luft-luft-kilde (0.71.0)
         self.plan_meta: dict[str, Any] = {"updated": None, "inputs_ok": False, "missing": ["ikke planlagt endnu"]}
         self.settings: dict[str, float] = {}
         self.plan_log: dict[str, dict[str, dict[str, Any]]] = {}  # kilde -> timens start -> det planlagte ved timens start
@@ -587,6 +588,7 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
         ign = [(e["ts"], max(e["til"], e["ts"] + 3600)) for e in events if e["ignorer"]]
         valves = [(r["key"], r["name"] or r["key"]) for r in rooms if r.get("valve")]
         hrows, room_t, q_h, t_out, vmin = [], {}, {}, {}, {}
+        hu = self.heat_factor(s)
         for ts in sorted(rows):
             r = rows[ts]
 
@@ -596,7 +598,9 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
             sc = s.collected.get(str(ts), {})
             v = (self.collected.get(str(ts), {}) or {}).get("v") or {}
             room_t[ts] = {k: val(k, "mean") for k in room_ids}
-            q_h[ts], t_out[ts], vmin[ts] = val(heat, "change"), val(outdoor, "mean"), v
+            # varmemålerens varme i timernes enhed (0.71.0, ``heat_factor``) – flowet regnes mod rørfølernes temperaturer
+            qm = val(heat, "change")
+            q_h[ts], t_out[ts], vmin[ts] = (None if qm is None else qm * hu), val(outdoor, "mean"), v
             if any(a <= ts < b for a, b in ign):
                 continue  # fx følere i en kop – timen tæller ikke
             hrows.append({"ts": ts, "q": q_h[ts], "sup": val(sup, "mean"), "ret": val(ret, "mean"), "comp": sc.get("comp"),
@@ -816,6 +820,7 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
             name=r["name"] or r["key"], t_now=t_room, t_min=t_min,
             heat_now=float(src.get("now") or 0.0), heat_delayed=float(src.get("delayed") or 0.0),
             run_per_h=float(src.get("run") or 0.0), wind_k=wind_k, wind_mean=wind_mean,
+            out_gain=float(src.get("out_gain") or 0.0), out_ref=float(src.get("out_ref") or 0.0),
             cool_per_hk=float(fitd["value"]) / 20, free_per_h=float(ex.get("free_heat_k_per_day") or 0.0) / 24 + sun_free,
             sun_per_h=sun_k, sun_mean=sun_mean, bias_per_h=(b6 or 0.0) / 6,
             margin=margin, accuracy=acc, neighbours=nbs, held=held, estimated=est is not None,
@@ -895,11 +900,12 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
                                          {x for x in (heat, outdoor) if x}, "5minute", {"energy": "kWh", "temperature": "°C"},
                                          {"change", "mean"})
         q: dict[int, float] = {}
+        hu = self.heat_factor(s) if s.eid(CONF_HEAT) else 1.0  # varmemålerens varme i timernes enhed (0.71.0)
         for x in stats.get(heat, []):
             if (v := _num(x.get("change"))) is not None:
                 b = int(_ts(x["start"]))
                 dhw = ((s.collected.get(str(b // 3600 * 3600)) or {}).get("dhw") or 0.0) if s.eid(CONF_HEAT) else 0.0
-                q[b] = max(v, 0.0) * (1 - min(dhw, 60.0) / 60)
+                q[b] = max(v, 0.0) * (1 - min(dhw, 60.0) / 60) * hu
         out = {int(_ts(x["start"])): v for x in (stats.get(outdoor, []) if outdoor else []) if (v := _num(x.get("mean"))) is not None}
         return q, out
 
@@ -1091,9 +1097,10 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
         for x in stats.get(outdoor, []) if outdoor else []:
             if (v := _num(x.get("mean"))) is not None:
                 tsum.setdefault(int(_ts(x["start"]) // 3600 * 3600), []).append(v)
+        hu = self.heat_factor(s) if s.eid(CONF_HEAT) else 1.0  # varmemålerens varme i timernes enhed (0.71.0)
         for h in list(q):
             dhw = ((s.collected.get(str(h)) or {}).get("dhw") or 0.0) if s.eid(CONF_HEAT) else 0.0
-            q[h] = max(q[h], 0.0) * (1 - min(dhw, 60.0) / 60)
+            q[h] = max(q[h], 0.0) * (1 - min(dhw, 60.0) / 60) * hu
         # 0.62.0: rørfølernes varme (uden varmt vand), hvor timen er opsamlet – den samme varme, rummodellerne lærer af
         for h in range(int(start) // 3600 * 3600, int(end), 3600):
             if (qp := _num((s.collected.get(str(h)) or {}).get("qp"))) is not None:
@@ -1286,6 +1293,9 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
             st_extra = (a.get("cop_steady") or {}).get("extra") or {}
             # Planen regner med stabil COP; det målte tab ved opstart og afrimning (%, kun et tab – aldrig en gevinst) trækkes fra
             lf = 1 - min(max(v("cop_loss", 0.0), 0.0), 30.0) / 100
+            # Én varmeenhed (0.71.0): COP-modellen er lært af varmemålerens varme, planens varme er timernes (rørfølernes,
+            # når kilden har dem) – forholdet mellem de to omregner modellen, så planens el står i den målte enhed
+            hu = self.heat_factor(s)
             model = SourceModel(
                 heat_loss_w_k=v("heat_loss", 90.0),
                 # Varmecentralens tab til jorden lægges til husets behov som negativ gratis varme
@@ -1294,8 +1304,10 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
                 # Til planlægning må høj effekt eller højt fremløb aldrig gøre COP bedre (fysik). Et positivt
                 # effektled i kalibreringen skyldes koldt gulv efter pauser (lav retur), ikke effekten selv.
                 # Er effektleddet positivt, holdes det fast ved 4 kW (kalibreringens referenceeffekt), så niveauet passer.
-                cop=tuple(lf * x for x in (float(st_extra.get("a", 3.0)) + max(float(st_extra.get("d", 0.0)), 0.0) * 4.0, float(st_extra.get("b", 0.15)),
-                                           min(float(st_extra.get("c", -0.04)), 0.0), min(float(st_extra.get("d", 0.0)), 0.0))),
+                # (effektleddet står pr. kW varme i planens enhed: modellens kW er planens ÷ forholdet, så det ganges ikke med)
+                cop=(lf * hu * (float(st_extra.get("a", 3.0)) + max(float(st_extra.get("d", 0.0)), 0.0) * 4.0),
+                     lf * hu * float(st_extra.get("b", 0.15)), lf * hu * min(float(st_extra.get("c", -0.04)), 0.0),
+                     lf * min(float(st_extra.get("d", 0.0)), 0.0)),
                 # Gulvets typiske afgivelse (median) – 25 %-fraktilen gav et urealistisk højt fremløb
                 emission_kw_k=float(((a.get("emission") or {}).get("extra") or {}).get("median") or v("emission", 0.25)),
                 flow_c0=v("flow_learned", 34.0),

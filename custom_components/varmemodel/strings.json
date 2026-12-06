@@ -218,6 +218,12 @@
       "floor": {
         "name": "Floor heat storage"
       },
+      "out_gain": {
+        "name": "Heat per kWh electricity, gain per °C warmer outdoors"
+      },
+      "heat_unit": {
+        "name": "Heat: pipe sensors ÷ heat meter"
+      },
       "air_step": {
         "name": "Ladder step"
       },

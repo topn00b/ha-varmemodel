@@ -194,6 +194,10 @@ def test_daily_cop_and_expected_steady() -> None:
     assert d["cop"] == round(72 / 25, 2) and d["cop_without_dhw"] == 3.0
     assert d["expected_steady"] == 3.0 and d["vs_steady_pct"] == 0.0
     assert daily_cop(hours, day_of, steady, ["d3"]) is None
+    # 0.71.0: timernes varme i en anden enhed end modellens (rørfølere mod varmemåler) – modellen omregnes med forholdet
+    u = daily_cop(hours, day_of, steady, ["d1"], 1.1)
+    assert u["cop"] == d["cop"] and abs(u["expected_steady"] / d["expected_steady"] - 1.1) < 0.01
+    assert abs((1 + u["vs_steady_pct"] / 100) * 1.1 - (1 + d["vs_steady_pct"] / 100)) < 0.01
 
 
 def test_weather_recovers_wind_and_sun() -> None:
@@ -844,3 +848,59 @@ def test_fit_floor_counts_only_space_heat_and_full_hours() -> None:
             for x in slab_hours()]
     assert fit_floor(part).value is None and fit_floor(part).n == 0
 
+
+
+def test_out_factor_and_pooling_follow_the_standard_number_until_the_rooms_agree() -> None:
+    """Luft-luft (0.71.0): varmen pr. kWh el følger udetemperaturen. Faktoren er 1 uden tal eller udetemperatur og holdes
+    inden for sine grænser. Kildens tal er standardtallet, til rummene er enige: ét rum eller uenige rum flytter det næsten
+    ikke, enige og sikre rum gør – men aldrig ud over grænserne."""
+    from custom_components.varmemodel.calibration import out_factor, pool_out_gain
+    from custom_components.varmemodel.const import OUT_FACTOR_RANGE, OUT_GAIN_PRIOR, OUT_GAIN_RANGE
+
+    assert out_factor(None, 5.0, 0.0) == 1.0 and out_factor(0.03, 5.0, None) == 1.0 and out_factor(0.03, None, 0.0) == 1.0
+    assert abs(out_factor(0.03, 5.0, 0.0) - 0.85) < 1e-9 and abs(out_factor(0.03, 5.0, 10.0) - 1.15) < 1e-9
+    assert out_factor(0.03, 5.0, -30.0) == OUT_FACTOR_RANGE[0] and out_factor(0.03, 5.0, 40.0) == OUT_FACTOR_RANGE[1]
+    none = pool_out_gain([])
+    assert none["gain"] == OUT_GAIN_PRIOR and none["data_share"] == 0.0 and none["rooms"] == 0
+    # Uenige rum (+5, +9, +5 og −9 % pr. °C): målingerne tæller lidt, og tallet bliver ved standardtallet
+    split = pool_out_gain([(0.051, 0.019), (0.087, 0.046), (0.048, 0.022), (-0.093, 0.037)])
+    assert split["data_share"] < 0.2 and abs(split["gain"] - OUT_GAIN_PRIOR) < 0.003 and split["rooms"] == 4
+    # Enige og sikre rum: tallet følger dem
+    agree = pool_out_gain([(0.040, 0.004), (0.042, 0.005), (0.038, 0.004)])
+    assert agree["data_share"] > 0.7 and 0.035 < agree["gain"] < 0.041
+    # … men aldrig ud over grænserne, heller ikke når målingerne siger noget helt andet
+    # Ét rum tæller højst det halve, uanset hvor sikkert dets tal ser ud
+    one = pool_out_gain([(0.045, 0.001)])
+    assert one["data_share"] == 0.5 and abs(one["gain"] - 0.035) < 1e-4
+    wild = pool_out_gain([(0.20, 0.002), (0.21, 0.002)])
+    assert wild["gain"] == OUT_GAIN_RANGE[1] and pool_out_gain([(-0.2, 0.002), (-0.21, 0.002)])["gain"] == OUT_GAIN_RANGE[0]
+
+
+def test_room_model_with_heat_per_kwh_following_the_outdoor_temperature() -> None:
+    """Luft-luft (0.71.0): rummet får 0,5 °C pr. kWh el ved 4 °C ude og 3 % mere for hver grad varmere. Rummets eget skøn
+    (``probe``) finder tallet; med kildens tal i modellen står det i kildens koefficienter, virkningen pr. kWh el er den ved
+    referencen, og afprøvningen rammer bedre end uden. En vandbåren kilde (ikke nævnt) får ingen faktor."""
+    from custom_components.varmemodel.calibration import RoomHour, fit_room, out_factor, validate_room
+
+    rnd = random.Random(71)
+    t, hours = 20.5, []
+    for i in range(24 * 45):
+        t_out = 4 + 7 * math.sin(i / 55) + 2 * math.sin(i / 7)
+        hod = i % 24
+        el = 0.0 if 16 <= hod < 20 else 0.35 + 0.25 * math.sin(i / 9) + (0.5 if hod in (2, 3, 13) else 0.0)
+        t = t + 0.5 * el * out_factor(0.03, 4.0, t_out) + 0.03 * (t_out - t) + 0.25 + rnd.gauss(0, 0.02)
+        hours.append(RoomHour(ts=i * 3600, t_room=t, t_out=t_out, inputs={"Enhed": el}))
+    plain = fit_room(hours, run_keys={"Enhed"})
+    assert "out_gain" not in plain.extra["sources"]["Enhed"] and "out_probe" not in plain.extra
+    probe = fit_room(hours, run_keys={"Enhed"}, probe={"Enhed": 4.0}).extra["out_probe"]["Enhed"]
+    assert abs(probe["gain"] - 0.03) < 3 * probe["se"] + 0.005 and probe["se"] < 0.02
+    new = fit_room(hours, run_keys={"Enhed"}, out_gain={"Enhed": (0.03, 4.0)})
+    s = new.extra["sources"]["Enhed"]
+    assert s["out_gain"] == 0.03 and s["out_ref"] == 4.0 and abs(s["now"] + s["delayed"] - 0.5) < 0.08
+    vp, vn = validate_room(hours, plain), validate_room(hours, new)
+    assert vn["rmse"] < vp["rmse"] and vn["rmse"] < 0.15
+    # Kun den nævnte kilde får faktoren
+    two = [RoomHour(ts=h.ts, t_room=h.t_room, t_out=h.t_out, inputs={"Enhed": h.inputs["Enhed"], "Gulv": 1.0 + 0.5 * math.sin(h.ts / 40000)})
+           for h in hours]
+    both = fit_room(two, run_keys={"Enhed"}, out_gain={"Enhed": (0.03, 4.0)}).extra["sources"]
+    assert "out_gain" in both["Enhed"] and "out_gain" not in both["Gulv"]

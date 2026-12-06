@@ -1351,10 +1351,12 @@ class AirControl:
         except Exception:  # noqa: BLE001
             rq = {}
         past = [rq.get(h0 - k * 3600, 0.0) for k in range(6, 0, -1)]
-        mk = lambda em: partial(make_air_plan, hours, show, e_min, em, past_q=past, label=_clock,  # noqa: E731
-                                comfort=self.setting(CONF_COMFORT_OFFSET), red_allowance=self.setting(CONF_RED_ALLOWANCE),
-                                economy=self.economy_for(s), eff_curve=curve if len(curve) >= 3 else None, red_spans=self.red_spans,
-                                hold_hours=self._hold_hours(s, hours))
+        # (0.71.0) planen regnes på to måder – billigste timer først og varmen tæt på behovet – og den billigste, der holder
+        # rummene, bruges; ``plan_near`` husker valget, så planen ikke skifter frem og tilbage
+        pkw = dict(past_q=past, comfort=self.setting(CONF_COMFORT_OFFSET), red_allowance=self.setting(CONF_RED_ALLOWANCE),
+                   economy=self.economy_for(s), eff_curve=curve if len(curve) >= 3 else None, red_spans=self.red_spans,
+                   hold_hours=self._hold_hours(s, hours), near_prev=bool(ast.get("plan_near")))
+        mk = lambda em: partial(make_air_plan, hours, show, e_min, em, label=_clock, **pkw)  # noqa: E731
         p = await self.hass.async_add_executor_job(mk(e_max))
         ast["plan_uncapped"] = False
         if capped and p.problems and e_full > e_max + 1e-6:
@@ -1365,6 +1367,8 @@ class AirControl:
             if len(p2.problems) <= len(p.problems):
                 p, e_max = p2, e_full
                 ast["plan_uncapped"] = True
+        ast["plan_near"] = (p.method or {}).get("valg") == "behov"
+        self.air_plan_inputs[s.sid] = (hours, show, e_min, e_max, pkw)  # til diagnostikken: planen kan genkøres uden for huset
         p.reason += wind_note(p.hours)
         if (eco := self.economy_for(s)) > 0:
             p.reason += f" – økonomi: i røde timer må rummene gå {eco:.1f} °C under gulvet"
@@ -1379,7 +1383,7 @@ class AirControl:
                 "rooms_band": {r.name: round(r.margin, 2) for r in show}, "caps": {r.name: r.t_max for r in show if r.t_max is not None},
                 "e_min": round(e_min, 2), "e_max": round(e_max, 2), "preload_window": p.preload,
                 "comfort_offset": self.setting(CONF_COMFORT_OFFSET), "red_allowance": self.setting(CONF_RED_ALLOWANCE),
-                "economy": self.economy_for(s),
+                "economy": self.economy_for(s), "metode": p.method,
                 "vind": self.wind_info, "sol": self.sun_info}
         # Anbefalet styring: luft-luft reagerer hurtigt – mindst 30 min. tændt, 15 min. slukket, højst én ændring pr. 15 min.
         cur = p.hours[0] if p.hours and p.hours[0]["ts"] == h0 else None

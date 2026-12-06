@@ -92,6 +92,23 @@ FIT_KEYS: dict[str, str | None] = {
     "wind_effect": "%",
 }
 
+# Luft-luft-kildernes kalibreringstal (0.71.0): varme pr. kWh el efter udetemperaturen (% pr. °C)
+AIR_FIT_KEYS: dict[str, str | None] = {"out_gain": "%"}
+
+# Vandbårne kilder med rørfølere (0.71.0): rørfølernes varme ÷ varmemålerens – se ``HEAT_UNIT_*``
+PIPE_FIT_KEYS: dict[str, str | None] = {"heat_unit": None}
+
+# Én varmeenhed (0.71.0). Timernes varme er rørfølernes, når kilden har dem (0.62.0), mens COP-modellen læres af
+# varmemålerens 5-minutters portioner. Måler de to ikke ens, regner planen sin el i den forkerte enhed: i huset bag
+# integrationen viste varmemåleren ca. 89 % af rørfølernes varme, og planens el lå tilsvarende ca. 10 % over den målte.
+# Forholdet læres af de seneste døgns timer uden varmt vand (dage med brud i målekæden tæller ikke) og omregner COP-modellen
+# til timernes enhed, hvor de to mødes: i planen og i døgnets forventede COP. Timer, hvor varmen kun kendes fra
+# varmemåleren, omregnes med samme tal – så alt, der læres af timerne, står i én enhed.
+HEAT_UNIT_DAYS = 14  # så mange døgn tilbage læres forholdet af
+HEAT_UNIT_MIN_HOURS = 24  # så mange fælles timer skal der til …
+HEAT_UNIT_MIN_KWH = 20.0  # … med så meget varme (rørfølerne)
+HEAT_UNIT_RANGE = (0.7, 1.4)  # uden for det er en af målekæderne forkert – så bruges tallet ikke
+
 # Øges når selve regnemetoden ændres: så regnes tallene forfra uden ±10 %-grænsen
 CALIB_VERSION = 5
 
@@ -157,6 +174,22 @@ SUN_NOTE_KWH = 0.5
 # kWh el – ellers ender den varme i rummets »gratis varme«, og rummene forudsiges at holde meget bedre, når enheden er slukket
 # (fx i røde perioder). En time tæller som »kørte« med AIR_RUN_KWH kWh el eller mere (delvist under det).
 AIR_RUN_KWH = 0.15
+# Luft-luft: varme pr. kWh el efter udetemperaturen (0.71.0). En luft-luft-varmepumpe giver mere varme pr. kWh el, jo varmere
+# det er ude. Rummodellen ganger derfor kildens el med 1 + tal·(ude − reference), hvor referencen er den udetemperatur, kildens
+# el typisk er brugt ved (så rummenes tal pr. kWh el beholder deres betydning). Tallet læres af rummene ved kilden – men kun så
+# langt, de er enige: hvert rums skøn vejes med sin usikkerhed (ganget med OUT_GAIN_SE_INFLATE, fordi blokkene overlapper) og
+# rummenes indbyrdes uenighed, og det samlede skøn vejes sammen med et fysisk standardtal (OUT_GAIN_PRIOR ± OUT_GAIN_PRIOR_SE
+# pr. °C – datablade for luft-luft-varmepumper: COP ca. 3 ved −7 °C og 4,5–5 ved +7 °C). Et rums skøn regnes aldrig sikrere end
+# standardtallet (OUT_GAIN_ROOM_SE_MIN: rummets tal kan også dække over andet end udetemperaturen, fx at varmepumpen kører
+# på højere trin i kulde) – ét rum kan altså højst tælle det halve. Støj i ét rum kan derfor ikke flytte planen. Faktoren holdes
+# inden for OUT_FACTOR_RANGE.
+OUT_GAIN_PRIOR = 0.025
+OUT_GAIN_PRIOR_SE = 0.01
+OUT_GAIN_RANGE = (0.0, 0.05)
+OUT_GAIN_SE_INFLATE = 1.5
+OUT_GAIN_ROOM_SE_MIN = 0.01
+OUT_GAIN_MIN_T = 2.0  # rummets virkning pr. kWh el skal være mindst så mange gange sin usikkerhed, før rummets skøn tæller med
+OUT_FACTOR_RANGE = (0.6, 1.5)
 OFF_MIN_WINDOWS = 8  # så mange 4-timers vinduer uden varme skal der være, før afprøvningen uden varme vises
 # Rummets egen vindfølsomhed (0.43.0): ekstra afkøling (°C/t ved 20 K) pr. m/s – bruges i planen, når den er positiv, højst
 # WIND_ROOM_MAX og mindst WIND_ROOM_MIN_T gange usikkerheden
@@ -372,6 +405,7 @@ APPR_NEED = 1.25  # trinnets effekt skal dække husets behov nu med så meget, f
 # Oversigten »Varmemodel mod jævn drift«
 CMP_MIN_HOURS = 18  # så mange timer af et døgn skal have pris og måling (uden varmt vand), før døgnet regnes
 CMP_KEEP_DAYS = 62  # så mange døgn gemmes
+CMP_CAL_RANGE = (0.6, 1.6)  # døgnets justering af de modelregnede (målt el ÷ modellens el) holdes inden for det (0.71.0)
 UNCHANGED = "uændret"
 
 

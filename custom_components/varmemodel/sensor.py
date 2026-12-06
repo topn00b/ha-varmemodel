@@ -34,7 +34,9 @@ from .const import (
     CONF_FLOW_RATE,
     CONF_PUMP_RUNNING,
     CONF_RETURN,
+    AIR_FIT_KEYS,
     FIT_KEYS,
+    PIPE_FIT_KEYS,
     SOURCE_HYDRONIC,
 )
 from .zones import next_change, schedule_string
@@ -42,7 +44,7 @@ from .coordinator import SourceState, VarmemodelCoordinator, after_red
 from .entity import VarmemodelEntity
 
 PRECISION = {"heat_loss": 0, "cop_steady": 2, "cop_loss": 1, "emission": 3, "max_power": 2, "min_power": 2,
-             "flow_learned": 1, "floor": 1, "defrost": 2, "cooling": 0, "wind_effect": 1}
+             "flow_learned": 1, "floor": 1, "defrost": 2, "cooling": 0, "wind_effect": 1, "out_gain": 1, "heat_unit": 3}
 
 
 def _ts_local(ts: float | None) -> str | None:
@@ -61,6 +63,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: VarmemodelConfigEntry, a
         ents: list[SensorEntity] = []
         if s.kind == SOURCE_HYDRONIC:
             ents += [FitSensor(c, s, k) for k in FIT_KEYS]
+            if c._pipes(s) and s.eid(CONF_HEAT):  # noqa: SLF001 – rørfølernes varme ÷ varmemålerens (0.71.0)
+                ents += [FitSensor(c, s, k) for k in PIPE_FIT_KEYS]
             ents += [DailyCopSensor(c, s, "yesterday"), DailyCopSensor(c, s, "week"), CopTodaySensor(c, s)]
             if s.eid(CONF_DEFROST) and s.eid(CONF_COMPRESSOR):
                 ents.append(IceWatchSensor(c, s))
@@ -91,6 +95,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: VarmemodelConfigEntry, a
             # Luft-luft: el pr. døgn og en plan med anbefalet styring (el pr. time, gulv og loft pr. rum)
             ents += [DailyElSensor(c, s, "yesterday"), DailyElSensor(c, s, "week"),
                      PlanNowSensor(c, s), CommandSensor(c, s), PlanCostSensor(c, s)]
+            if not s.eid(CONF_HEAT):
+                ents += [FitSensor(c, s, k) for k in AIR_FIT_KEYS]  # varme pr. kWh el efter udetemperaturen (0.71.0)
             if c.air_climate(s):
                 ents.append(AirStepSensor(c, s))
             if s.eid(CONF_EL_POWER) and not s.eid(CONF_DEFROST):
@@ -126,7 +132,7 @@ class FitSensor(SourceEntity, SensorEntity):
     def __init__(self, coordinator: VarmemodelCoordinator, s: SourceState, key: str) -> None:
         super().__init__(coordinator, s, key)
         self.key = key
-        self._attr_native_unit_of_measurement = FIT_KEYS[key]
+        self._attr_native_unit_of_measurement = {**FIT_KEYS, **AIR_FIT_KEYS, **PIPE_FIT_KEYS}[key]
         self._attr_suggested_display_precision = PRECISION.get(key)
 
     @property
@@ -264,6 +270,8 @@ class IceWatchSensor(SourceEntity, SensorEntity):
             "afrimning_tager_kwh_varme": df.get("q"), "afrimning_tager_lært_af": df.get("q_n"),
             "rim_24t_kwh_varme": df.get("q_day"), "rim_24t_afrimninger_målt": df.get("q_day_n"),
             "rim_faktor": [{"ude": a, "pct": round(g * 100, 1)} for a, g in self.coordinator._frost_points(self.src)] or None,  # noqa: SLF001
+            # 0.71.0: rørfølerne måler også, mens varmepumpen afrimer – så rimens pris står allerede i den varme, planen regner med
+            "rim_i_målt_varme": self.coordinator._pipes(self.src),  # noqa: SLF001
             "fremløb_holdes": bool((self.coordinator.air.get(f"hydro:{self.src.sid}") or {}).get("ice_hold")),
             # Faldet i ydelse frem mod afrimningen (rå COP de første 15 min. → de sidste 10 min.) i husets rolige og hårde cyklusser
             "ydelse_mod_afrimning": w.get("fade"),
@@ -930,7 +938,7 @@ class PlanNowSensor(SourceEntity, SensorEntity):
                       **({"setpoint": x["setpoint"]} if x.get("setpoint") is not None else {}),
                       **({"preload": x["preload"]} if x.get("preload") else {}),
                       **({"est": True} if x.get("est") else {}), **({"hold": True} if x.get("hold") else {}),
-                      **{k: x[k] for k in ("wind", "loss", "sun", "sun_kw") if x.get(k) is not None}} for x in hrs],
+                      **{k: x[k] for k in ("wind", "loss", "sun", "sun_kw", "ude_faktor") if x.get(k) is not None}} for x in hrs],
             # timer med anslået pris (samme time dagen før), til de rigtige priser kommer (0.47.0)
             "est_from": _ts_local(next((x["ts"] for x in hrs if x.get("est")), None)),
             "kind": p.get("kind") or "hydronic", "caps": p.get("caps") or None, "e_min": p.get("e_min"), "e_max": p.get("e_max"),
@@ -946,7 +954,7 @@ class PlanNowSensor(SourceEntity, SensorEntity):
             "flow_boost": (lambda b: {"grader": b["k"], "rum": b["rooms"], "siden": _ts_local(b["t"])} if b else None)(p.get("flow_boost")),
             "flow_raise": p.get("flow_raise"),
             # Økonomiens valg af effekt (0.70.0): rolig drift mod fuld effekt i billigere timer – og gulvets lager, det er regnet med
-            "effekt": p.get("power"), "gulv": p.get("floor"),
+            "effekt": p.get("power"), "gulv": p.get("floor"), "metode": p.get("metode"),
             # Prioriteten og hvad hvert trin ville vælge lige nu (pris og virkning) – tom liste: alle trin giver samme plan
             "prioritet": ({"valgt": p.get("priority"),
                            "trin": [{**{k: v for k, v in c.items() if k != "ts"}, "kl": _ts_local(c.get("ts"))} for c in p.get("choices") or []]}

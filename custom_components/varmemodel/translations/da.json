@@ -218,6 +218,12 @@
       "floor": {
         "name": "Gulvets varmelager"
       },
+      "out_gain": {
+        "name": "Varme pr. kWh el, pr. grad varmere ude"
+      },
+      "heat_unit": {
+        "name": "Varme: rørfølere ÷ varmemåler"
+      },
       "air_step": {
         "name": "Trin på stigen"
       },

@@ -207,7 +207,7 @@ async def test_room_new_shape_skips_guard(ha: HomeAssistant, entry: MockConfigEn
     assert set(pe["sources"]) != set(new.extra["sources"])
     # kør acceptlogikken via en kalibrering med de falske tal
     orig = c._rooms_fit
-    c._rooms_fit = lambda _h, _k=None: room_fits
+    c._rooms_fit = lambda _h, _k=None, _g=None: room_fits
     try:
         await c.async_calibrate()
     finally:
@@ -236,7 +236,7 @@ async def test_guarded_room_validates_stored_model(ha: HomeAssistant, entry: Moc
         t = t + 0.03 * q + 0.10 / 20 * (2.0 - t)
         rh.append(RoomHour(ts=1_700_000_000 + i * 3600, t_room=round(t, 4), t_out=2.0, inputs={"A": q}))
 
-    def fake(_h, keep=None):
+    def fake(_h, keep=None, _gains=None):
         if keep is not None:
             keep["sensor.rum_1"] = rh
         return {"sensor.rum_1": new}
@@ -683,7 +683,7 @@ async def test_room_model_from_older_method_is_replaced(ha: HomeAssistant, entry
     c.rooms["sensor.rum_1"] = {"value": 0.10, "extra": {"sources": {"A": {"now": 0.03, "delayed": 0.0}}}, "t_out_min": 0.0, "t_out_max": 5.0}
     new = Fit(0.30, 50, 0.7, 0.2, 0.0, 5.0, "fit", {"sources": {"A": {"now": 0.05, "delayed": 0.0}}})
     orig = c._rooms_fit
-    c._rooms_fit = lambda _h, keep=None: {"sensor.rum_1": new}
+    c._rooms_fit = lambda _h, keep=None, _g=None: {"sensor.rum_1": new}
     try:
         await c.async_calibrate()
     finally:
@@ -3689,6 +3689,16 @@ async def test_compare_with_even_operation_is_kept_per_day(ha: HomeAssistant) ->
     assert y["el_kwh"] == round(5 * 2.0 + 18 * 0.05, 2) and y["kr"] == round(5 * 2.0 * 2.0 + 14 * 0.05 * 2.0 + 4 * 0.05 * 4.0, 2)
     assert y["jævn_kr"] > y["pause_kr"] > 0 and y["model_kr"] > 0 and y["ude"] == 0.0
     assert v["uge"]["dage"] == 1 and v["uge"]["kr"] == round(y["kr"], 1) and len(v["døgn"]) == 1
+    # 0.71.0: de to jævne er modelregnede – de justeres med døgnets målte el ÷ modellens el på Varmemodels egne timer
+    raw = c.air[f"cmp:{s.sid}"][y["dato"]]
+    fak = y["el_kwh"] / raw["model_el_kwh"]
+    assert y["faktor"] == round(fak, 3) == v["uge"]["faktor"] == v["døgn"][0]["faktor"] and y["faktor"] != 1.0
+    assert y["jævn_kr"] == round(raw["jævn_kr"] * fak, 2) and y["pause_el_kwh"] == round(raw["pause_el_kwh"] * fak, 2)
+    assert y["model_kr"] == raw["model_kr"]  # modellen uden justering står for sig
+    # en vild faktor (en måling, der er helt ude) holdes inden for grænserne
+    c.air[f"cmp:{s.sid}"][y["dato"]] = {**raw, "model_el_kwh": raw["el_kwh"] / 5}
+    assert c.compare_view(s)["i_går"]["faktor"] == 1.6
+    c.air[f"cmp:{s.sid}"][y["dato"]] = raw
     before = dict(c.air[f"cmp:{s.sid}"])
     log[str(ts0)]["pr"] = 9.0
     c._compare_update(s, m, 20.5)  # noqa: SLF001 – regnet én gang: døgnet røres ikke igen
@@ -4854,6 +4864,82 @@ async def test_pipe_heat_is_collected_used_for_learning_and_breaks_are_flagged(h
     assert hs[bad_ts].q is None
 
 
+async def test_heat_unit_puts_the_cop_model_in_the_unit_of_the_hours(ha: HomeAssistant) -> None:
+    """0.71.0 – én varmeenhed: timernes varme er rørfølernes, COP-modellen er lært af varmemåleren. Forholdet mellem de to
+    læres af de fælles timer uden varmt vand; planens COP-model ganges med det (effektleddet står pr. kW i planens enhed),
+    timer med kun varmemålerens varme omregnes, rimens faktor bruges ikke (rørfølerne måler også under afrimningen), og tallet
+    har sin egen føler. For få fælles timer eller to målinger, der er for uenige, giver intet tal – det godkendte beholdes."""
+    from homeassistant.components.recorder.models import StatisticMeanType
+    from homeassistant.components.recorder.statistics import async_import_statistics
+
+    c, s = await _lv_entry(ha, extra_source={"flow_rate": "sensor.flow", "pipe_hp_out": "sensor.ror_ud", "pipe_hp_in": "sensor.ror_ind",
+                                             "flow_temp": "sensor.frem"})
+    assert c._pipes(s) and c.heat_factor(s) == 1.0  # noqa: SLF001 – intet lært endnu
+    end = dt_util.utcnow().replace(minute=0, second=0, microsecond=0)
+    t0 = end - timedelta(hours=40)
+    ts = lambda i: int((t0 + timedelta(hours=i)).timestamp())  # noqa: E731
+    heat = {"source": "recorder", "statistic_id": "sensor.vp_varme", "unit_of_measurement": "kWh", "has_sum": True,
+            "mean_type": StatisticMeanType.NONE, "name": None, "unit_class": "energy"}
+    async_import_statistics(ha, heat, [{"start": t0 + timedelta(hours=i), "sum": 0.9 * (i + 1), "state": 0.9 * (i + 1)} for i in range(40)])
+    ude = {"source": "recorder", "statistic_id": "sensor.ude", "unit_of_measurement": "°C", "has_sum": False,
+           "mean_type": StatisticMeanType.ARITHMETIC, "name": None, "unit_class": "temperature"}
+    async_import_statistics(ha, ude, [{"start": t0 + timedelta(hours=i), "mean": 4.0, "min": 4.0, "max": 4.0} for i in range(40)])
+    await async_wait_recording_done(ha)
+    # rørfølerne: 1,0 kWh varme i timen mod varmemålerens 0,9 – de to første timer kender kun måleren, og én har varmt vand
+    for i in range(2, 40):
+        s.collected[str(ts(i))] = {"comp": 60.0, "dhw": 30.0 if i == 5 else 0.0, "qp": 1.0, "ql": 0.93}
+    hs = {h.ts: h for h in (await ha.async_add_executor_job(c._hours_sync))[s.sid]}  # noqa: SLF001
+    f = s.heat_unit
+    assert f.value == round(1.0 / 0.9, 4) and f.n == 37 and f.extra["kwh_rør"] == 37.0 and f.source == "fit"
+    assert hs[ts(10)].q == 1.0 and hs[ts(10)].q_src == "rør"
+    assert hs[ts(1)].q_src is None and abs(hs[ts(1)].q - 0.9 * f.value) < 1e-6  # kun måleren: i rørfølernes enhed
+    now = time.time()
+    c._accept(s, "heat_unit", f, now)  # noqa: SLF001
+    assert abs(c.heat_factor(s) - 1.1111) < 1e-4 and s.accepted["heat_unit"]["guard"] == "ny"
+    st = ha.states.get(er.async_get(ha).async_get_entity_id("sensor", DOMAIN, f"{c.entry.entry_id}_{s.sid}_heat_unit"))
+    assert st is not None
+    # planens COP-model: a, b og fremløbsleddet ganges med forholdet – effektleddet står allerede pr. kW i planens enhed
+    s.accepted["cop_steady"] = {"value": 3.0, "extra": {"a": 4.5, "b": 0.15, "c": -0.07, "d": -0.05}}
+    await c.async_replan()
+    await ha.async_block_till_done()
+    m1 = c.plan_inputs[s.sid][1]
+    assert [round(x, 4) for x in m1.cop] == [round(4.5 * 1.1111, 4), round(0.15 * 1.1111, 4), round(-0.07 * 1.1111, 4), -0.05]
+    # rimens faktor: rørfølerne måler også under afrimningen – planen lægger ikke rimens pris oven i
+    s.accepted["defrost"] = {"value": 0.5, "extra": {"per_kwh": [{"t_out": -1.0, "per_kwh": 0.25, "kwh": 80.0}, {"t_out": 8.0, "per_kwh": 0.0, "kwh": 80.0}],
+                                                     "per_kwh_all": 0.125}}
+    s.ice = {"defrost": {"q": 0.3}}
+    assert c._frost_points(s) == []  # noqa: SLF001
+    # for få fælles timer: intet nyt tal, det godkendte står
+    keep = dict(s.collected)
+    s.collected = {k: v for k, v in keep.items() if int(k) >= ts(37)}
+    await ha.async_add_executor_job(c._hours_sync)  # noqa: SLF001
+    assert s.heat_unit.value is None and "for få timer" in s.heat_unit.note
+    c._accept(s, "heat_unit", s.heat_unit, now + 86400)  # noqa: SLF001
+    assert abs(c.heat_factor(s) - 1.1111) < 1e-4
+    # de to målinger er for uenige: en af målekæderne er forkert – tallet bruges ikke
+    s.collected = {k: {**v, "qp": 2.0} for k, v in keep.items()}
+    hs = {h.ts: h for h in (await ha.async_add_executor_job(c._hours_sync))[s.sid]}  # noqa: SLF001
+    assert s.heat_unit.value is None and "uenige" in s.heat_unit.note and s.heat_unit.extra["forhold"] == round(2.0 / 0.9, 3)
+    assert abs(hs[ts(1)].q - 0.9 * 1.1111) < 1e-3  # timen med kun måleren bruger det godkendte tal
+    # en dag med brud i varmemålingen: dagens portioner tæller ikke i COP-modellen
+    loc_day = lambda t: dt_util.as_local(dt_util.utc_from_timestamp(t)).date().isoformat()  # noqa: E731
+    s.slots = {str(ts(3)): [0.3, 0.1, 4.0, 30.0, 20.0], str(ts(3) - 3 * 86400): [0.3, 0.2, 4.0, 30.0, 20.0]}
+    assert len(c._good_slots(s)) == 2  # noqa: SLF001
+    s.heat_days = {loc_day(ts(3) - 3 * 86400): {"ok": False}, loc_day(ts(3)): {"ok": True}}
+    assert [x.ts for x in c._good_slots(s)] == [ts(3)]  # noqa: SLF001
+
+
+async def test_heat_unit_is_only_for_sources_with_pipe_sensors(ha: HomeAssistant) -> None:
+    """Uden rørfølere er timernes varme varmemålerens, som COP-modellen: intet forhold, ingen føler, og rimens faktor som før."""
+    c, s = await _lv_entry(ha)
+    assert not c._pipes(s) and c.heat_factor(s) == 1.0  # noqa: SLF001
+    s.accepted["heat_unit"] = {"value": 1.2}  # et gammelt tal fra en tid med rørfølere gælder ikke uden dem
+    assert c.heat_factor(s) == 1.0
+    assert er.async_get(ha).async_get_entity_id("sensor", DOMAIN, f"{c.entry.entry_id}_{s.sid}_heat_unit") is None
+    await ha.async_add_executor_job(c._hours_sync)  # noqa: SLF001
+    assert s.heat_unit is None
+
+
 async def test_pump_test_switch_runs_the_loop_pump_for_an_hour(ha: HomeAssistant) -> None:
     """0.62.1: »Test gulvkredsens pumpe« tænder pumpen nu, uanset planen (varmepumpen slukket, ingen cirkulation), og slår
     sig selv fra efter en time – så slukkes pumpen igen, også når Varmemodel ikke styrer varmepumpen."""
@@ -4949,3 +5035,97 @@ async def test_pump_off_test_stops_the_loop_pump_while_the_heat_pump_runs(ha: Ho
     c.settings[f"{s.sid}.loop_pump_off_test_since"] -= 3601
     await c._pump_apply(s, time.time())
     assert calls == [("on", "input_boolean.pumpe")] and not c.flag("loop_pump_off_test", s)
+
+
+async def test_air_heat_per_kwh_by_outdoor_temperature_from_calibration_to_plan(ha: HomeAssistant) -> None:
+    """Luft-luft (0.71.0): kalibreringen giver kilden sit tal for varme pr. kWh el efter udetemperaturen (ét rum kan ikke flytte
+    standardtallet ret meget), rummets model regnes med det og gemmes som en ny model, planen bruger det time for time og
+    siger, hvilken af sine to måder den valgte, tallet står som kildens sensor – og planens input kan genkøres uden navne."""
+    import json
+    import math
+    import random
+
+    from homeassistant.config_entries import ConfigSubentry
+
+    from custom_components.varmemodel.calibration import Hour, out_factor
+    from custom_components.varmemodel.const import OUT_GAIN_PRIOR, OUT_GAIN_RANGE
+    from custom_components.varmemodel.diagnostics import async_get_config_entry_diagnostics
+    from custom_components.varmemodel.planner import air_plan_from_dump
+
+    now = time.time()
+    h0 = int(now // 3600 * 3600)
+    loc = dt_util.get_default_time_zone()
+    from datetime import datetime as _dt
+
+    items = [{"t": _dt.fromtimestamp(h0 + k * 3600, loc).strftime("%Y-%m-%dT%H"), "el": 1.0 + 0.1 * (k % 4)} for k in range(24)]
+    ha.states.async_set("sensor.pris", "1.0", {"timer": items})
+    ha.states.async_set("sensor.ude", "2.0", {"state_class": "measurement"})
+    ha.states.async_set("sensor.rum_2", "19.0", {"state_class": "measurement"})
+    e = MockConfigEntry(domain=DOMAIN, title="Hus", version=2, data={**HOUSE, "price_entity": "sensor.pris"},
+                        subentries_data=[_sub(HYD, "source"), _sub(AIR, "source")])
+    e.add_to_hass(ha)
+    air = next(sid for sid, x in e.subentries.items() if x.data.get("source_type") == "air_air")
+    hyd = next(sid for sid, x in e.subentries.items() if x.data.get("source_type") == "hydronic")
+    ha.config_entries.async_add_subentry(e, ConfigSubentry(data={"name": "Loft", "temperature": "sensor.rum_2", "heat_source": air,
+                                                                 "minimum": 19.5, "maximum": 22.5}, subentry_type="room", title="Loft", unique_id=None))
+    assert await ha.config_entries.async_setup(e.entry_id)
+    await ha.async_block_till_done()
+    c = e.runtime_data
+    s = c.sources[air]
+    # 45 døgns timer: rummet får 0,5 °C pr. kWh el ved 4 °C ude og 3 % mere pr. grad varmere
+    rnd = random.Random(7)
+    t, hrs_air, hrs_hyd, room_t = 20.5, [], [], {}
+    for i in range(24 * 45):
+        ts = h0 - (24 * 45 - i) * 3600
+        t_out = 4 + 7 * math.sin(i / 55) + 2 * math.sin(i / 7)
+        el = 0.0 if 16 <= i % 24 < 20 else 0.35 + 0.25 * math.sin(i / 9) + (0.5 if i % 24 in (2, 3, 13) else 0.0)
+        t = t + 0.5 * el * out_factor(0.03, 4.0, t_out) + 0.03 * (t_out - t) + 0.25 + rnd.gauss(0, 0.02)
+        hrs_air.append(Hour(ts=ts, e=el, t_out=t_out))
+        hrs_hyd.append(Hour(ts=ts, t_out=t_out))
+        room_t[ts] = {"sensor.rum_2": t}
+    by_source = {hyd: hrs_hyd, air: hrs_air}
+
+    def fake_hours():
+        c._room_t = room_t  # noqa: SLF001
+        return by_source
+
+    c._hours_sync = fake_hours  # noqa: SLF001
+    c._recent_sync = lambda _s, _a, _b: ({}, {})  # noqa: SLF001
+    c.rooms["sensor.rum_2"] = {"v": 5, "value": 0.6, "extra": {"sources": {"Luft-luft": {"now": 0.5, "delayed": 0.0, "run": 0.0}}}}
+    await c.async_calibrate()
+    await ha.async_block_till_done()
+    a = s.accepted["out_gain"]
+    ref = a["extra"]["reference_ude"]
+    el_ref = sum(h.e * h.t_out for h in hrs_air) / sum(h.e for h in hrs_air)
+    assert abs(ref - el_ref) < 0.01
+    assert OUT_GAIN_RANGE[0] < a["value"] / 100 <= OUT_GAIN_RANGE[1] and a["guard"] == "ny" and a["source"] == "fit"
+    assert a["extra"]["rum"]["Loft"]["usikkerhed"] > 0 and 0 < a["extra"]["målingernes_vægt_pct"] < 60
+    # ét rum trækker tallet fra standardtallet mod sit eget skøn – men ikke forbi det
+    own = a["extra"]["rum"]["Loft"]["pct_pr_grad"]
+    assert min(100 * OUT_GAIN_PRIOR, own) - 0.05 <= a["value"] <= max(100 * OUT_GAIN_PRIOR, own) + 0.05
+    # Rummets model er regnet med tallet – og taget i brug som en ny model (ingen ±10 %-grænse mod den gamle uden faktor)
+    rm = c.rooms["sensor.rum_2"]
+    src = rm["extra"]["sources"]["Luft-luft"]
+    assert src["out_gain"] == round(a["value"] / 100, 4) and src["out_ref"] == ref and "ny model" in rm["guard"]
+    # … og næste nat er den en almindelig model igen (samme opbygning)
+    await c.async_calibrate()
+    assert "ny model" not in c.rooms["sensor.rum_2"]["guard"] and c.rooms["sensor.rum_2"]["extra"]["sources"]["Luft-luft"]["out_gain"] == src["out_gain"]
+    # Sensoren
+    st = ha.states.get(er.async_get(ha).async_get_entity_id("sensor", DOMAIN, f"{c.entry.entry_id}_{air}_out_gain"))
+    assert st is not None and float(st.state) == a["value"] and st.attributes["unit_of_measurement"] == "%"
+    assert st.attributes["reference_ude"] == ref and st.attributes["standardtal_pct_pr_grad"] == 2.5
+    # Planen: faktoren time for time (2 °C ude i alle timer her) og valget af måde
+    await c.async_replan()
+    await ha.async_block_till_done()
+    p = c.plans[air]
+    f = round(out_factor(src["out_gain"], ref, 2.0), 2)
+    assert p["el_kwh"] > 0 and all(x["ude_faktor"] == f for x in p["hours"]) and f < 1.0
+    assert p["metode"]["valg"] in ("billigst", "behov") and {"billigst", "behov", "spar", "grund"} <= set(p["metode"])
+    plan_now = next(x for x in ha.states.async_all("sensor") if x.entity_id.endswith("plan_now") and "luft_luft" in x.entity_id)
+    assert plan_now.attributes["metode"]["valg"] == p["metode"]["valg"] and plan_now.attributes["plan"][0]["ude_faktor"] == f
+    # Diagnostikken: luft-luft-planens input uden navne – og den kan genkøres
+    d = json.loads(json.dumps(await async_get_config_entry_diagnostics(ha, e)))
+    pi = next(v["plan_input"] for v in d["sources"].values() if v["type"] == "air_air")
+    assert "Loft" not in json.dumps(pi) and pi["rooms"][0]["name"] == "rum_1" and pi["rooms"][0]["out_gain"] == src["out_gain"]
+    again = air_plan_from_dump(pi)
+    assert [x["el_kw"] for x in again.hours] == [x["el_kw"] for x in p["hours"]]

@@ -21,6 +21,7 @@ from . import aggregate as agg
 from .calibration import Fit, Hour, cop_today, fit_heat_loss
 from .common import SourceState, _num, _ts, _ts_local_iso, day_health
 from .const import (
+    CMP_CAL_RANGE,
     CMP_KEEP_DAYS,
     CMP_MIN_HOURS,
     CONF_COMPRESSOR,
@@ -148,10 +149,23 @@ class Stats:
             del store[d]
 
     def compare_view(self, s: SourceState) -> dict[str, Any] | None:
-        """Oversigten til visning: i går, de seneste 7 og 30 døgn (summer over de døgn, der er regnet) og døgnene enkeltvis."""
-        store = self.air.get(f"cmp:{s.sid}") or {}
-        if not store:
+        """Oversigten til visning: i går, de seneste 7 og 30 døgn (summer over de døgn, der er regnet) og døgnene enkeltvis.
+
+        0.71.0: de to jævne er modelregnede, Varmemodels egen drift er målt – så de skal stå på samme fod. Hvert døgn justeres
+        de jævne med den faktor, der får samme model til at ramme den målte el på Varmemodels egne timer det døgn (målt el ÷
+        modellens el, ``faktor``). Det fjerner en skæv COP-model eller varmemåling fra sammenligningen – den rammer alle tre
+        ens – og gør ældre døgn (regnet med en ældre model) sammenlignelige med nye. ``model_kr`` er modellen uden justering."""
+        raw = self.air.get(f"cmp:{s.sid}") or {}
+        if not raw:
             return None
+
+        def cal(r: dict[str, Any]) -> dict[str, Any]:
+            e, m = _num(r.get("el_kwh")), _num(r.get("model_el_kwh"))
+            f = min(CMP_CAL_RANGE[1], max(CMP_CAL_RANGE[0], e / m)) if e and m and e > 0 and m > 0 else 1.0
+            return {**r, "faktor": round(f, 3), **{k: round(float(r[k]) * f, 2) for k in ("jævn_kr", "pause_kr", "jævn_el_kwh", "pause_el_kwh")
+                                                   if _num(r.get(k)) is not None}}
+
+        store = {d: cal(r) for d, r in raw.items()}
         today = dt_util.now().date()
         keys = ("varme_kwh", "el_kwh", "kr", "model_kr", "jævn_kr", "pause_kr", "jævn_el_kwh", "pause_el_kwh")
 
@@ -159,14 +173,17 @@ class Stats:
             ds = [d for d in sorted(store) if d >= (today - timedelta(days=n)).isoformat()]
             if not ds:
                 return None
-            return {"dage": len(ds), "fra": ds[0], "til": ds[-1], **{k: round(sum(float(store[d].get(k) or 0.0) for d in ds), 1) for k in keys}}
+            el, mel = (sum(float(raw[d].get(k) or 0.0) for d in ds) for k in ("el_kwh", "model_el_kwh"))
+            return {"dage": len(ds), "fra": ds[0], "til": ds[-1], **{k: round(sum(float(store[d].get(k) or 0.0) for d in ds), 1) for k in keys},
+                    "faktor": round(el / mel, 3) if el > 0 and mel > 0 else None}
 
         y = (today - timedelta(days=1)).isoformat()
         return {"i_går": {"dato": y, **store[y]} if y in store else None, "uge": span(7), "måned": span(30),
-                "døgn": [{"dato": d, **{k: store[d].get(k) for k in ("timer", "ude", *keys)}} for d in sorted(store)[-14:]],
+                "døgn": [{"dato": d, **{k: store[d].get(k) for k in ("timer", "ude", *keys, "faktor")}} for d in sorted(store)[-14:]],
                 "metode": "samme varme (rumvarme, timer uden varmt vand) leveret på tre måder: Varmemodels faktiske drift (målt el × timens "
-                          "pris), jævnt over døgnet og jævnt med pause kl. 17–21 – de to sidste regnet med husets COP-model ved timens "
-                          "udetemperatur og det fremløb, effekten kræver; model_kr er samme model brugt på Varmemodels egne timer"}
+                          "pris), jævnt over døgnet og jævnt med pause kl. 17–21 – de to sidste regnet, som planen regner (husets "
+                          "COP-model ved timens udetemperatur og fremløb, med gulvet som lager) og justeret døgn for døgn, så samme "
+                          "model rammer den målte el på Varmemodels egne timer (faktor); model_kr er modellen uden justering"}
 
     def measure_source(self, text: str) -> SourceState | None:
         """Hvilken varmekilde (etage) et tiltag gælder: kildens navn i titel/beskrivelse, ellers etage-ord, ellers den vandbårne."""

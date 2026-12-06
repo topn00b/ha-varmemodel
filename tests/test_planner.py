@@ -17,6 +17,7 @@ from custom_components.varmemodel.planner import (
     make_air_plan,
     make_plan,
     merge_choices,
+    replay_el,
     simulate_rooms,
 )
 
@@ -1354,3 +1355,164 @@ def test_calm_power_without_floor_numbers_and_on_other_priorities() -> None:
     cold = make_plan(hs, SLAB, [SLAB_ROOM], 20.5, calm_kw=2.6, boost=1.0, boost_hours=3, **SLAB_KW)
     assert cold.power is None and max(x["heat_kw"] for x in cold.hours) > 2.6
 
+
+
+def test_air_heat_per_kwh_follows_the_outdoor_temperature_in_the_rooms() -> None:
+    """Luft-luft (0.71.0): et rum med ``out_gain`` får kildens el ganget med 1 + tal·(ude − reference) i hver time;
+    »kører«-leddet regnes af el, som den er. Uden tallet er alt som før – også for den forudsagte temperatur uden føler."""
+    from custom_components.varmemodel.planner import estimate_room, simulate_rooms
+
+    base = dict(name="a", t_now=20.0, t_min=18.0, heat_now=0.5, heat_delayed=0.0, cool_per_hk=0.0, run_per_h=0.1)
+    r = PlanRoom(**base, out_gain=0.03, out_ref=5.0)
+    hs = hours(2, t_out=lambda i: -5.0 if i == 0 else 10.0)
+    out = simulate_rooms([r], hs, [0.4, 0.4])["a"]
+    assert abs(out[0] - (20.0 + 0.5 * 0.4 * 0.7 + 0.1)) < 0.006  # −5 °C: 0,7 × varmen
+    assert abs(out[1] - out[0] - (0.5 * 0.4 * 1.15 + 0.1)) < 0.011  # +10 °C: 1,15 ×
+    plain = simulate_rooms([PlanRoom(**base)], hs, [0.4, 0.4])["a"]
+    assert abs(plain[1] - (20.0 + 2 * (0.5 * 0.4 + 0.1))) < 0.006
+    # Forudsigelsen uden føler bruger samme faktor (5-minutters trin, 1 time med 0,4 kWh el ved −5 °C)
+    q5 = {k * 300: 0.4 / 12 for k in range(12)}
+    est = estimate_room(r, 20.0, 0.0, 3600.0, q5, {k * 300: -5.0 for k in range(12)}, 5.0)
+    assert abs(est - (20.0 + 0.5 * 0.4 * 0.7 + 0.1)) < 0.01
+
+
+def test_air_plan_heats_in_the_mild_hours_when_the_price_is_the_same() -> None:
+    """Luft-luft (0.71.0): alle timer koster det samme, men én er mild og resten frost. Med kildens tal lægger planen varmen
+    i den milde time (mere varme pr. kWh el), og timerne viser faktoren; uden tallet lægges den først, når rummet mangler den."""
+    from custom_components.varmemodel.planner import make_air_plan
+
+    hs = hours(n=6, price=lambda i: 2.0, t_out=lambda i: 8.0 if i == 2 else -4.0)
+    room = _air_room(t_now=20.5, t_min=19.5, now=0.7, delayed=0.0, cool=0.01, free=0.0)  # mangler varme fra time 3
+    plain = make_air_plan(hs, [room], e_min=0.3, e_max=1.0)
+    mild = make_air_plan(hs, [replace(room, out_gain=0.03, out_ref=2.0)], e_min=0.3, e_max=1.0)
+    assert plain.hours[2]["el_kw"] == 0 and plain.el_kwh > 0 and all("ude_faktor" not in x for x in plain.hours)
+    assert mild.hours[2]["ude_faktor"] == 1.18 and mild.hours[0]["ude_faktor"] == 0.82
+    assert mild.hours[2]["el_kw"] >= 0.8 and sum(x["el_kw"] for x in mild.hours[3:]) < sum(x["el_kw"] for x in plain.hours[3:])
+    assert not mild.problems and not plain.problems
+
+
+def test_air_plan_weighs_cheapest_hours_against_heat_near_the_need() -> None:
+    """Luft-luft (0.71.0): planen regnes på to måder, og den billigste, der holder rummene, bruges. Et rum, der taber varmen
+    hurtigt, og en lille prisforskel: varme lagt i de billigste timer er delvist væk, når den skal bruges – lav effekt tæt
+    på behovet er billigere. Valget står i ``Plan.method`` med begge planers tal og i begrundelsen."""
+    from custom_components.varmemodel.planner import AIR_NEAR_GAIN_KR, _air_plan_once, make_air_plan, simulate_rooms
+
+    room = _air_room(t_now=20.0, t_min=19.5, now=0.7, delayed=0.0, cool=0.1, free=0.0)
+    hs = hours(n=24, price=lambda i: 2.0 if i < 6 else 2.2, t_out=lambda i: 15.0)
+    p = make_air_plan(hs, [room], e_min=0.2, e_max=2.0)
+    m = p.method
+    assert m["valg"] == "behov" and m["spar"] >= max(AIR_NEAR_GAIN_KR, 0.03 * m["billigst"]["kr"]) and m["spar"] > 3.0
+    assert m["behov"]["kr"] == p.cost_kr and m["behov"]["timer"] > m["billigst"]["timer"] and "tæt på behovet" in p.reason
+    cheap = _air_plan_once(hs, [room], 0.2, 2.0)
+    assert cheap.cost_kr == m["billigst"]["kr"] and p.el_kwh < cheap.el_kwh and cheap.method is None
+    # Lavere effekt i flere timer – og rummet holdes over gulv + usikkerhed i alle timer
+    assert max(x["el_kw"] for x in p.hours) < max(x["el_kw"] for x in cheap.hours)
+    sim = simulate_rooms([room], hs, [x["heat_kw"] for x in p.hours])["Rum A"]
+    assert all(t >= 19.5 + 0.4 * min(1.0, (i + 1) / 6) - 0.05 for i, t in enumerate(sim)) and not p.problems
+    # Med en blokering og en lille forskel bliver planen ved de billigste timer – medmindre »tæt på behovet« blev valgt sidst
+    blk = hours(n=24, price=lambda i: 2.0 if i < 6 else 2.5, t_out=lambda i: 5.0, blocked=lambda i: 6 <= i < 12)
+    slow = replace(room, cool_per_hk=0.04)
+    kw = dict(e_min=0.2, e_max=1.5, economy=2.0, comfort=1.0)
+    a, b = make_air_plan(blk, [slow], **kw), make_air_plan(blk, [slow], near_prev=True, **kw)
+    assert 0 < a.method["spar"] < 0.03 * a.method["billigst"]["kr"]
+    assert a.method["valg"] == "billigst" and "ville kun spare" in a.method["grund"] and "tæt på behovet" not in a.reason
+    assert b.method["valg"] == "behov" and b.cost_kr < a.cost_kr
+    # Ingen varme i planen: intet at veje
+    warm = make_air_plan(hs, [replace(room, t_now=40.0, cool_per_hk=0.001)], e_min=0.2, e_max=2.0)
+    assert warm.el_kwh == 0 and warm.method is None
+
+
+def test_air_plan_choice_holds_the_rooms_first_and_does_not_flip(monkeypatch) -> None:
+    """Valget mellem de to måder (0.71.0): den, der holder rummene bedst, går forud for prisen; ellers bruges »tæt på
+    behovet« kun, når den sparer nok (0,5 kr og 3 %) – var den valgt sidst, er enhver besparelse nok."""
+    from custom_components.varmemodel import planner
+    from custom_components.varmemodel.planner import Plan, make_air_plan
+
+    def setup(cost_a, cost_b, prob_a=(), prob_b=()):
+        def once(_hours, _rooms, _e_min, _e_max, near=False, **_kw):
+            return Plan(hours=[{"heat_kw": 1.0}], el_kwh=1.0, cost_kr=cost_b if near else cost_a,
+                        problems=list(prob_b if near else prob_a), reason="1 timer, 1.0 kWh el for ca. x kr – note")
+        monkeypatch.setattr(planner, "_air_plan_once", once)
+
+    hs = hours(n=2)
+    setup(20.0, 21.0)
+    p = make_air_plan(hs, [])
+    assert p.method["valg"] == "billigst" and p.method["spar"] == -1.0 and p.method["grund"] == "billigste timer først er billigst"
+    setup(20.0, 19.6)  # 0,4 kr er under 0,6 kr (3 %)
+    assert make_air_plan(hs, []).method["valg"] == "billigst" and make_air_plan(hs, [], near_prev=True).method["valg"] == "behov"
+    setup(20.0, 19.0)
+    p = make_air_plan(hs, [])
+    assert p.method["valg"] == "behov" and p.cost_kr == 19.0
+    assert p.reason == "1 timer, 1.0 kWh el for ca. x kr – varmen tæt på behovet er 1.0 kr billigere end billigste timer først – note"
+    setup(20.0, 25.0, prob_a=[{"under": 0.5}])  # dyrere, men holder rummene: den bruges
+    assert make_air_plan(hs, []).method["valg"] == "behov"
+    setup(20.0, 15.0, prob_b=[{"under": 0.5}])  # billigere, men holder ikke rummene: den bruges ikke
+    p = make_air_plan(hs, [], near_prev=True)
+    assert p.method["valg"] == "billigst" and p.method["grund"] == "billigste timer først holder rummene bedre"
+
+
+def test_air_plan_dump_is_anonymous_and_replayable() -> None:
+    """Luft-luft-planens input kan gemmes uden navne og genkøres (0.71.0): rummene hedder rum_1 …, naboer i samme plan peger
+    på dem, andre naboer hedder nabo_1 … – og planen bliver den samme."""
+    import json
+
+    from custom_components.varmemodel.planner import air_plan_from_dump, air_plan_input_dump, make_air_plan
+
+    hs = hours(n=12, price=lambda i: 1.0 + 0.1 * (i % 5), t_out=lambda i: 3.0 - 0.3 * i, blocked=lambda i: 5 <= i < 8)
+    unit = replace(_air_room("Gangen", t_now=20.2, t_min=-99.0), neighbours=[(0.05, 21.0, "Trappen", [21.0] * 12)])
+    room = replace(_air_room("Værelse", t_now=19.6), neighbours=[(0.08, 20.2, "Gangen", None)], via="Gangen", out_gain=0.025, out_ref=4.0)
+    kw = dict(past_q=[0.1] * 6, comfort=1.0, red_allowance=1.0, economy=2.0, red_spans=[(5 * 3600, 8 * 3600)], hold_hours={6 * 3600})
+    d = json.loads(json.dumps(air_plan_input_dump(hs, [unit, room], 0.2, 0.8, **kw)))
+    txt = json.dumps(d)
+    assert "Gangen" not in txt and "Værelse" not in txt and "Trappen" not in txt
+    assert d["rooms"][1]["via"] == "rum_1" and d["rooms"][1]["neighbours"][0][2] == "rum_1" and d["rooms"][0]["neighbours"][0][2] == "nabo_1"
+    a, b = make_air_plan(hs, [unit, room], 0.2, 0.8, **kw), air_plan_from_dump(d)
+    assert [x["el_kw"] for x in a.hours] == [x["el_kw"] for x in b.hours] and a.cost_kr == b.cost_kr
+    assert air_plan_from_dump(d, economy=0.0).cost_kr >= a.cost_kr
+
+
+# ---------------------------------------------------------------- planens pris for varme, brugt ens overalt (0.71.0)
+def test_replay_el_prices_heat_like_the_plan() -> None:
+    """Oversigten mod jævn drift og planen regner varmens pris ens: planens egen varme time for time, lagt i ``replay_el``
+    med samme gulv fra start, giver planens egen el og COP – med gulvet som lager, uden lærte lager-tal og i rimvejr."""
+    hs = hours(8, price=lambda i: 1.0 if i < 4 else 9.0, t_out=lambda i: -2.0 + i)
+    room = replace(SLAB_ROOM, t_now=19.7)
+    for m, x0 in ((SLAB, 1.0), (replace(SLAB, floor=None), None), (replace(SLAB, frost=((-2.0, 0.92), (6.0, 1.0))), 1.0)):
+        p = make_plan(hs, m, [room], 20.5, priority="balance", flow_margin=20.0, floor_x=x0)
+        el = replay_el(m, 20.5, [(x["heat_kw"], x["t_out"]) for x in p.hours], x0=x0)
+        assert p.heat_kwh > 5 and abs(sum(el) - p.el_kwh) < 0.06  # planens el står med én decimal
+        for x, e in zip(p.hours, el):
+            assert (e == 0.0) == (x["heat_kw"] == 0)
+            if x["heat_kw"] > 0:
+                assert abs(x["heat_kw"] / e - x["cop"]) < 0.011, (x, e)
+    assert replay_el(SLAB, 20.5, []) == [] and replay_el(SLAB, 20.5, [(0.0, 3.0), (-1.0, 3.0)]) == [0.0, 0.0]
+    # under varmepumpens laveste effekt kører den i ryk ved den effekt: fremløbet følger den, ikke timens snit
+    low, at_min = replay_el(replace(SLAB, floor=None), 20.5, [(1.0, 0.0)])[0], replay_el(replace(SLAB, floor=None), 20.5, [(2.0, 0.0)])[0]
+    assert abs(low - at_min / 2) < 1e-9
+
+
+def test_compare_even_follows_the_floor_storage() -> None:
+    """Med gulvet som lager regner oversigten som planen: fem kWh varme i hver af nattens seks timer mod et gulv, der varmes
+    op undervejs, koster mindre el, end ligevægtsformlen siger (den stiller første time ved det høje fremløb). Jævn drift
+    står i sin egen ligevægt, hvor de to måder er enige – så forskellen mellem Varmemodels drift og jævn drift bliver
+    mindre skæv."""
+    price = lambda h: 4.0 if 17 <= h < 21 else 3.0 if 6 <= h < 17 or h >= 21 else 1.5  # noqa: E731
+    night = [(h, 5.0 if h < 6 else 0.0, 0.0, price(h)) for h in range(24)]
+    eq, slab = compare_even(night, replace(SLAB, floor=None), 20.5), compare_even(night, SLAB, 20.5)
+    assert slab["model_el_kwh"] < eq["model_el_kwh"] * 0.97 and slab["model_kr"] < eq["model_kr"]
+    assert abs(slab["jævn_el_kwh"] / eq["jævn_el_kwh"] - 1) < 0.05
+    assert slab["model_kr"] < slab["pause_kr"] < slab["jævn_kr"]
+    # samme tal som planens egen regning lagt på døgnets timer
+    assert abs(slab["model_el_kwh"] - sum(replay_el(SLAB, 20.5, [(r[1], r[2]) for r in night]))) < 0.01
+
+
+def test_long_pause_is_broken_in_the_hour_the_plan_prices_cheapest() -> None:
+    """En for lang pause brydes i den time, hvor varmen er billigst, som planen selv regner den: to næsten lige dyre timer,
+    hvor den billigste elpris ligger i rimvejr – dér koster varmen mere, end elprisen ÷ COP i ligevægt siger."""
+    m = replace(M, frost=((18.0, 0.8), (19.0, 1.0)))
+    hs = hours(7, price=lambda i: 1.0 if i == 2 else 1.15 if i == 3 else 5.0, t_out=lambda i: 18.0 if i == 2 else 19.0)
+    p = make_plan(hs, m, [], 20.5, max_pause=4)
+    assert p.hours[3]["heat_kw"] > 0 and p.hours[2]["heat_kw"] == 0
+    # uden rim er timen med den laveste elpris billigst
+    q = make_plan(hs, M, [], 20.5, max_pause=4)
+    assert q.hours[2]["heat_kw"] > 0 and q.hours[3]["heat_kw"] == 0

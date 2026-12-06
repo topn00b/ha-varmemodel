@@ -78,6 +78,7 @@ class SourceState:
     last_hours: list[Hour] = field(default_factory=list)
     heat_days: dict[str, dict[str, Any]] = field(default_factory=dict)  # varmemålingens tjek dag for dag (0.62.0, ``heat_days``)
     el_backup: dict[str, Any] = field(default_factory=dict)  # faktor og timer for den supplerende elmåler
+    heat_unit: Any = None  # nattens bud på rørfølernes varme ÷ varmemålerens (``Fit``, 0.71.0) – None uden rørfølere
 
     def eid(self, key: str) -> str | None:
         return self.conf.get(key) or None

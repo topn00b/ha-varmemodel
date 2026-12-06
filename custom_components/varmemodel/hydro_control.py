@@ -229,7 +229,14 @@ class HydroControl:
 
     def _frost_points(self, s: SourceState) -> list[tuple[float, float]]:
         """Rimens pris til planen (``frost_points``): afrimninger pr. kWh varme for hvert udebånd (kalibreringen) × det, en
-        afrimning tager fra gulvvandet (isvagtens måling). Tom, før begge dele er lært."""
+        afrimning tager fra gulvvandet (isvagtens måling). Tom, før begge dele er lært.
+
+        Tom også, når timernes varme er rørfølernes (0.71.0): de måler vandet minut for minut, også mens varmepumpen afrimer
+        og tager varme fra gulvvandet – så rimens pris står allerede i den varme, huset, rummene og planen regner med.
+        Faktoren retter kun en varmemåler, der ikke tæller baglæns. (Efterprøvet på huset bag integrationen: med faktoren
+        oven i rørfølernes varme faldt planens COP ca. 1,5 % for meget pr. grad koldere; uden den passede hældningen.)"""
+        if self._pipes(s):
+            return []
         ex = (s.accepted.get("defrost") or {}).get("extra") or {}
         return frost_points(ex.get("per_kwh"), ex.get("per_kwh_all"), ((s.ice or {}).get("defrost") or {}).get("q"))
 

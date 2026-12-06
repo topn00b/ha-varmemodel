@@ -28,7 +28,23 @@ from math import exp, floor, sqrt
 from statistics import median
 from typing import Any
 
-from .const import AIR_RUN_KWH, OFF_MIN_WINDOWS, SUN_MIN_T, SUN_ROOM_MAX, WIND_ROOM_COVER, WIND_ROOM_MAX, WIND_ROOM_MIN_T, WIND_ROOM_SHARE
+from .const import (
+    AIR_RUN_KWH,
+    OFF_MIN_WINDOWS,
+    OUT_FACTOR_RANGE,
+    OUT_GAIN_MIN_T,
+    OUT_GAIN_PRIOR,
+    OUT_GAIN_PRIOR_SE,
+    OUT_GAIN_RANGE,
+    OUT_GAIN_ROOM_SE_MIN,
+    OUT_GAIN_SE_INFLATE,
+    SUN_MIN_T,
+    SUN_ROOM_MAX,
+    WIND_ROOM_COVER,
+    WIND_ROOM_MAX,
+    WIND_ROOM_MIN_T,
+    WIND_ROOM_SHARE,
+)
 
 
 DEFAULT_GROUND = 9.0  # jordtemperatur i ca. 1–2 m dybde, °C
@@ -1105,11 +1121,12 @@ def lift_levels(table: list[list[float]], p_min: float | None, p_max: float | No
 
 
 # ---------------------------------------------------------------- COP pr. døgn
-def daily_cop(hours: list[Hour], day_of, steady: Fit | None, days: list[str]) -> dict[str, Any] | None:
+def daily_cop(hours: list[Hour], day_of, steady: Fit | None, days: list[str], unit: float = 1.0) -> dict[str, Any] | None:
     """Varme ÷ el for de givne døgn (lokal dato via ``day_of(ts)``).
 
     Giver også COP uden varmt vand og hvad den stabile COP-model forventede for
-    den samme varme, ved timernes ude- og fremløbstemperatur.
+    den samme varme, ved timernes ude- og fremløbstemperatur. ``unit``: COP-modellen er lært af varmemålerens varme;
+    er timernes varme rørfølernes, ganges modellen med forholdet mellem dem, så de to står i samme enhed (0.71.0).
     """
     hs = [h for h in hours if day_of(h.ts) in days and h.q is not None and h.e is not None]
     if not hs:
@@ -1122,7 +1139,8 @@ def daily_cop(hours: list[Hour], day_of, steady: Fit | None, days: list[str]) ->
     exp = None
     if steady is not None and steady.value is not None:
         a, b, c, d = (steady.extra.get(k, 0.0) for k in ("a", "b", "c", "d"))
-        w = [(h.q, a + b * h.t_out + c * h.t_flow + d * h.q) for h in sp if h.q and h.q > 0.3 and h.t_out is not None and h.t_flow is not None]
+        w = [(h.q, unit * (a + b * h.t_out + c * h.t_flow + d * h.q / unit)) for h in sp
+             if h.q and h.q > 0.3 and h.t_out is not None and h.t_flow is not None]
         if w:
             exp = sum(x for x, _ in w) / sum(x / max(1.2, m) for x, m in w)
     cop = q / e if e > 0.5 else None
@@ -1283,8 +1301,45 @@ def run_frac(v: float | None) -> float:
     return 0.0 if v is None else min(1.0, max(v, 0.0) / AIR_RUN_KWH)
 
 
+def out_factor(gain: float | None, ref: float | None, t_out: float | None) -> float:
+    """Varme pr. kWh el i forhold til ved ``ref`` grader ude (0.71.0): 1 + gain·(ude − ref), inden for OUT_FACTOR_RANGE.
+    1, når tallet eller udetemperaturen ikke kendes."""
+    if not gain or ref is None or t_out is None:
+        return 1.0
+    return min(OUT_FACTOR_RANGE[1], max(OUT_FACTOR_RANGE[0], 1.0 + gain * (t_out - ref)))
+
+
+def pool_out_gain(probes: list[tuple[float, float]]) -> dict[str, Any]:
+    """En luft-luft-kildes varme pr. kWh el efter udetemperaturen (pr. °C) ud fra rummenes skøn og standardtallet.
+
+    ``probes``: [(skøn pr. °C, usikkerhed)] – ét pr. rum ved kilden (``fit_room`` med ``probe``). Rummene vejes med deres
+    usikkerhed (aldrig sikrere end standardtallet) plus deres indbyrdes uenighed (er de uenige, ved ingen af dem det), og det
+    samlede skøn vejes sammen med standardtallet OUT_GAIN_PRIOR ± OUT_GAIN_PRIOR_SE. ``data_share`` er målingernes vægt i
+    resultatet (0–1)."""
+    pts = [(g, max(se * OUT_GAIN_SE_INFLATE, OUT_GAIN_ROOM_SE_MIN)) for g, se in probes if se and se > 0]
+    out: dict[str, Any] = {"gain": OUT_GAIN_PRIOR, "data_share": 0.0, "rooms": len(pts), "data_gain": None, "data_se": None,
+                           "prior": OUT_GAIN_PRIOR}
+    if not pts:
+        return out
+    w = [1 / se ** 2 for _g, se in pts]
+    mean = sum(wi * g for wi, (g, _se) in zip(w, pts)) / sum(w)
+    tau2 = 0.0
+    if len(pts) > 1:
+        q = sum(wi * (g - mean) ** 2 for wi, (g, _se) in zip(w, pts))
+        c = sum(w) - sum(wi * wi for wi in w) / sum(w)
+        tau2 = max(0.0, (q - (len(pts) - 1)) / c) if c > 0 else 0.0
+    w2 = [1 / (se ** 2 + tau2) for _g, se in pts]
+    d = sum(wi * g for wi, (g, _se) in zip(w2, pts)) / sum(w2)
+    dw, pw = sum(w2), 1 / OUT_GAIN_PRIOR_SE ** 2
+    gain = (OUT_GAIN_PRIOR * pw + d * dw) / (pw + dw)
+    out.update(gain=round(min(OUT_GAIN_RANGE[1], max(OUT_GAIN_RANGE[0], gain)), 4), data_share=round(dw / (pw + dw), 2),
+               data_gain=round(d, 4), data_se=round(sqrt(1 / dw), 4))
+    return out
+
+
 def fit_room(hours: list[RoomHour], block: int = 6, step: int = 3, min_blocks: int = 40, min_coverage: float = 0.6,
-             run_keys: frozenset[str] | set[str] = frozenset()) -> Fit:
+             run_keys: frozenset[str] | set[str] = frozenset(), out_gain: dict[str, tuple[float, float]] | None = None,
+             probe: dict[str, float] | None = None) -> Fit:
     """Hvordan et rum opfører sig, lært af historikken (blokke à 6 timer).
 
     Temperaturændring over blokken = Σ_kilder (a·kWh nu + a2·kWh de foregående 6
@@ -1301,9 +1356,21 @@ def fit_room(hours: list[RoomHour], block: int = 6, step: int = 3, min_blocks: i
     luft også på de lave trin, og den varme følger ikke kWh el – uden leddet ender den i den gratis varme, og rummene
     forudsiges at holde meget bedre, end de gør, når enheden er slukket.
 
+    Varme pr. kWh el efter udetemperaturen (0.71.0): med ``out_gain`` = {kilde: (pr. °C, reference)} ganges kildens el i
+    hver time med ``out_factor`` – en luft-luft-varmepumpe giver mere varme pr. kWh el, jo varmere det er ude. Tallene står
+    så i kildens koefficienter (``out_gain``/``out_ref``), og alle, der bruger modellen, ganger på samme måde.
+    ``probe`` = {kilde: reference} giver i stedet rummets eget skøn over tallet (``extra["out_probe"]``: pr. °C og
+    usikkerhed) til ``pool_out_gain`` – modellen fra en sådan tilpasning bruges ikke.
+
     Værdien er rummets afkøling i °C pr. time ved 20 graders forskel mellem inde
     og ude – det tal falder, når rummet bliver bedre isoleret.
     """
+    og = out_gain or {}
+
+    def eff(h: RoomHour, k: str) -> float:
+        v = max(_inp(h, k), 0.0)
+        return v * out_factor(*og[k], h.t_out) if k in og else v
+
     hs = sorted(hours, key=lambda h: h.ts)
     idx = {h.ts: h for h in hs}
     keys = sorted({k for h in hs for k in (h.inputs or {})}) if any(h.inputs is not None for h in hs) else ["q"]
@@ -1347,7 +1414,7 @@ def fit_room(hours: list[RoomHour], block: int = 6, step: int = 3, min_blocks: i
                 continue
             r: list[float] = []
             for k in use:
-                r += [sum(max(_inp(h, k), 0.0) for h in cur), sum(max(_inp(h, k), 0.0) for h in prev)]
+                r += [sum(eff(h, k) for h in cur), sum(eff(h, k) for h in prev)]
             r += [sum(h.t_out - cur[0].t_room for h in cur), 1.0]
             if use_sun:
                 r.append(sum(h.sun or 0.0 for h in cur))
@@ -1356,6 +1423,9 @@ def fit_room(hours: list[RoomHour], block: int = 6, step: int = 3, min_blocks: i
             for k in use:
                 if k in run_keys:
                     r.append(sum(run_frac(_inp(h, k)) for h in cur))
+            for k in use:
+                if probe and k in probe:
+                    r.append(sum(max(_inp(h, k), 0.0) * (h.t_out - probe[k]) for h in cur))  # el × grader over referencen
             if use_wind:
                 r.append(sum(h.wind * (h.t_out - cur[0].t_room) for h in cur))  # ekstra afkøling pr. m/s – står sidst
             rows.append(r)
@@ -1387,7 +1457,8 @@ def fit_room(hours: list[RoomHour], block: int = 6, step: int = 3, min_blocks: i
             kept = [blocks[k] for k in keep]
             wind_mean = sum(h.wind for cur in kept for h in cur) / (len(kept) * block) if kept else None
         return {"use": use, "nuse": nuse, "beta": beta, "se": se, "n": len(rows2), "r2": r2, "rmse": rmse, "outliers": len(rows) - len(keep),
-                "touts": touts, "sun_mean": sun_mean, "rk": [k for k in use if k in run_keys], "wind": use_wind, "wind_mean": wind_mean}
+                "touts": touts, "sun_mean": sun_mean, "rk": [k for k in use if k in run_keys], "wind": use_wind, "wind_mean": wind_mean,
+                "pk": [k for k in use if probe and k in probe]}
 
     best = fit(dense, ndense) if dense else None
     added: list[str] = []
@@ -1441,6 +1512,17 @@ def fit_room(hours: list[RoomHour], block: int = 6, step: int = 3, min_blocks: i
     for i, k in enumerate(best.get("rk") or []):
         per_source[k]["run"] = round(beta[nr0 + i], 4)  # °C pr. time, enheden kører (ud over kWh el)
         per_source[k]["se_run"] = round(se[nr0 + i], 4)
+    for k in use:
+        if k in og:
+            per_source[k]["out_gain"], per_source[k]["out_ref"] = round(og[k][0], 4), round(og[k][1], 2)
+    # Rummets eget skøn over varmen pr. kWh el efter udetemperaturen: leddets tal delt med virkningen pr. kWh el
+    np0 = nr0 + len(best.get("rk") or [])
+    out_probe: dict[str, dict[str, float]] = {}
+    for i, k in enumerate(best.get("pk") or []):
+        a, se_a = beta[2 * use.index(k)], se[2 * use.index(k)]
+        g, se_g = beta[np0 + i], se[np0 + i]
+        if a > 0 and se_a > 0 and a / se_a >= OUT_GAIN_MIN_T and se_g > 0:
+            out_probe[k] = {"gain": round(g / a, 4), "se": round(sqrt(se_g ** 2 + (g / a * se_a) ** 2) / a, 4)}
     first = per_source[use[0]]
     return Fit(
         round(b_eff * 20, 3), best["n"], best["r2"], rmse and round(rmse, 2), lo, hi, "fit",
@@ -1459,6 +1541,7 @@ def fit_room(hours: list[RoomHour], block: int = 6, step: int = 3, min_blocks: i
          "accuracy_6h_k": rmse and round(rmse, 2),
          "aired_blocks_skipped": aired_blocks, "outliers_skipped": best["outliers"], "sources_too_little_data": skipped or None,
          "sun_hours": n_sun, "room_hours": len(hs),
+         **({"out_probe": out_probe} if probe else {}),
          "value_is": "°C pr. time rummet falder ved 20 graders forskel mellem inde og ude"},
     )
 
@@ -1571,6 +1654,7 @@ def validate_room(hours: list[RoomHour], fit: Fit, window: int = 6, step: int = 
     free = float(ex.get("free_heat_k_per_day") or 0.0) / 24 + sun_free
     srcs = {k: (float(v.get("now") or 0.0), float(v.get("delayed") or 0.0)) for k, v in ex["sources"].items()}
     runs = {k: float(v.get("run") or 0.0) for k, v in ex["sources"].items()}
+    outs = {k: (v.get("out_gain"), v.get("out_ref")) for k, v in ex["sources"].items()}  # varme pr. kWh el efter ude (0.71.0)
     nbs = {k: float(v.get("per_h_k") or 0.0) for k, v in (ex.get("neighbours") or {}).items()}
     wk, wmean = wind_terms(ex, fit.value)
     by = {h.ts: h for h in hours}
@@ -1593,7 +1677,8 @@ def validate_room(hours: list[RoomHour], fit: Fit, window: int = 6, step: int = 
             if need_off and any(max(a, 0.0) > 0.02 for a, _b in qs):
                 return None
             ck = cool + (wk * ((h.wind if h.wind is not None else wmean) - wmean) if wk else 0.0)
-            t = (t + sum(an * max(a, 0.0) + ad * max(b, 0.0) for (an, ad), (a, b) in zip(srcs.values(), qs)) + ck * (h.t_out - t) + free
+            t = (t + sum(an * max(a, 0.0) * out_factor(*outs[s], h.t_out) + ad * max(b, 0.0) * out_factor(*outs[s], hp.t_out)
+                         for (s, (an, ad)), (a, b) in zip(srcs.items(), qs)) + ck * (h.t_out - t) + free
                  + sun_k * (h.sun if h.sun is not None else sun_mean)
                  + sum(runs[s] * run_frac(a) for s, (a, _b) in zip(srcs, qs))
                  + sum(kk * (x - t) for kk, x in zip(nbs.values(), tn)))

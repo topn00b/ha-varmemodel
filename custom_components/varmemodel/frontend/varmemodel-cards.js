@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.70.0';
+  const VERSION = '0.71.0';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -82,7 +82,8 @@
   // Navnene på de tal, der kan mangle (sensor.*_status → venter)
   const WAIT_NAMES = { wind_effect: 'vind og sol for huset', sun: 'sol i rummene', heat_loss: 'husets varmetab', emission: 'gulvenes afgivelse',
     max_power: 'største effekt', min_power: 'laveste effekt', flow_learned: 'lært fremløb', floor: 'gulvets varmelager', defrost: 'afrimning', cooling: 'husets afkøling',
-    cop_steady: 'COP i stabil drift', cop_loss: 'ekstra el ved start og stop' };
+    cop_steady: 'COP i stabil drift', cop_loss: 'ekstra el ved start og stop', heat_unit: 'rørfølernes varme mod varmemålerens',
+    out_gain: 'varme pr. kWh el efter udetemperaturen' };
   const when = (iso) => { const d = new Date(iso); return isNaN(d) ? '–' : `${dayTxt(d)}kl. ${hh(d.getHours())}${d.getMinutes() ? ':' + hh(d.getMinutes()) : ''}`; };
   const whenM = (iso) => { const d = new Date(iso); return isNaN(d) ? '–' : `${dayTxt(d)}kl. ${hh(d.getHours())}:${hh(d.getMinutes())}`; };
   const kW = (h, e) => { const v = sv(h, e); if (v === null) return null; return String(at(h, e).unit_of_measurement || '').toLowerCase() === 'w' ? v / 1000 : v; };
@@ -472,12 +473,14 @@
     const row = (navn, key) => `<tr><td>${navn}</td>${cols.map(([, x]) => `<td class="n">${key === 'kr' ? `<b>${kr(x.kr)}</b>` : `${kr(x[key])}${dif(x[key], x.kr)}`}</td>`).join('')}</tr>`;
     const x = cols[cols.length - 1][1];
     const el = `${fmt(x.varme_kwh, 0)} kWh varme · el målt ${fmt(x.el_kwh, 1)}, jævnt ${fmt(x['jævn_el_kwh'], 1)}, med pause ${fmt(x.pause_el_kwh, 1)} kWh el (${cols[cols.length - 1][0]}).`;
-    const kontrol = x.model_kr != null && x.kr ? ` Kontrol: samme model brugt på Varmemodels egne timer giver ${fmt(x.model_kr, 0)} kr mod målt ${fmt(x.kr, 0)} kr.` : '';
+    const kontrol = x.model_kr != null && x.kr
+      ? ` Varmemodels egne timer er målt, de to jævne er regnet – derfor er de justeret døgn for døgn, så samme model rammer den målte el på Varmemodels egne timer${x.faktor != null ? ` (i snit ×${fmt(x.faktor, 2)}` : ' ('}; uden justeringen giver modellen ${fmt(x.model_kr, 0)} kr mod målt ${fmt(x.kr, 0)} kr).`
+      : '';
     return `<div class="b"><div class="pvh">Varmemodel mod jævn drift</div>`
       + `<div class="wrap"><table><tr><th>samme varme leveret</th>${cols.map(([n]) => `<th class="n">${esc(n)}</th>`).join('')}</tr>`
       + `${row('som Varmemodel kørte (målt)', 'kr')}${row('jævnt over døgnet', 'jævn_kr')}${row('jævnt, off kl. 17–21', 'pause_kr')}</table></div>`
       + `<div class="sm mut" style="margin-top:4px">${esc(el)}</div>`
-      + how('cmpHow', 'Sådan er det regnet', `Rumvarme i timerne uden varmt vand, timens elpris inkl. tariffer og afgifter. De to jævne er regnet med husets egen COP-model ved timens udetemperatur og det fremløb, effekten kræver (mindst varmepumpens laveste effekt).${esc(kontrol)} Jævn drift holder rummene varmere om dagen; her sammenlignes kun prisen for den samme varme.`) + '</div>';
+      + how('cmpHow', 'Sådan er det regnet', `Rumvarme i timerne uden varmt vand, timens elpris inkl. tariffer og afgifter. De to jævne er regnet, som planen regner: husets egen COP-model ved timens udetemperatur og fremløb, med gulvet som varmelager (mindst varmepumpens laveste effekt).${esc(kontrol)} Jævn drift holder rummene varmere om dagen; her sammenlignes kun prisen for den samme varme.`) + '</div>';
   }
   // Isvagt: varmepumpens seneste driftscyklusser mod husets egne tidligere – bliver lamelfladen ren efter afrimningen?
   // Enkelte lave cyklusser er almindelige (tung rim en fugtig aften); det usædvanlige er, at det bliver ved.
@@ -502,7 +505,9 @@
       const rf = (a.rim_faktor || []).map((x) => `${fmt(x.ude, 0).replace('-', '−')} °C: ${sgn(x.pct - 100, 0)} %`).join(' · ');
       rim = `<div style="margin-top:4px"><b>Rimens pris:</b> hver afrimning tager ca. ${fmt(a.afrimning_tager_kwh_varme, 2)} kWh varme fra gulvvandet`
         + `${a.rim_24t_kwh_varme != null ? ` – det seneste døgn ${fmt(a.rim_24t_kwh_varme, 1)} kWh varme (${a['rim_24t_afrimninger_målt']} afrimninger)` : ''}. `
-        + `<span class="mut">Varmemåleren tæller ikke baglæns, så det ses ikke i COP.${rf ? ` Planen regner med det: varmen, huset får, i forhold til gennemsnittet – ${esc(rf)}.` : ' Planen regner med det, når afrimninger pr. kWh varme er lært for udetemperaturen.'}</span>`
+        + (a['rim_i_målt_varme']
+          ? '<span class="mut">Rørfølerne måler også, mens varmepumpen afrimer, så det er allerede trukket fra i den varme, planen regner med.</span>'
+          : `<span class="mut">Varmemåleren tæller ikke baglæns, så det ses ikke i COP.${rf ? ` Planen regner med det: varmen, huset får, i forhold til gennemsnittet – ${esc(rf)}.` : ' Planen regner med det, når afrimninger pr. kWh varme er lært for udetemperaturen.'}</span>`)
         + '</div>';
     }
     // Faldet i ydelse frem mod afrimningen: rå COP de første 15 min. → de sidste 10 min., rolige mod hårde cyklusser
@@ -696,7 +701,7 @@
       if (s && s.plan) {
         const pa = at(h, s.plan); const ca = at(h, s.e('command')); const cst = (st(h, s.e('command')) || {}).state;
         const pl = (pa.plan || []).slice(0, 24); const mx = Math.max(0.1, ...pl.map((x) => x.heat_kw || 0));
-        o += `<div class="h2">${esc(s.name)}: plan</div><div class="tl">${pl.map((x) => `<div class="tc${x.blocked ? ' rd' : ''}"${x.est ? ' style="opacity:.55"' : ''} title="${esc(`${when(x.t)}: ${fmt(x.heat_kw, 2)} ${s.kind === 'hydronic' ? 'kW varme' : 'kW el'} · ${x.est ? '≈ ' : ''}${fmt(x.price, 2)} kr${x.est ? ' (anslået: samme time i dag)' : ''}${x.blocked ? ' · blokeret' : ''}${x.hold ? ' · holder rummene i rød' : ''}${x.free ? ' · kun timens frie del (resten er rød)' : ''}${x.preload ? ` · opvarmning før rød` : ''}`)}"><div class="tb" style="height:${Math.round(100 * (x.heat_kw || 0) / mx)}%${x.preload ? `;background:repeating-linear-gradient(135deg,${PU} 0 4px,${OR} 4px 8px)` : ''}"></div><div class="tt">${hh(new Date(x.t).getHours())}</div></div>`).join('')}</div>`;
+        o += `<div class="h2">${esc(s.name)}: plan</div><div class="tl">${pl.map((x) => `<div class="tc${x.blocked ? ' rd' : ''}"${x.est ? ' style="opacity:.55"' : ''} title="${esc(`${when(x.t)}: ${fmt(x.heat_kw, 2)} ${s.kind === 'hydronic' ? 'kW varme' : 'kW el'} · ${x.est ? '≈ ' : ''}${fmt(x.price, 2)} kr${x.est ? ' (anslået: samme time i dag)' : ''}${x.ude_faktor != null && Math.abs(x.ude_faktor - 1) >= 0.02 ? ` · ude ${fmt(x.t_out, 0)} °C: varme pr. kWh el ×${fmt(x.ude_faktor, 2)}` : ''}${x.blocked ? ' · blokeret' : ''}${x.hold ? ' · holder rummene i rød' : ''}${x.free ? ' · kun timens frie del (resten er rød)' : ''}${x.preload ? ` · opvarmning før rød` : ''}`)}"><div class="tb" style="height:${Math.round(100 * (x.heat_kw || 0) / mx)}%${x.preload ? `;background:repeating-linear-gradient(135deg,${PU} 0 4px,${OR} 4px 8px)` : ''}"></div><div class="tt">${hh(new Date(x.t).getHours())}</div></div>`).join('')}</div>`;
         o += `<div class="sm" style="margin-top:4px"><span class="v" data-e="${esc(s.e('command'))}">Anbefalet: ${cst === 'heat' ? 'on' : cst === 'off' ? 'off' : '–'}${ca.setpoint != null ? ` · setpunkt ${fmt(ca.setpoint)} °C` : ''}</span> · ${esc(ca.reason || '')}<br>${preText(h, s) ? `<b>${esc(preText(h, s))}</b><br>` : ''}${esc(reasonParts(pa.reason)[0] || '')}</div>${whyMore(`plWhy-${s.id}`, pa.reason)}`;
       }
       return o;
@@ -789,6 +794,13 @@
       o += row('COP 7 døgn', V(h, s.e('cop_week'), 2));
       o += row('COP ved 0 °C ude, fremløb 35 °C og 4 kW', V(h, sd, 2));
       o += row('Pr. grad lavere fremløb', A(h, sd, sa.per_k_flow_pct, 1, '% bedre COP'));
+      { // Én varmeenhed (0.71.0): rørfølernes varme ÷ varmemålerens – planens COP er omregnet med det
+        const hu = s.e('heat_unit'), ua = at(h, hu);
+        if (sv(h, hu) !== null) {
+          const tip = `Timernes varme måles med rørfølerne, COP-modellen er lært af varmemåleren. De seneste ${fmt(ua['døgn'], 0)} døgn (${fmt(ua.timer, 0)} timer uden varmt vand): rørfølerne ${fmt(ua['kwh_rør'], 0)} kWh varme mod varmemålerens ${fmt(ua['kwh_måler'], 0)}. Planen ganger COP-modellen med forholdet, så dens el passer med den målte.`;
+          o += row('Rørfølernes varme ÷ varmemålerens', `${M(h, hu, 2)} <span class="mut sm" title="${esc(tip)}">planens COP er omregnet</span>`);
+        }
+      }
       o += row('Ekstra el ved opstart, afrimning og standby (10 dage)', V(h, s.e('cop_loss'), 1, '%'));
       o += row('Afrimninger pr. kompressortime', V(h, s.e('defrost'), 2));
       o += '</div>' + copBars(ya['seneste_14_døgn'] || [], y);
@@ -836,6 +848,14 @@
       }
       o += row('El pr. døgn, 7 døgn', V(h, s.e('el_week'), 1, 'kWh el'));
       if (f.unit_temp) o += row('Luft ind i enheden', M(h, f.unit_temp, 1, '°C'));
+      { // Varme pr. kWh el efter udetemperaturen (0.71.0): planen regner med mere varme pr. kWh el i milde timer
+        const og = s.e('out_gain'), oa = at(h, og);
+        if (sv(h, og) !== null) {
+          const w = num(oa['målingernes_vægt_pct']) ?? 0; const rum = Object.entries(oa.rum || {});
+          const tip = `Planen og rummenes modeller regner med, at en kWh el giver ${fmt(sv(h, og), 1)} % mere varme for hver grad, det er varmere ude (i forhold til ved ${fmt(oa.reference_ude, 1)} °C, hvor strømmen typisk er brugt). Standardtal for luft-luft-varmepumper: ${fmt(oa.standardtal_pct_pr_grad, 1)} %. Husets målinger tæller ${fmt(w, 0)} %${rum.length ? ` (rummenes egne skøn: ${rum.map(([k, v]) => `${k} ${fmt(v.pct_pr_grad, 1)} ± ${fmt(v.usikkerhed, 1)}`).join(', ')})` : ''}.`;
+          o += row('Varme pr. kWh el', `${M(h, og, 1, '%')} mere pr. °C varmere ude <span class="mut sm" title="${esc(tip)}">${w >= 50 ? 'lært af rummene' : 'standardtal'}</span>`);
+        }
+      }
       // rummene står i rum-kortet (samme tal) – ikke gentaget her
       return o + '</div>';
     }
@@ -1903,7 +1923,15 @@
       K += `<div class="b"><div class="pvh">kWh el<span class="mut sm"> · pr. time, 24 t tilbage og planen 12 t frem</span></div>${rows ? svg : '<div class="mut sm">henter …</div>'}`
         + `<div class="sm">${Object.keys(ZN).length ? `<span class="sw" style="background:${GR}"></span>grøn <span class="sw" style="background:${YE}"></span>gul <span class="sw" style="background:${RE}"></span>rød (husets zone)` : `<span class="sw" style="background:${GR}"></span>billig <span class="sw" style="background:${YE}"></span>middel <span class="sw" style="background:${OR}"></span>dyr <span class="sw" style="background:${RE}"></span>rød`} · stiplet = plan</div>`
         + `<div class="sm" style="margin-top:6px">I dag <b>${fmt(today, 1)} kWh el</b> · i går ${M(h, s.e('el_yesterday'), 1, 'kWh el')} · snit 7 døgn ${M(h, s.e('el_week'), 1, 'kWh el')}</div>`
-        + `<div class="dbs">${dbar}</div></div>`;
+        + `<div class="dbs">${dbar}</div>`;
+      { // Planens valg af måde (0.71.0): billigste timer først eller varmen tæt på behovet – begge regnet, den billigste bruges
+        const mt = at(h, s.plan).metode;
+        if (mt && mt.billigst && mt.behov) {
+          const mRow = (n, x, b) => `<tr><td>${b ? '<b>' : ''}${n}${b ? ' ◆</b>' : ''}</td><td class="n">${x.timer} t</td><td class="n">${fmt(x.kwh, 1)} kWh el</td><td class="n"><b>${fmt(x.kr, 1)} kr</b></td></tr>`;
+          K += how(`airWay-${s.id}`, 'Planen: billigste timer eller tæt på behovet?', `Planen regner begge ud for de samme rum og bruger den billigste, der holder dem.<div class="wrap"><table>${mRow('billigste timer først', mt.billigst, mt.valg === 'billigst')}${mRow('varmen tæt på behovet', mt.behov, mt.valg === 'behov')}</table></div>${esc(da((mt.grund || '').replace(/^./, (c) => c.toUpperCase())))}. Varme lagt længe før behovet er delvist væk, når den skal bruges; til gengæld er de billigste timer billigere. Der skiftes kun, når det sparer mindst 0,5 kr og 3 %.`, 'sm');
+        }
+      }
+      K += '</div>';
       // trinene: hvad hvert trin gør og hvad det lærte trin bruger
       const ase = s.e('air_step'); const asa = at(h, ase);
       if (asa.trin_liste) {
