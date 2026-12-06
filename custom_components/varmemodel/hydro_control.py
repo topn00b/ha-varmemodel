@@ -111,6 +111,7 @@ from .const import (
     NODELTA_K,
     NODELTA_MAX_K,
     NODELTA_S,
+    PART_GUARD_K,
     RED_HOLD_HYST,
     RESERVE_LAG_S,
     SOFT_FLOOR,
@@ -242,12 +243,16 @@ class HydroControl:
                 return "lavest"
         return "plan"
 
+    def _flow_max(self, s: SourceState) -> float:
+        """Det højeste fremløbsmål, varmepumpen kan sættes til (dens eget maksimum, aflæst af entiteten)."""
+        st = self.hass.states.get(s.conf.get(CONF_FLOW_TARGET) or "")
+        hi = _num(st.attributes.get("max_temp", st.attributes.get("max"))) if st is not None else None
+        return float(min(FLOW_MAX_C, hi) if hi is not None else FLOW_MAX_C)
+
     def _flow_top(self, s: SourceState, model: SourceModel, target: float) -> float:
         """Det højeste fremløb, det giver mening at planlægge med: det, varmepumpens største effekt giver gennem gulvet –
         aldrig over det, fremløbsmålet kan sættes til (varmepumpens eget maksimum). Lært og aflæst, ingen fast grænse."""
-        st = self.hass.states.get(s.conf.get(CONF_FLOW_TARGET) or "")
-        hi = _num(st.attributes.get("max_temp", st.attributes.get("max"))) if st is not None else None
-        top = min(FLOW_MAX_C, hi) if hi is not None else FLOW_MAX_C
+        top = self._flow_max(s)
         if model.emission_kw_k > 0:
             top = min(top, target + model.p_max / model.emission_kw_k)
         return float(top)
@@ -424,22 +429,32 @@ class HydroControl:
         dom = eid.split(".", 1)[0]
         if dom == "climate" and st.state != "heat" and not pre_start:
             return  # fremløbsmålet virker kun i varme-tilstand (auto følger varmepumpens egen kurve); før en start skrives det dog
-        want = next((x["flow"] for x in hours if x.get("flow") is not None and not x.get("blocked")), None)
+        hx = next((x for x in hours if x.get("flow") is not None and not x.get("blocked")), None)
+        want = hx["flow"] if hx is not None else None
         cmd = self.commands.get(s.sid) or {}
         if cmd.get("flow") is not None:
             want = cmd["flow"]
         if want is None:
             return
+        # Kun en del af gulvet er åbent i timen (0.68.0): planens fremløb er det, den del skal have for at tage varmepumpens
+        # laveste effekt – det gælder frem for søgningens mål, som er lært med hele gulvet
+        part_flow = float(hx["flow"]) if hx is not None and hx.get("åben") else None
         # Fremløbet efter start følger husets prioritet (flow_mode): økonomi og balance søger det laveste fremløb, der holder
         # rummene – så kompressoren ikke går til fuld effekt mod et koldt gulv (bedre COP, færre afrimninger i kulde);
         # komfort skriver planens fremløb direkte
         hs = self.air.setdefault(f"hydro:{s.sid}", {})
         if self.flow_mode(s) == "lavest" and (pre_start or st.state == "heat" or dom != "climate"):
             plan_now = want
+            if part_flow is not None:
+                hs["low_part"] = {"åben": hx["åben"], "flow": part_flow}
+            else:
+                hs.pop("low_part", None)
             want = await self._low_flow(s, hs, hs.get("low_loft") or want, pre_start)
             goal = want
             if hs.get("low_raise") and plan_now is not None:
                 goal = max(want, min(plan_now, hs.get("low_top") or hs.get("low_loft") or plan_now))  # planens forvarmning går forud
+            if part_flow is not None:
+                goal = max(goal, part_flow)
             # Opvarmningen: målet nås i den takt, prioriteten giver – fremløbet følger returen op (økonomi: varmepumpens rolige
             # område; balance: midt imellem; komfort: målet direkte). Dækker trinnets effekt ikke husets behov med god margen,
             # bestemmer rummene (søgningen) selv – så sulter et lavt trin aldrig huset
@@ -462,6 +477,9 @@ class HydroControl:
                 g, why = self._guard_value(s, hs)
             hs["guard"] = None
             cap = max(hs.get("low_loft") or plan_now or want, want)
+            if part_flow is not None:
+                # delvist åbent gulv: planens fremløb er regnet, ikke målt – værnet må følge fremløbet lidt over det
+                cap = max(cap, min(self._flow_max(s), part_flow + PART_GUARD_K))
             if g is not None and min(g, cap) > want:
                 want = min(g, cap)
                 hs["guard"] = {"mål": want, "grund": why}
@@ -472,13 +490,14 @@ class HydroControl:
                     appr["v"] = max(appr["v"], want)
             if appr is not None and appr.get("aktiv"):
                 self._appr_later(s)  # returen stiger, mens gulvet varmes: følg den
-        elif hs.get("low") is not None or hs.get("guard") or hs.get("appr"):
+        elif hs.get("low") is not None or hs.get("guard") or hs.get("appr") or hs.get("low_part"):
             # Planens fremløb gælder (komfort, eller ingen rum at søge efter): søgningens tilstand lægges væk, så et senere
             # skift tilbage begynder forfra ved returen
             if hs.get("low") is not None:
                 hs["low_last"] = hs["low"]
             hs["low"], hs["guard"] = None, None
             hs.pop("appr", None)
+            hs.pop("low_part", None)
         a = st.attributes
         lo, hi = _num(a.get("min_temp", a.get("min"))), _num(a.get("max_temp", a.get("max")))
         # Entitetens trin (fx hele grader – nogle varmepumper runder ellers et halvt fremløbsmål ned); uden trin: hele grader
@@ -1069,7 +1088,10 @@ class HydroControl:
           trin ligger under den – og intet rum er under grænsen og faldende. Ellers kunne den næsten aldrig samles: 23.–30/11
           fulgte målet retur + 3 °C i 60–80 % af de 7–15 varmetimer i døgnet, og alle rum lå sjældent over gulvet på én gang
         - aldrig over loftet (``plan``) og aldrig under gulvenes neutrale retur + løftet (bunden)
-        Kompressorstop efter længere drift (målet er under varmepumpens laveste ydelse) hæver stadig målet – og erfaringen."""
+        Kompressorstop efter længere drift (målet er under varmepumpens laveste ydelse) hæver stadig målet – og erfaringen.
+        Erfaringen gælder hele gulvet (0.68.0): i en time, hvor kun en del af gulvet er åbent (``hs["low_part"]``), står planens
+        fremløb i varmepumpen. Så læres der intet – hverken op (et stop eller et koldt rum siger intet om hele gulvet) eller
+        ned (timerne tæller ikke som holdt)."""
         now = time.time()
         self._neutral_sample(s, hs, now)
         t_out = self._state_num(self._id(CONF_OUTDOOR))
@@ -1157,13 +1179,14 @@ class HydroControl:
         binding = wrote is None or wrote >= min(cur_v, low) - 0.5
         hs["exp_binding"] = binding
         nodelta_step = False
-        if long_ and low < plan:
+        part = bool(hs.get("low_part"))
+        if long_ and low < plan and not part:
             status = "hæver"
             if since >= LOW_URGENT_HOLD:
                 step, why = 1.0, "kompressoren stoppede efter længere drift – målet var under varmepumpens laveste ydelse"
                 e["v"], e["since"], e["held_s"], e["src"] = clamp(max(e["v"], low + 1.0)), round(now), 0.0, "lært"
                 e.pop("trial", None)
-        elif cold and binding:
+        elif cold and binding and not part:
             x = min(cold, key=lambda r: r["margen"])
             status = "hæver"
             if since >= EXP_UP_AFTER_S:
@@ -1193,7 +1216,8 @@ class HydroControl:
             dt_ = min(max(0.0, now - float(hs.get("low_tick") or now)), 900.0)
             # Erfaringen er det øverste i varmepumpen: planens forvarmning eller et værn over den tæller ikke; opvarmningens
             # rolige trin under den gør (0.49.1)
-            own = not hs.get("low_raise") and abs(low - cur["v"]) < 0.5 and (wrote is None or wrote <= cur["v"] + 0.5)
+            own = (not hs.get("low_raise") and not part and abs(low - cur["v"]) < 0.5
+                   and (wrote is None or wrote <= cur["v"] + 0.5))
             settled = now - float(cur.get("since") or now) >= EXP_SETTLE_S
             # Intet rum er under grænsen og faldende (et rum, der ligger under, men ikke falder, viser ikke, at fremløbet er
             # for lavt – det står i rummenes tabel)
@@ -1262,6 +1286,8 @@ class HydroControl:
             who = bind["navn"] if bind else "ukendt"
             if (hs.get("appr") or {}).get("aktiv"):
                 rule = "opvarmning"
+            elif hs.get("low_part"):
+                rule = "delvist åbent gulv"
             elif hs.get("low_raise"):
                 rule = "forvarmning"
             elif stops:
@@ -1355,6 +1381,11 @@ class HydroControl:
         ap = hs.get("appr") if not off else None
         ap_on = bool(ap and ap.get("aktiv") and ap.get("v") is not None)
         goal_full = eff if eff is not None else base
+        # Delvist åbent gulv (0.68.0): planens fremløb for den åbne del står i varmepumpen, og søgningen lærer ikke imens
+        lp = hs.get("low_part") if not off else None
+        part_on = bool(lp and lp.get("flow") is not None and float(lp["flow"]) > float(goal_full) + 0.5)
+        if part_on:
+            goal_full = eff = float(lp["flow"])
         if ap_on:
             eff = min(float(goal_full), float(ap["v"]))
         g = hs.get("guard") if not off else None
@@ -1413,6 +1444,9 @@ class HydroControl:
             text = f"Holder {f(low)} °C. {exp_txt}."
         if k and not off:
             text = f"Forvarmer: {f(goal_full)} °C (søgningens {f(low)} °C + {k:.0f} °C) – ellers holder rummene ikke gennem næste blokering. " + text
+        if part_on:
+            text = (f"Kun {round(100 * float(lp.get('åben') or 0))} % af gulvet er åbent: {f(goal_full)} °C "
+                    f"(søgningens {f(low)} °C gælder hele gulvet og lærer ikke imens). ") + text
         if ap_on and text.startswith("Holder "):
             # opvarmningen holder det skrevne mål lavere: »Holder 35 °C« passer ikke, mens varmepumpen kører 30 (gennemgang 1/12-2026)
             text = "Søgningens mål " + text[len("Holder "):]

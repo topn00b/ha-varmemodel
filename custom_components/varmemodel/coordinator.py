@@ -152,12 +152,13 @@ from .const import (
     SOURCE_HYDRONIC,
     SUBENTRY_ROOM,
     SUBENTRY_SOURCE,
+    THERMO_SWITCH,
     VARSEL_DAYS,
 )
 from .derived import Derived
 from .dhw_control import DhwControl
 from .history import compare as hist_compare, nights as hist_nights, open_shares, steady_flows, typical_flows
-from .house_control import HouseControl
+from .house_control import THERMO_MARGIN_K, HouseControl
 from .house_settings import HouseSettings
 from .hydro_control import HydroControl
 from .inputs import blocked_hours, build_hours, hourly_forecast, hourly_prices, hourly_sun, hourly_wind, quarter_prices
@@ -804,7 +805,11 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
         wind_k, wind_mean = wind_terms(ex, _num(fitd.get("value")))
         # Rummets skævhed (0.61.0): rettes løbende for rum ved den vandbårne kilde (se tjekket i planen)
         b6 = _num(((self.air.get("bias") or {}).get(r["name"] or r["key"]) or {}).get("b")) if s.kind == SOURCE_HYDRONIC else None
+        share = self._room_share(r, s)
+        shuts = bool(r.get("valve") and not r.get("always_open"))  # en rigtig telestat/termostat, der kan lukke kredsen
+        band_top = (t_min + self.setting(CONF_COMFORT_OFFSET)) if s.kind == SOURCE_HYDRONIC and t_min > -50 else None
         return PlanRoom(
+            weight=float(r.get("weight") or 1.0) if share else None,
             name=r["name"] or r["key"], t_now=t_room, t_min=t_min,
             heat_now=float(src.get("now") or 0.0), heat_delayed=float(src.get("delayed") or 0.0),
             run_per_h=float(src.get("run") or 0.0), wind_k=wind_k, wind_mean=wind_mean,
@@ -812,11 +817,25 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
             sun_per_h=sun_k, sun_mean=sun_mean, bias_per_h=(b6 or 0.0) / 6,
             margin=margin, accuracy=acc, neighbours=nbs, held=held, estimated=est is not None,
             t_max=_num(r.get("max")) if r.get("max") is not None else None,
-            # Termostat: målt andel af kildens varme (ventil-data) og lukketemperatur = gulv + bånd (kun vandbårne rum)
-            # Kun rum med en rigtig telestat/termostat kan lukke kredsen; »altid åben« får sin andel hele tiden
-            share=self._room_share(r, s), t_close=(t_min + self.setting(CONF_COMFORT_OFFSET))
-            if s.kind == SOURCE_HYDRONIC and t_min > -50 and self._room_share(r, s) and r.get("valve") and not r.get("always_open") else None,
+            # Kredsene (kun vandbårne rum med målt andel af kildens varme): et rum med en rigtig telestat/termostat lukker
+            # kredsen ved det, termostaten står på, mens der varmes; »altid åben« får sin del hele tiden. Over gulv + bånd er
+            # rummet varmt nok (0.68.0): er kredsen åben, kommer varmen alligevel, men rummet tæller ikke som et, der mangler
+            # den, når planen afgør, om varmepumpen skal køre (prioriteten afgør, hvor meget af varmen der skal mangles)
+            share=share, t_close=self._close_temp(r, s, t_min) if share and shuts and band_top is not None else None,
+            t_full=band_top if share else None,
         )
+
+    def _close_temp(self, r: dict[str, Any], s: SourceState, t_min: float) -> float:
+        """Temperaturen, hvor rummets telestat lukker kredsen, mens varmepumpen varmer. Stiller Varmemodel termostaterne, står
+        de på gulv + bånd + margen (``thermostat_target`` – telestaten er kun sikkerheden); ellers gælder termostatens eget
+        mål. Ukendt: gulv + bånd."""
+        top = t_min + self.setting(CONF_COMFORT_OFFSET)
+        eid = r.get("thermostat")
+        if eid and self.settings.get(f"{s.sid}.{THERMO_SWITCH}"):
+            return top + THERMO_MARGIN_K
+        st = self.hass.states.get(eid) if eid else None
+        sp = _num(st.attributes.get("temperature")) if st is not None else None
+        return sp if sp is not None and sp > t_min else top
 
     def _room_share(self, r: dict[str, Any], s: SourceState) -> float | None:
         """Rummets målte andel af den vandbårne kildes varme (fra ventilernes åbne tid), 0–1; None uden ventil-data."""
@@ -1372,7 +1391,10 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
                 _LOGGER.exception("%s: planen for varmt vand fejlede", s.name)
             # Blokerede timer, hvor der må varmes for at holde rummene på balance og komfort – ikke over prisloftet (0.48.0)
             cap_h = {int(x // 3600 * 3600) for x in self.over_cap_q}
+            # flow_top: varmepumpens eget maksimum – er kun en del af gulvet åbent, kan den køre, så længe den del kan tage
+            # dens laveste effekt ved det fremløb (0.68.0)
             plan_kw = {"past_q": past_q, "boost": boost, "boost_hours": boost_h, "red_allowance": self.setting(CONF_RED_ALLOWANCE),
+                       "flow_top": self._flow_max(s),
                        "hold_hours": [h.ts for h in hh if h.blocked and h.ts not in cap_h],
                        "economy": self.economy_for(s), "comfort": offset, "flow_margin": fm, "red_spans": self.red_spans,
                        "running": running, "priority": self.priority(), "flow_raise_free": raise_free,
@@ -1401,18 +1423,21 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
             except Exception:  # noqa: BLE001 – oversigten må aldrig vælte planen
                 _LOGGER.debug("%s: oversigten mod jævn drift kunne ikke regnes", s.name, exc_info=True)
             if model_e is not None:
-                # De tre trins valg til visning: økonomi regnet med sin egen (rolige) effekt, de to andre med den fulde
-                if prio == "economy":
-                    p.choices = merge_choices(p, await self.hass.async_add_executor_job(_mk(model, "balance")))
-                else:
-                    p.choices = merge_choices(await self.hass.async_add_executor_job(_mk(model_e, "economy")), p)
+                # De tre trins valg til visning: økonomi regnet med sin egen (rolige) effekt, de to andre med den fulde –
+                # hver med sit eget trin (0.68.0: trinene afgør også, hvor meget af varmen der skal gå til rum, som mangler den)
+                alt = {pr: p if pr == prio else await self.hass.async_add_executor_job(_mk(model_e if pr == "economy" else model, pr))
+                       for pr in PRIORITIES}
+                p.choices = merge_choices(alt["economy"], alt["balance"], alt["comfort"])
             if low_cap is not None:
                 k = float(p.flow_raise or 0.0)
                 hs["low_raise"] = k
                 for x in p.hours:
                     if x.get("heat_kw") and x.get("flow") is not None:
                         # varmepumpen kører søgningens mål (+ planens forvarmning) i varmetimerne
-                        x["flow"] = float(round(min(low_cap + k, hs.get("low_top") or hs["low_loft"])))
+                        f_low = float(round(min(low_cap + k, hs.get("low_top") or hs["low_loft"])))
+                        # … men er kun en del af gulvet åbent, tager den del først varmepumpens laveste effekt ved planens
+                        # (højere) fremløb: så gælder det (0.68.0)
+                        x["flow"] = max(f_low, float(math.ceil(x["flow"] - 1e-6))) if x.get("åben") else f_low
                 p.reason += (f" – søger laveste fremløb: planen regner med {low_cap:.0f} °C (loft {hs['low_loft']:.0f} °C)"
                              + (f"; forvarmer +{k:.0f} °C, fordi {low_cap:.0f} °C i flere timer ikke holder rummene" if k else ""))
                 if use is model_e:
@@ -1469,32 +1494,44 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
             t0s = old_fc.get("_t0") or {}
             h6 = [PlanHour(ts=h0 - (6 - k) * 3600, price=0.0, t_out=recent_out.get(h0 - (6 - k) * 3600, t_now if t_now is not None else 0.0))
                   for k in range(6)]
+            # Samme rummodel, men med det kilden faktisk gav: tjekker modellen, også når planen ikke blev fulgt. Naborum regnes
+            # med deres forløb de seneste 6 timer (fra temperaturen dengang til nu), ikke med temperaturen nu i alle seks
+            # timer (0.45.0)
+            six: dict[str, tuple[PlanRoom, list[float], list[float], str]] = {}
+            for r in show:
+                rq, label = measured.get(r.name) or ({}, "")
+                if (len(old_fc.get(r.name) or []) > 5 and not r.held and r.name in t0s and rq
+                        and all(h.ts in rq and h.ts - 6 * 3600 in rq for h in h6)):
+                    nbs6: list[tuple[Any, ...]] = []
+                    for nb in r.neighbours:
+                        t_then = t0s.get(nb[2]) if len(nb) > 2 and nb[2] else None
+                        if t_then is not None:
+                            t_then = float(t_then)
+                            nbs6.append((nb[0], t_then, None, [t_then + (nb[1] - t_then) * (j + 1) / 6 for j in range(6)]))
+                        else:
+                            nbs6.append((nb[0], nb[1]))
+                    six[r.name] = (replace(r, t_now=float(t0s[r.name]), neighbours=nbs6), [rq[h.ts] for h in h6],
+                                   [rq[h.ts - 6 * 3600] for h in h6], label)
+            # Kildens egne rum regnes sammen, så kredsene er med som i planen (0.68.0): står nogle telestater lukket, får de åbne
+            # kredse mere. Regnet rum for rum ville den forskel ende i rummenes skævhed – og blive talt to gange i planen
+            own6 = [x for name, x in six.items() if name in hyd_names]
+            joint = simulate_rooms([x[0] for x in own6], h6, own6[0][1], own6[0][2]) if own6 else {}
+            joint_raw = (simulate_rooms([replace(x[0], bias_per_h=0.0) for x in own6], h6, own6[0][1], own6[0][2])
+                         if any(x[0].bias_per_h for x in own6) else joint)
             for r in show:
                 f = old_fc.get(r.name) or []
                 if len(f) > 5 and not r.held:
                     exp, basis = f[5], "planens varme"
-                    rq, label = measured.get(r.name) or ({}, "")
-                    if r.name in t0s and rq and all(h.ts in rq and h.ts - 6 * 3600 in rq for h in h6):
-                        # Samme rummodel, men med det kilden faktisk gav: tjekker modellen, også når planen ikke blev fulgt.
-                        # Naborum regnes med deres forløb de seneste 6 timer (fra temperaturen dengang til nu), ikke med
-                        # temperaturen nu i alle seks timer (0.45.0)
-                        nbs6: list[tuple[Any, ...]] = []
-                        for nb in r.neighbours:
-                            t_then = t0s.get(nb[2]) if len(nb) > 2 and nb[2] else None
-                            if t_then is not None:
-                                t_then = float(t_then)
-                                nbs6.append((nb[0], t_then, None, [t_then + (nb[1] - t_then) * (j + 1) / 6 for j in range(6)]))
-                            else:
-                                nbs6.append((nb[0], nb[1]))
-                        r6, q6, qp6 = replace(r, t_now=float(t0s[r.name]), neighbours=nbs6), [rq[h.ts] for h in h6], [rq[h.ts - 6 * 3600] for h in h6]
+                    if r.name in joint:
+                        exp, basis = joint[r.name][5], six[r.name][3]
+                        # Skævheden (0.61.0): målt − modellen uden rettelsen, med den varme kilden gav – én gang i timen
+                        bst = self.air.setdefault("bias", {}).setdefault(r.name, {"b": 0.0, "n": 0})
+                        if bst.get("h") != h0:
+                            bst.update(b=bias_step(float(bst.get("b") or 0.0), r.t_now - joint_raw[r.name][5]),
+                                       n=int(bst.get("n") or 0) + 1, h=h0)
+                    elif r.name in six:
+                        r6, q6, qp6, basis = six[r.name]
                         exp = simulate_rooms([r6], h6, q6, qp6)[r.name][5]
-                        basis = label
-                        if r.name in hyd_names:
-                            # Skævheden (0.61.0): målt − modellen uden rettelsen, med den varme kilden gav – én gang i timen
-                            raw = simulate_rooms([replace(r6, bias_per_h=0.0)], h6, q6, qp6)[r.name][5] if r.bias_per_h else exp
-                            bst = self.air.setdefault("bias", {}).setdefault(r.name, {"b": 0.0, "n": 0})
-                            if bst.get("h") != h0:
-                                bst.update(b=bias_step(float(bst.get("b") or 0.0), r.t_now - raw), n=int(bst.get("n") or 0) + 1, h=h0)
                     dev = round(r.t_now - exp, 2)
                     # Afvigelse først ud over 2 × rummets ærlige præcision: margenens loft på 0,6 gælder planen, ikke tjekket
                     hit, lim = max(0.15, r.margin), round(max(0.3, 2 * r.margin, 2 * r.accuracy), 2)

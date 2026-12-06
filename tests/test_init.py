@@ -1384,6 +1384,52 @@ async def test_low_flow_short_run_learns_lift_not_search(ha: HomeAssistant) -> N
 
 
 @pytest.mark.parametrize("expected_lingering_timers", [True])
+async def test_partial_floor_hour_runs_the_plans_flow(ha: HomeAssistant) -> None:
+    """0.68.0: er kun en del af gulvet åbent i timen, står planens fremløb i varmepumpen – den del tager først varmepumpens
+    laveste effekt ved et højere fremløb end søgningens mål, som er lært med hele gulvet. Stopværnet må følge lidt over
+    planens fremløb, og søgningen lærer intet imens: hverken op (et koldt rum) eller ned (timerne tæller ikke som holdt)."""
+    from custom_components.varmemodel.const import EXP_SETTLE_S, EXP_UP_AFTER_S, PART_GUARD_K
+
+    c, s = await _lv_entry(ha)
+    s.conf.update(compressor="binary_sensor.komp", defrost="binary_sensor.afrim", dhw="binary_sensor.vv", flow_temp="sensor.frem")
+    for eid, v in (("binary_sensor.afrim", "off"), ("binary_sensor.vv", "off"), ("sensor.frem", "33.0"), ("binary_sensor.komp", "on")):
+        ha.states.async_set(eid, v)
+    c.flow_mode = lambda _s: "lavest"  # økonomi/balance med rum at søge efter
+    hs = c.air.setdefault(f"hydro:{s.sid}", {})
+    hs.update(low_loft=34.0, comp_on_t=time.time() - 3600)
+    _exp(hs, 32.0)  # erfaringen for hele gulvet ved udetemperaturen
+    rooms = [{"navn": "Gang", "margen": 0.3, "tendens": 0.0, "om_3t": 0.3}]
+    c._low_rooms_sync = lambda _s: [dict(x) for x in rooms]  # noqa: SLF001
+    calls: list = []
+    ha.services.async_register("climate", "set_temperature", lambda call: calls.append(call.data["temperature"]))
+    c.commands[s.sid] = {}
+    part = [{"flow": 36.0, "blocked": False, "heat_kw": 3.2, "åben": 0.56}]
+    await c._flow_apply(s, part, False)  # noqa: SLF001
+    assert calls == [36.0] and hs["low"] == 32.0 and hs["low_part"] == {"åben": 0.56, "flow": 36.0}
+    txt = c.flow_search(s)["tekst"]
+    assert "Kun 56 % af gulvet er åbent: 36 °C" in txt and c.flow_search(s)["mål_nu"] == 36.0
+    # stopværnet: fremløbet løber fra målet – værnet følger op til planens fremløb + PART_GUARD_K, ikke længere
+    ha.states.async_set("climate.vp_flow", "heat", {"temperature": 36, "min_temp": 20, "max_temp": 45})
+    ha.states.async_set("sensor.frem", "42.5")
+    await c._flow_apply(s, part, False)  # noqa: SLF001
+    assert calls[-1] == 36.0 + PART_GUARD_K and hs["guard"]["grund"] == "stopværn"
+    ha.states.async_set("sensor.frem", "36.5")
+    # ingen læring imens: timerne tæller ikke som holdt, og et koldt rum hæver ikke erfaringen for hele gulvet
+    e = hs["exp"]["-5"]
+    e["since"] -= EXP_SETTLE_S + 5
+    hs["low_tick"] = time.time() - 600
+    assert await c._low_flow(s, hs, 34.0) == 32.0 and e["held_s"] == 0  # noqa: SLF001
+    rooms[:] = [{"navn": "Stue", "margen": -0.3, "tendens": -0.05, "om_3t": -0.45}]
+    await c._low_flow(s, hs, 34.0)  # noqa: SLF001 – under grænsen: tiden begynder
+    hs["under_since"]["Stue"] -= EXP_UP_AFTER_S + 5
+    hs["low_t"] -= EXP_UP_AFTER_S
+    assert await c._low_flow(s, hs, 34.0) == 32.0 and e["v"] == 32.0 and hs["low_status"] == "holder"  # noqa: SLF001
+    # hele gulvet åbent igen: søgningens mål gælder, og nu tæller det kolde rum
+    await c._flow_apply(s, [{"flow": 32.0, "blocked": False, "heat_kw": 3.2}], False)  # noqa: SLF001
+    assert "low_part" not in hs and e["v"] == 33.0 and "Kun" not in c.flow_search(s)["tekst"]
+
+
+@pytest.mark.parametrize("expected_lingering_timers", [True])
 async def test_guard_start_lift_and_anti_stop(ha: HomeAssistant) -> None:
     """Varmemodel bestemmer start og stop: opstartsløft (kompressoren står, lige startet, under/efter afrimning), stopværn
     under drift (målet højst 2 °C under fremløbet), intet ved varmt vand; skrives straks efter et skift, aldrig over loftet."""

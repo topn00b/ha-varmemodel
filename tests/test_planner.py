@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from custom_components.varmemodel.planner import (
     NB_MAX_PULL,
+    Loops,
     allowance,
     PlanHour,
     PlanRoom,
@@ -392,13 +395,14 @@ def test_closed_valves_send_heat_to_open_rooms() -> None:
 
 def test_valves_let_plan_reach_weak_room_without_overheating() -> None:
     """Et rum med lille andel løftes ved, at de varme rum lukker deres kredse: kravet nås med næsten samme varme,
-    hvor faste andele ikke kan nå det (de varmer bare de andre rum op)."""
+    hvor faste andele ikke kan nå det (de varmer bare de andre rum op). (0.68.0: det svage rums kreds skal kunne tage
+    varmepumpens laveste effekt alene – 40 % af gulvet kan ved 40 °C, 25 % kunne ikke under 45 °C.)"""
     hs = hours(24, t_out=lambda i: 8.0)
 
     def rooms(valves: bool):
         mk = lambda n, t, hn, sh: PlanRoom(name=n, t_now=t, t_min=20.0, heat_now=hn, heat_delayed=0.0, cool_per_hk=0.003, margin=0.2,
                                            share=sh if valves else None, t_close=20.5 if valves else None)
-        return [mk("Svag", 19.9, 0.015, 0.25), mk("Stærk", 20.8, 0.04, 0.75)]
+        return [mk("Svag", 19.9, 0.02, 0.4), mk("Stærk", 20.8, 0.04, 0.6)]
     with_valves = make_plan(hs, M, rooms(True), 20.0)
     without = make_plan(hs, M, rooms(False), 20.0)
     assert with_valves.deficit < 0.05 < without.deficit
@@ -474,6 +478,32 @@ def test_air_plan_spreads_when_high_steps_are_less_efficient() -> None:
     assert max(x["el_kw"] for x in spread.hours) < max(x["el_kw"] for x in base.hours)
     assert sum(1 for x in spread.hours if x["el_kw"] > 0) > sum(1 for x in base.hours if x["el_kw"] > 0)
     assert spread.el_kwh < base.el_kwh
+
+
+def test_air_plan_only_uses_what_the_learned_step_effect_can_bear() -> None:
+    """0.68.0 (6/12-2026): stigens lærte virkning pr. trin er få målinger, og de støjer – et trin kom ud negativt, et andet
+    med en tyvendedel af nabotrinnets. Planen regnede 0,7 kW el for næsten ingen varme, fyldte alle frie timer og forudsagde
+    alligevel 17 °C. Nu bruges kun det, målingerne kan bære: trin, der siger mere pr. kWh el end et lavere, puljes; virkningen
+    er mindst halvdelen af virkningen midt i området; mere el giver aldrig mindre varme."""
+    from custom_components.varmemodel.planner import eff_heat, make_air_plan
+
+    noisy = [(0.272, -0.16), (0.305, 0.055), (0.333, -0.16), (0.371, 0.3), (0.448, 1.07), (0.454, 0.055)]
+    h = eff_heat(noisy, 0.19, 0.7)
+    ys = [h(0.05 * k) for k in range(1, 21)]
+    assert all(b - a >= 0.5 * 0.05 - 1e-9 for a, b in zip(ys, ys[1:]))  # hver ekstra kWh el giver mindst det halve
+    assert round(h(0.4), 3) == 0.4 and 0.5 * 0.7 <= h(0.7) < 0.7  # de lave trin puljet til ét niveau, toppen højst halveret
+    # målinger, der ikke viser, at de høje trin giver mindre, bruges ikke – og under tre trin er intet lært
+    assert eff_heat([(0.3, 0.2), (0.5, 0.4), (0.8, 0.9)], 0.3, 0.8) is None
+    assert eff_heat([(0.3, 1.0), (0.5, 0.8)], 0.3, 0.8) is None and eff_heat(None, 0.3, 0.8) is None
+    # en ren kurve bruges som før: lave trin giver mere, høje mindre (dog aldrig under det halve)
+    clean = eff_heat([(0.3, 2.0), (0.8, 1.6), (1.5, 0.7)], 0.3, 1.5)
+    assert clean(0.3) > 0.3 and clean(1.5) < 1.5 and clean(1.5) > clean(0.8)
+    # planen med støjen: rummet holder gulvet som uden kurve, for nogenlunde samme el – ikke alle timer på fuld effekt
+    hs = hours(n=24, price=lambda i: 1.0 + 0.02 * i, t_out=lambda i: 4.0, blocked=lambda i: 8 <= i < 12)
+    base = make_air_plan(hs, [_air_room(t_now=20.5, t_min=19.5, cool=0.02)], e_min=0.19, e_max=0.7)
+    p = make_air_plan(hs, [_air_room(t_now=20.5, t_min=19.5, cool=0.02)], e_min=0.19, e_max=0.7, eff_curve=noisy)
+    assert not base.problems and not p.problems and min(p.rooms["Rum A"]) >= 19.5
+    assert p.el_kwh <= base.el_kwh * 1.25 and sum(1 for x in p.hours if x["el_kw"] >= 0.69) < sum(1 for x in p.hours if not x["blocked"])
 
 
 def test_preload_window_shows_red_with_quarters() -> None:
@@ -1050,6 +1080,109 @@ def test_im_cold_overrides_the_closed_floor_rule() -> None:
     p = _closed_floor_case(20.4, boost=1.0, boost_hours=3)
     assert p.hours[0]["heat_kw"] > 0 and not p.hours[0].get("lukket")
     assert _closed_floor_case(20.4).hours[0]["heat_kw"] == 0  # uden »jeg fryser« som før
+
+
+def _open_house_case(stue: float = 20.4, gang: float = 20.5, bad: float = 20.3, **kw):
+    """6/12-2026: telestaterne er taget af de store kredse – Stue, Gang og Bad er altid åbne (56 % af gulvet efter
+    kredsstørrelse, 68 % af varmen i gennemsnit). De tre små rum med telestat står over det, termostaten står på
+    (gulv + bånd + 0,5), så deres kredse er lukket. Seks billige timer, en blokering og derefter dyre timer."""
+    m = SourceModel(heat_loss_w_k=100, gains_w=100, p_max=3.7, p_min=3.15, cop=(5.2, 0.175, -0.09, 0.0), emission_kw_k=0.33,
+                    flow_c0=35.3, flow_slope=-0.12)
+    hs = hours(20, price=lambda i: 2.5 if i < 6 else 4.0, t_out=lambda i: 4.0, blocked=lambda i: 6 <= i < 12)
+    mk = lambda n, t, fl, sh, w, tele: PlanRoom(name=n, t_now=t, t_min=fl, heat_now=0.02, heat_delayed=0.03,  # noqa: E731
+                                                 cool_per_hk=0.006, margin=0.2, share=sh, weight=w,
+                                                 t_close=fl + 1.5 if tele else None, t_full=fl + 1.0)
+    rooms = [mk("Stue", stue, 20.0, 0.44, 2.5, False), mk("Gang", gang, 20.0, 0.13, 0.75, False), mk("Bad", bad, 20.0, 0.11, 0.65, False),
+             mk("Køkken", 22.2, 20.0, 0.14, 1.1, True), mk("Kontor", 21.0, 19.0, 0.13, 1.0, True), mk("Sov", 21.2, 19.0, 0.05, 1.0, True)]
+    return make_plan(hs, m, rooms, 20.7, **{"flow_margin": -1.0, "flow_top": 40.0, **kw})
+
+
+def test_open_part_of_the_floor_heats_in_the_cheap_hours() -> None:
+    """0.68.0 (brugeren 6/12-2026: planen ventede til næste dag kl. 12 og lod stuen gå under gulvet, fordi tre små, varme rum
+    stod lukket): den åbne del af gulvet kan godt tage varmepumpens laveste effekt – med varmere vand. Planen varmer i de
+    billige timer, regner det højere fremløb og den lavere COP med i prisen, og rummene uden telestat holder gulvet."""
+    p = _open_house_case()
+    cheap, late = p.hours[:6], [x for x in p.hours[12:] if x["heat_kw"] > 0]
+    assert all(x["heat_kw"] > 0 and not x.get("lukket") for x in cheap) and p.deficit == 0
+    assert all(x["åben"] == 0.56 for x in cheap) and not any(x.get("åben") for x in late)  # efter blokeringen er hele gulvet åbent
+    # samme effekt gennem 56 % af gulvet: varmere vand og lavere COP end gennem hele gulvet
+    assert cheap[0]["heat_kw"] == late[0]["heat_kw"] and cheap[0]["flow"] > late[0]["flow"] + 3 and cheap[0]["cop"] < late[0]["cop"]
+    assert "56 % af gulvet åbent" in p.reason and "regnet med i prisen" in p.reason
+    assert min(p.rooms["Stue"]) >= 20.0 and min(p.rooms["Bad"]) >= 20.0
+
+
+def test_open_part_waits_when_even_the_top_flow_cannot_carry_the_lowest_power() -> None:
+    """Fysikken er grænsen: kan den åbne del ikke tage varmepumpens laveste effekt ved det højeste fremløb, den kan sættes
+    til, får timen ingen varme (ellers kører den i korte ture) – og planen siger hvorfor."""
+    p = _open_house_case(flow_top=34.0, flow_raise_max=0)
+    assert all(x["heat_kw"] == 0 and x.get("lukket") for x in p.hours[:3])
+    assert "kan ikke tage varmepumpens laveste effekt" in p.reason and "højeste fremløb" in p.reason
+
+
+def test_priority_decides_whether_to_heat_rooms_that_are_warm_enough() -> None:
+    """0.68.0: rum uden telestat får varmen, også når de er varme nok (over gulv + bånd). Prioriteten afgør, hvor meget af
+    varmen der skal gå til rum, som mangler den: økonomi halvdelen, balance en fjerdedel, komfort intet krav. Her er kun
+    badet (17 % af varmen i de åbne kredse) under gulvet, mens stue og gang er varme nok."""
+    eco, bal, com = (_open_house_case(stue=21.3, gang=21.4, bad=19.8, priority=x) for x in ("economy", "balance", "comfort"))
+    for p, need in ((eco, "økonomi kræver 50 %"), (bal, "balance kræver 25 %")):
+        assert p.hours[0]["heat_kw"] == 0 and p.hours[0].get("lukket")
+        assert "rummene er varme nok – kun 17 % af varmen" in p.reason and need in p.reason
+        assert "Bad går under gulvet imens – det accepteres" in p.reason
+        assert any(x["heat_kw"] > 0 for x in p.hours[:6])  # når stuen er nede ved gulv + bånd, varmes der igen
+    assert com.hours[0]["heat_kw"] > 0 and "varme nok" not in com.reason and min(com.rooms["Bad"]) > min(eco.rooms["Bad"]) + 0.3
+    # badet og gangen under (36 % af varmen): nok til balance, ikke til økonomi
+    two = {x: _open_house_case(stue=21.3, gang=20.4, bad=19.8, priority=x).hours[0]["heat_kw"] for x in ("economy", "balance")}
+    assert two["economy"] == 0 and two["balance"] > 0
+
+
+def test_economy_heats_warm_rooms_when_waiting_costs_more() -> None:
+    """0.68.0: at vente på, at varme rum falder ned i båndet, er en økonomiregel. Koster ventetiden mere, end den sparer –
+    de billige timer går, mens rummene er varme nok, og varmen må købes i de dyre timer bagefter – gælder den ikke: der
+    varmes, mens strømmen er billig, og økonomi ender ikke dyrere end komfort for de samme rum."""
+    eco, bal, com = (_open_house_case(stue=21.3, gang=21.4, bad=21.2, priority=x) for x in ("economy", "balance", "comfort"))
+    for p in (eco, bal):
+        assert sum(1 for x in p.hours[:6] if x["heat_kw"] > 0) >= 5 and not p.useful_wait and p.deficit == 0
+        assert "varmer, mens rummene er varme nok" in p.reason and "kr billigere end at vente" in p.reason
+        assert p.cost_kr == com.cost_kr
+    assert "billigere end at vente" not in com.reason
+    # sparer ventetiden penge (kun et lille rum mangler varme, og det koster mere at varme for det), venter økonomi som før
+    cold = {x: _open_house_case(stue=21.3, gang=21.4, bad=19.8, priority=x) for x in ("economy", "comfort")}
+    assert cold["economy"].useful_wait and cold["economy"].cost_kr < cold["comfort"].cost_kr - 5
+
+
+def test_loops_share_the_heat_between_the_open_circuits() -> None:
+    """Kredsene (0.68.0): varmen deles mellem de åbne kredse efter størrelse – samme regnskab som målingen af rummenes
+    andele. Lukker nogle, får de åbne tilsvarende mere, og ingen varme forsvinder. Rummet, der altid er åbent, viser, hvor
+    meget af gulvet der typisk er åbent (det gulv, den lærte afgivelse gælder for)."""
+    mk = lambda n, sh, w, tc: PlanRoom(name=n, t_now=20.0, t_min=20.0, heat_now=0.1, heat_delayed=0.0, cool_per_hk=0.0,  # noqa: E731
+                                       share=sh, weight=w, t_close=tc)
+    rooms = [mk("A", 0.6, 2.0, None), mk("B", 0.25, 1.0, 21.0), mk("C", 0.15, 1.0, 21.0)]  # A altid åben: 0,6 ÷ 0,5 → typisk 5/6 åbent
+    lp = Loops(rooms)
+    assert round(lp.ref, 3) == 0.833
+    part, rel, gain = lp.state({"A": 20.0, "B": 20.0, "C": 20.0})
+    assert (part, rel) == (1.0, 1.0) and round(sum(lp.avg[k] * g for k, g in gain.items()), 9) == 1.0
+    assert round(gain["A"], 3) == 0.833 and round(gain["C"], 3) == 1.667  # C er sjældent åben: får mere end sit snit, når den er
+    part, rel, gain = lp.state({"A": 20.0, "B": 21.0, "C": 21.2})
+    assert (part, round(rel, 2)) == (0.5, 0.6) and list(gain) == ["A"] and round(lp.avg["A"] * gain["A"], 9) == 1.0
+    # uden vægte regnes kredsene lige så store som deres andele – og uden andele får alle deres faste del
+    bare = Loops([replace(r, weight=None) for r in rooms])
+    assert bare.ref == 1.0 and bare.state({"A": 20.0, "B": 21.0, "C": 21.2})[:2] == (0.6, 0.6)
+    assert Loops([replace(r, share=None) for r in rooms]).state({}) == (1.0, 1.0, {})
+    # i forudsigelsen: det altid åbne rum får hele varmen, når de andre står lukket
+    hs = hours(1)
+    both = simulate_rooms([mk("A", 0.5, None, None), mk("B", 0.5, None, 21.0)], hs, [3.0])
+    shut = simulate_rooms([mk("A", 0.5, None, None), replace(mk("B", 0.5, None, 21.0), t_now=21.5)], hs, [3.0])
+    assert (both["A"][0], both["B"][0]) == (20.3, 20.3) and (shut["A"][0], shut["B"][0]) == (20.6, 21.5)
+
+
+def test_choices_come_from_each_priority_s_own_plan() -> None:
+    """0.68.0: de tre trins rækker kommer fra planer regnet med hvert sit trin – komforten har sin egen (den varmer også for
+    et enkelt rum, som de andre accepterer under gulvet)."""
+    eco, bal, com = (_open_house_case(stue=21.3, gang=21.4, bad=19.8, priority=x) for x in ("economy", "balance", "comfort"))
+    rows = merge_choices(eco, bal, com)
+    assert [r["trin"] for r in rows] == ["economy", "balance", "comfort"] and {r["rum"] for r in rows} == {"Bad"}
+    assert rows[2]["kr"] == com.cost_kr > rows[1]["kr"] == bal.cost_kr and rows[2]["under"] < rows[1]["under"]
+    assert merge_choices(eco, bal)[2]["kr"] == bal.cost_kr  # uden egen plan: som før, fra den fulde plan
 
 
 def test_room_bias_is_a_capped_moving_average() -> None:

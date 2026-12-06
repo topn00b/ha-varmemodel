@@ -67,8 +67,16 @@ class PlanRoom:
     held: bool = False  # temperaturen er ikke målt nu: den sidst kendte eller forudsagt (føleren er væk)
     estimated: bool = False  # føleren har været væk i over 30 min.: temperaturen er forudsagt fra sidste måling
     t_max: float | None = None  # loft: planen varmer aldrig så meget, at rummet kommer over (luft-luft)
-    share: float | None = None  # rummets målte andel af kildens varme, når kredsen er åben (0–1); None = altid sin faste andel
-    t_close: float | None = None  # rummets termostat lukker kredsen ved denne temperatur (gulv + bånd); None = altid åben
+    share: float | None = None  # rummets målte andel af kildens varme i gennemsnit over ugen (0–1); None = altid sin faste andel
+    # Rummets telestat lukker kredsen ved denne temperatur, mens der varmes (det, termostaten står på); None = altid åben
+    t_close: float | None = None
+    # Varmt nok (0.68.0): over denne temperatur (gulv + bånd) mangler rummet ikke varme. Er kredsen åben, får det den
+    # alligevel – så tæller den som varme, ingen har brug for (se ``USEFUL_MIN``). None = rummet mangler altid varme, når
+    # kredsen er åben
+    t_full: float | None = None
+    # Kredsens størrelse i forhold til de andre (0.68.0) – samme vægt, som målingen fordeler varmen efter, når kredsene er
+    # åbne. None = ukendt: så regnes kredsen lige så stor som rummets andel
+    weight: float | None = None
     sun_per_h: float = 0.0  # °C pr. time med klar sol (rummets lærte sol-led, 0.41.0); 0 = solen ligger i den gratis varme
     sun_mean: float = 0.0  # kalibreringens gennemsnitlige sol pr. time – bruges, når timen ikke har sol i vejrudsigten
     run_per_h: float = 0.0  # °C pr. time, rummets luft-luft-kilde kører (0.43.0) – ud over virkningen pr. kWh el
@@ -111,6 +119,8 @@ class Plan:
     # Rum, der forudsiges under grænsen (til besked forud): rum, ts (laveste), temp, grænse, under, fra_ts (første time under), blokeret
     problems: list[dict[str, Any]] = field(default_factory=list)
     trimmed_kwh: float = 0.0  # varme skåret fra husets behov, fordi rummene forudsiges at holde uden
+    # Planen venter i mindst én time, fordi for lidt af varmen ville gå til rum, der mangler den (``USEFUL_MIN``, 0.68.0)
+    useful_wait: bool = False
     flow_raise: float = 0.0  # så mange °C er fremløbsgrænsen hævet, fordi rummene ellers forudsiges under grænsen  # første forvarmning: fra/til, blokeringen den dækker og mængden
     # Hvad hvert trin af prioriteten ville vælge (til visning): trin, hævet (°C), kr, kwh, el_kwh og rummet, der afgør det
     # (rum, snit = gennemsnitlig manko, under/temp/ts = det laveste punkt, timer under grænsen) – tom, når alle rum holder,
@@ -122,6 +132,8 @@ STEP = 0.25  # kWh pr. portion
 PRELOAD_MAX = 1.0  # forvarmning: højst så mange °C ekstra krav sidst i en lang blokering
 AIR_STEP = 0.1  # kWh el pr. portion for luft-luft
 FLOW_MIN, FLOW_MAX = 25.0, 45.0  # fremløbsmål, varmepumpen kan sætte
+PART_MIN = 0.05  # mindste åbne del af gulvet, der regnes med (så fremløbet for en næsten lukket fordeler ikke deler med nul)
+LOOP_GAIN_MAX = 5.0  # et rum får højst så mange gange sin gennemsnitlige andel af varmen, når kun få kredse er åbne
 
 
 def _mg(r: PlanRoom, i: int) -> float:
@@ -140,9 +152,12 @@ def _wind_out(h: PlanHour) -> dict[str, float]:
             **({"sun_kw": round(h.sun_kw, 2)} if abs(h.sun_kw) >= 0.005 else {})}
 
 
-def flow_for(m: SourceModel, p: float, target: float) -> float:
-    """Fremløbsmålet for p kW varme: rummål + p ÷ gulvets afgivelse, begrænset og rundet til 0,5 °C."""
-    f = target + (p / m.emission_kw_k if m.emission_kw_k > 0 else 0.0)
+def flow_for(m: SourceModel, p: float, target: float, part: float = 1.0) -> float:
+    """Fremløbsmålet for p kW varme: rummål + p ÷ gulvets afgivelse, begrænset og rundet til 0,5 °C.
+
+    ``part`` (0.68.0): den del af gulvet, der er åben (0–1). En mindre del skal have varmere vand for at tage samme effekt."""
+    em = m.emission_kw_k * min(1.0, max(part, PART_MIN))
+    f = target + (p / em if em > 0 else 0.0)
     return round(2 * max(FLOW_MIN, min(FLOW_MAX, f))) / 2
 
 
@@ -195,6 +210,15 @@ FLOW_BOOST_MAX = 5  # fremløb for lavt: højst så mange °C over grænsen
 PRIORITIES = ("economy", "balance", "comfort")
 PRIORITY_SHARE = {"economy": 0.0, "balance": 0.5, "comfort": 1.0}
 PRIORITY_NAMES = {"economy": "økonomi", "balance": "balance", "comfort": "komfort"}
+# Hvor meget af varmen skal gå til rum, der mangler den (under gulv + bånd), før varmepumpen må køre (0.68.0)? Rum uden
+# telestat får varmen, også når de er varme nok. Økonomi: mindst halvdelen – ellers er det »at køre varmepumpen for et rum,
+# som allerede er over måltemp« (brugeren 2/12-2026), og et enkelt rum under gulvet accepteres. Komfort: intet krav – et koldt
+# rum går forud for, at de andre bliver varmere end nødvendigt. Balance: midt imellem.
+USEFUL_MIN = {name: (1.0 - share) / 2 for name, share in PRIORITY_SHARE.items()}
+# … men kun når det er billigere at vente: reglen er til for økonomiens skyld. Giver planen uden reglen de samme rum for
+# mindst så meget mindre (kr, og andel af planens pris – så en forskel inden for forudsigelsens usikkerhed ikke vælter
+# planen frem og tilbage), bruges den: varmen købes, mens strømmen er billig, og gulvene gemmer den
+WAIT_GAIN_KR, WAIT_GAIN_SHARE = 1.0, 0.10
 TEMP_RES = 0.1  # °C: rumfølernes opløsning – mindre forskelle regnes ikke som en virkning
 # Gulvvarme er langsom (op mod 5–6 timer, før en ændring kan mærkes): reserven venter 6 timer og ændrer højst hver 6. time
 FLOW_LOW_OPEN_S = 6 * 3600
@@ -232,13 +256,13 @@ def frost_factor(m: SourceModel, t_out: float) -> float:
     return pts[-1][1]
 
 
-def _cop(m: SourceModel, t_out: float, p: float, target: float) -> float:
+def _cop(m: SourceModel, t_out: float, p: float, target: float, part: float = 1.0) -> float:
     a, b, c, d = m.cop
-    return max(1.2, a + b * t_out + c * flow_for(m, p, target) + d * p)
+    return max(1.2, a + b * t_out + c * flow_for(m, p, target, part) + d * p)
 
 
-def _el(m: SourceModel, t_out: float, p: float, target: float) -> float:
-    return p / _cop(m, t_out, p, target) if p > 0 else 0.0
+def _el(m: SourceModel, t_out: float, p: float, target: float, part: float = 1.0) -> float:
+    return p / _cop(m, t_out, p, target, part) if p > 0 else 0.0
 
 
 def allowance(economy: float, red_allowance: float, blocked: bool) -> float:
@@ -295,32 +319,68 @@ def bias_step(b: float, dev: float, w: float = BIAS_W, cap: float = BIAS_CAP) ->
     return round((1 - w) * b + w * max(-cap, min(cap, dev)), 3)
 
 
+class Loops:
+    """Gulvkredsene bag en plan (0.68.0): hvilke er åbne, hvor meget af gulvet er det, og hvor meget af varmen får hvert rum.
+
+    Samme regnskab som målingen af rummenes varmeandele: mens varmepumpen kører, deles varmen mellem de åbne kredse efter
+    deres størrelse (``weight``). Et rums ``share`` er dets gennemsnitlige andel over ugen – også de timer, kredsen stod
+    lukket – og det er den, rummodellens »grader pr. kWh« er lært med. Står nogle kredse lukket, får de åbne tilsvarende
+    mere: rummets varme = kildens varme × (rummets del af de åbne kredse ÷ rummets gennemsnitlige andel). Sådan går vandet
+    i virkeligheden til de kredse, der er åbne, og ingen varme forsvinder i regnestykket.
+
+    Et rum med lukketemperatur (``t_close``) er lukket, når det står på eller over den; et rum uden er altid åbent. Uden
+    vægte regnes kredsene lige så store som deres andele. Rum uden andel er ikke med (de får altid deres faste del)."""
+
+    def __init__(self, rooms: list[PlanRoom]) -> None:
+        self.rooms = [r for r in rooms if r.share]
+        tot = sum(r.share or 0.0 for r in self.rooms)
+        by_weight = bool(self.rooms) and all(r.weight and r.weight > 0 for r in self.rooms)
+        size = {r.name: float((r.weight if by_weight else r.share) or 0.0) for r in self.rooms}
+        s_tot = sum(size.values())
+        self.phi = {k: v / s_tot for k, v in size.items()}  # rummets del af hele gulvet
+        self.avg = {r.name: (r.share or 0.0) / tot for r in self.rooms}  # rummets gennemsnitlige andel af varmen
+        # Den del af gulvet, der typisk er åben, mens der varmes – det gulv, den lærte afgivelse (kW pr. °C) gælder for.
+        # Rummet, der oftest er åbent, viser det: dets andel ÷ dets del af gulvet (for et altid åbent rum præcis 1 ÷ den
+        # typiske del). Uden vægte: 1
+        self.ref = 1.0 / max(max((self.avg[k] / self.phi[k] for k in self.phi), default=1.0), 1.0)
+        # Kun når et rum kan lukke eller være varmt nok, er der noget at afgøre
+        self.gated = any(r.t_close is not None or r.t_full is not None for r in self.rooms)
+
+    def state(self, temps: dict[str, float], up: float = 0.0) -> tuple[float, float, dict[str, float]]:
+        """Kredsene, når rummene står på ``temps`` (lukketemperaturen hævet ``up``): (den åbne del af hele gulvet, den åbne
+        del i forhold til det typiske – højst 1, {rum: faktor på kildens varme}). Lukkede rum står ikke i faktorerne."""
+        if not self.rooms:
+            return 1.0, 1.0, {}
+        open_ = [r for r in self.rooms if r.t_close is None or temps[r.name] < r.t_close + up]
+        part = sum(self.phi[r.name] for r in open_)
+        if part <= 0:
+            return 0.0, 0.0, {}
+        return part, min(1.0, part / self.ref), {r.name: min(LOOP_GAIN_MAX, self.phi[r.name] / part / self.avg[r.name])
+                                                  for r in open_}
+
+
 def simulate_rooms(rooms: list[PlanRoom], hours: list[PlanHour], q: list[float], past_q: list[float] | None = None,
                    close_raise: list[float] | None = None) -> dict[str, list[float]]:
     """Forudsagt temperatur ved udgangen af hver time for hvert rum.
 
     Termostater: et rum med målt varmeandel (``share``) og lukketemperatur (``t_close``) får ingen varme, mens det er
-    over lukketemperaturen; dets andel fordeles på de åbne rum i forhold til deres målte andele (højst 3×). Sådan går
-    vandet i virkeligheden til de kredse, der stadig kalder. Rum uden andel får altid deres faste del (som før).
+    over lukketemperaturen; varmen går i de åbne kredse efter deres størrelse (se ``Loops``, 0.68.0 – før fik rum uden
+    telestat altid kun deres faste del, så den lukkede del af varmen forsvandt i regnestykket, og de blev regnet for
+    kolde, når de andre lukkede). Rum uden andel får altid deres faste del.
     ``close_raise``: pr. time så mange °C over lukketemperaturen (»jeg fryser« hæver den med målet, 0.67.0)."""
     past = list(past_q or [0.0] * 6)[-6:]
     past = [0.0] * (6 - len(past)) + past
     temps = {r.name: r.t_now for r in rooms}
     out: dict[str, list[float]] = {r.name: [] for r in rooms}
     given: dict[str, list[float]] = {r.name: [] for r in rooms}  # den varme rummet faktisk fik pr. time (efter ventil)
-    shared = [r for r in rooms if r.share and r.t_close is not None]
-    total = sum(r.share for r in shared)
+    loops = Loops(rooms)
     for i, h in enumerate(hours):
         up = close_raise[i] if close_raise and i < len(close_raise) else 0.0
-        open_share = sum(r.share for r in shared if temps[r.name] < r.t_close + up)
-        scale = min(3.0, total / open_share) if shared and open_share > 0 else 1.0
+        gain = loops.state(temps, up)[2]  # de åbne kredses faktor på kildens varme (lukkede: ingen)
         start = dict(temps)  # alle rums temperatur ved timens begyndelse: naboerne læses herfra, så rækkefølgen er ligegyldig
         for r in rooms:
             t = temps[r.name]
-            if r.share and r.t_close is not None:
-                qe = 0.0 if t >= r.t_close + up else q[i] * scale
-            else:
-                qe = q[i]
+            qe = q[i] * gain.get(r.name, 0.0) if r.share else q[i]
             q_delay = given[r.name][i - 6] if i >= 6 else past[i]
             ck = (r.cool_per_hk + r.wind_k * ((h.wind if h.wind is not None else r.wind_mean) - r.wind_mean)) if r.wind_k else r.cool_per_hk * h.loss
             t = (t + r.heat_now * qe + r.heat_delayed * q_delay + ck * (h.t_out - t) + r.free_per_h
@@ -365,7 +425,7 @@ def make_plan(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom], 
               economy: float = 0.0, flow_raise_max: int = FLOW_BOOST_MAX,
               red_spans: list[tuple[int, int]] | None = None, running: bool | None = None,
               priority: str = "economy", flow_raise_free: int = 0, busy: list[float] | None = None,
-              hold_hours: list[int] | set[int] | None = None) -> Plan:
+              hold_hours: list[int] | set[int] | None = None, flow_top: float | None = None) -> Plan:
     """Planen. Forudsiger modellen, at et rum kommer under planens grænse, fordi fremløbsgrænsen holder varmen nede,
     regnes planen igennem med grænsen hævet 1 °C ad gangen (højst ``flow_raise_max``, som kalderen sætter efter det,
     varmepumpen kan yde) – i god tid, da gulvet er langsomt. ``priority`` (økonomi – balance – komfort) afgør, hvilken
@@ -378,13 +438,43 @@ def make_plan(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom], 
     ``busy``: den del af hver time (0–1), varmekilden bruger på andet end rumvarme – varmt vand. Timen rummer så tilsvarende
     mindre rumvarme (ved samme effekt), men er ellers en almindelig time.
     ``hold_hours`` (0.48.0): de blokerede timer, hvor der må varmes for at holde rummene (ikke over prisloftet). Bruges kun
-    på balance og komfort – samme regel som styringen og luft-luft-planen."""
+    på balance og komfort – samme regel som styringen og luft-luft-planen.
+    ``flow_top`` (0.68.0): det højeste fremløb, varmepumpen kan køre med (det, kalderen også lader planen hæve til). Er kun
+    en del af gulvet åbent, kan varmepumpen køre, så længe den del kan tage dens laveste effekt ved det fremløb.
+
+    Økonomi og balance venter, når for lidt af varmen ville gå til rum, der mangler den (``USEFUL_MIN``) – men kun når det
+    er billigere: planen regnes også uden reglen, og holder den rummene lige så godt for tydeligt færre kroner, bruges den."""
+    need = USEFUL_MIN.get(priority, 0.0)
+    plan = _make_plan(hours, model, rooms, target, max_pause, past_q, label, boost, boost_hours, red_allowance, preload,
+                      flow_margin, comfort, economy, flow_raise_max, red_spans, running, priority, flow_raise_free, busy,
+                      hold_hours, flow_top, need)
+    if need > 0 and plan.useful_wait:
+        # At vente på, at varme rum falder ned i båndet, er en økonomiregel (»af økonomihensyn lukke for varmeproduktionen«).
+        # Koster ventetiden mere, end den sparer – de billige timer går, mens rummene er varme nok, og varmen må købes i
+        # dyrere timer bagefter – gælder den ikke: så varmes der, mens strømmen er billig, og gulvene gemmer varmen
+        free = _make_plan(hours, model, rooms, target, max_pause, past_q, label, boost, boost_hours, red_allowance, preload,
+                          flow_margin, comfort, economy, flow_raise_max, red_spans, running, priority, flow_raise_free, busy,
+                          hold_hours, flow_top, 0.0)
+        gain = plan.cost_kr - free.cost_kr
+        if free.deficit <= plan.deficit + 0.05 and gain >= max(WAIT_GAIN_KR, WAIT_GAIN_SHARE * plan.cost_kr):
+            free.reason += f" – varmer, mens rummene er varme nok: {gain:.1f} kr billigere end at vente"
+            return free
+    return plan
+
+
+def _make_plan(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom], target: float, max_pause: int,
+               past_q: list[float] | None, label: Callable[[int], str] | None, boost: float, boost_hours: int,
+               red_allowance: float, preload: float, flow_margin: float | None, comfort: float, economy: float,
+               flow_raise_max: int, red_spans: list[tuple[int, int]] | None, running: bool | None, priority: str,
+               flow_raise_free: int, busy: list[float] | None, hold_hours: list[int] | set[int] | None,
+               flow_top: float | None, useful_min: float) -> Plan:
+    """Planen med et givet krav til, hvor meget af varmen der skal gå til rum, som mangler den (se ``make_plan``)."""
     args = (hours, model, rooms, target, max_pause, past_q, label, boost, boost_hours, red_allowance, preload, comfort, economy)
     hold = set(hold_hours) if hold_hours and priority in ("balance", "comfort") else None
-    _once = _plan_once
-    if busy and any(busy):
-        def _once(*a: Any, **k: Any) -> Plan:  # noqa: ANN401
-            return _plan_once(*a, busy=busy, **k)
+
+    def _once(*a: Any, **k: Any) -> Plan:  # noqa: ANN401
+        return _plan_once(*a, **({"busy": busy} if busy and any(busy) else {}), flow_top=flow_top,
+                          useful_min=useful_min, prio=PRIORITY_NAMES.get(priority, ""), **k)
     base = _once(*args, flow_margin, red_spans=red_spans, running=running, hold_hours=hold)
     if flow_margin is None or base.deficit <= 0.05 or flow_raise_max <= 0:
         return base
@@ -519,16 +609,21 @@ def compare_even(rows: list[tuple[int, float, float, float]], model: SourceModel
             "jævn_kr": even[1], "pause_el_kwh": off[0], "pause_kr": off[1], "pause": list(pause)}
 
 
-def merge_choices(eco: Plan, full: Plan) -> list[dict[str, Any]]:
+def merge_choices(eco: Plan, full: Plan, comfort: Plan | None = None) -> list[dict[str, Any]]:
     """De tre trins valg, når økonomi regnes med sin egen (lavere) effekt: økonomi-rækken fra ``eco`` (planen med varmepumpens
     rolige effekt som loft), balance og komfort fra ``full`` (planen med den fulde effekt). En plan uden egne valg (alle rum
-    holder, eller en hævning ændrer intet) giver en række af planen selv. Tom, når de to planer er ens og uden valg."""
-    if not eco.choices and not full.choices and abs(eco.cost_kr - full.cost_kr) < 0.05 and abs(eco.deficit - full.deficit) < 0.05:
+    holder, eller en hævning ændrer intet) giver en række af planen selv. Tom, når planerne er ens og uden valg.
+
+    ``comfort`` (0.68.0): komfortens egen plan. Trinene adskiller sig også i, hvor meget af varmen der skal gå til rum, som
+    mangler den (``USEFUL_MIN``) – så hver række kommer fra en plan regnet med sit eget trin."""
+    com = comfort if comfort is not None else full
+    if (not eco.choices and not full.choices and not com.choices
+            and all(abs(eco.cost_kr - x.cost_kr) < 0.05 and abs(eco.deficit - x.deficit) < 0.05 for x in (full, com))):
         return []
     # Samme rum i alle tre rækker, så de kan sammenlignes: det, der afgør valget mellem balance og komfort – ellers økonomis
-    rum = next((c["rum"] for c in (full.choices or eco.choices)), None)
+    rum = next((c["rum"] for c in (full.choices or com.choices or eco.choices)), None)
     if rum is None:
-        worst = max(eco.problems + full.problems, key=lambda y: y["under"], default=None)
+        worst = max(eco.problems + full.problems + (com.problems if com is not full else []), key=lambda y: y["under"], default=None)
         rum = worst["rum"] if worst else None
 
     def row(p: Plan, name: str) -> dict[str, Any]:
@@ -541,7 +636,7 @@ def merge_choices(eco: Plan, full: Plan) -> list[dict[str, Any]]:
                 "under": x["under"] if x else 0.0, "temp": x["temp"] if x else None, "ts": x["ts"] if x else None,
                 "timer": int(x.get("timer", 1)) if x else 0}
 
-    return [row(eco, "economy"), row(full, "balance"), row(full, "comfort")]
+    return [row(eco, "economy"), row(full, "balance"), row(com, "comfort")]
 
 
 def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom], target: float,
@@ -549,7 +644,8 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
               label: Callable[[int], str] | None = None, boost: float = 0.0, boost_hours: int = 0,
               red_allowance: float = 0.0, preload: float = 0.0, comfort: float = 0.0, economy: float = 0.0,
               flow_margin: float | None = None, red_spans: list[tuple[int, int]] | None = None,
-              running: bool | None = None, busy: list[float] | None = None, hold_hours: set[int] | None = None) -> Plan:
+              running: bool | None = None, busy: list[float] | None = None, hold_hours: set[int] | None = None,
+              flow_top: float | None = None, useful_min: float = 0.0, prio: str = "") -> Plan:
     """Planen for de givne timer. ``target`` er den indetemperatur behovet regnes ud fra.
 
     ``boost`` (»jeg fryser«) hæver målet og rummenes min. i de første ``boost_hours`` timer.
@@ -603,30 +699,62 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
         """Delvist frie timer med varme, hvis nabotime ikke (længere) varmer."""
         return [i for i in free if fr[i] < 1.0 and q[i] > 0 and not usable(i)]
 
+    # Kredsene ved timens start (sættes af ``floors``): den åbne del i forhold til det gulv, den lærte afgivelse gælder for
+    # (1 = det typiske gulv eller mere) – og den åbne del af hele gulvet (til teksten)
+    fo = [1.0] * n
+    fp = [1.0] * n
+
     def el(i: int, e: float) -> float:
-        """El (kWh) for ``e`` kWh varme i time i. I en delvist fri time leveres varmen på den frie del – ved højere effekt."""
-        return av[i] * _el(model, hours[i].t_out, e / (av[i] * fg[i]), target) if e > 0 else 0.0
+        """El (kWh) for ``e`` kWh varme i time i. I en delvist fri time leveres varmen på den frie del – ved højere effekt.
+        Er kun en del af gulvet åbent, regnes der med det varmere vand, den del skal have."""
+        return av[i] * _el(model, hours[i].t_out, e / (av[i] * fg[i]), target, fo[i]) if e > 0 else 0.0
 
     # Lavt og jævnt: fremløbet må højst ligge ``flow_margin`` °C over det lærte fremløb ved timens
     # udetemperatur. Det begrænser effekten pr. time, så varmen spredes over flere timer (højere COP, færre afrimninger).
+    em = model.emission_kw_k
+    top = min(FLOW_MAX, flow_top) if flow_top is not None else FLOW_MAX  # det højeste fremløb, varmepumpen kan køre med
+    lim = [top] * n  # timens fremløbsgrænse i almindelig drift
     pcap = [model.p_max] * n
-    if flow_margin is not None and model.emission_kw_k > 0:
+    if flow_margin is not None and em > 0:
         for i, h in enumerate(hours):
-            fmax = model.flow_c0 + model.flow_slope * h.t_out + flow_margin
-            pcap[i] = min(model.p_max, max(model.p_min, (fmax - target) * model.emission_kw_k))
+            lim[i] = model.flow_c0 + model.flow_slope * h.t_out + flow_margin
+            pcap[i] = min(model.p_max, max(model.p_min, (lim[i] - target) * em))
 
     # Gulvene tager kun varme gennem åbne kredse (0.60.0 – brugeren 2/12-2026: »at køre varmepumpen for et rum som allerede er
-    # over måltemp virker som fråds«). Står rummene med telestat ved deres lukketemperatur (gulv + bånd), kan kun de altid
-    # åbne kredse tage varme. Kan de åbne kredse ikke tage varmepumpens laveste effekt, kører den i korte ture med højt
-    # fremløb (2/12: kun badet åbent, 0,2 kW i gulvet, 38–40 °C og ture på 10–20 min). Sådan en time får ingen varme – heller
-    # ikke for et enkelt rum under sit krav (0.61.0, brugeren 2/12: »bedre at acceptere, hvis et enkelt rum er under, og af
-    # økonomihensyn lukke for varmeproduktionen«). Varmen kommer, når flere kredse åbner. Uden målte andele og telestater
-    # gælder det ikke (ingen viden om kredsene).
-    sh = [r for r in rooms if r.share]
-    s_all = sum(r.share or 0.0 for r in sh)
-    s_tele = sum(r.share or 0.0 for r in sh if r.t_close is not None)
-    gated = s_all > 0 and s_tele > 0
+    # over måltemp virker som fråds«). Står rummene med telestat ved deres lukketemperatur (gulv + bånd), kan kun de åbne
+    # kredse tage varme. Det er fysik, ikke en regel (0.68.0 – brugeren 6/12-2026, efter at telestaterne var taget af de
+    # store kredse: planen ventede et døgn og lod et rum gå under gulvet, fordi tre små, varme rum stod lukket):
+    # - Varmepumpen kan ikke gå under sin laveste effekt. En mindre del af gulvet tager den kun med varmere vand:
+    #   fremløb = rum + effekt ÷ (gulvets afgivelse × den åbne del). Det koster COP, og det står i timens pris – så planen
+    #   selv vejer en billig time med en del af gulvet mod en dyr time med hele gulvet.
+    # - Kan den åbne del ikke tage den laveste effekt, selv ved det højeste fremløb, varmepumpen kan køre med, kører den i
+    #   korte ture (2/12: kun badet åbent, 0,2 kW i gulvet, 38–40 °C og ture på 10–20 min). Sådan en time får ingen varme –
+    #   heller ikke for et enkelt rum under sit krav (0.61.0, brugeren 2/12: »bedre at acceptere, hvis et enkelt rum er under,
+    #   og af økonomihensyn lukke for varmeproduktionen«). Varmen kommer, når flere kredse åbner.
+    # Hele gulvet åbent: som altid – den laveste effekt må bruges, også når fremløbsgrænsen giver mindre.
+    # - Rum uden telestat får varmen, også når de er varme nok (over gulv + bånd, ``t_full``). Går for lidt af varmen til rum,
+    #   der mangler den, venter varmepumpen (``useful_min`` – prioriteten afgør hvor lidt): et rum uden telestat, der er varmt
+    #   nok, tæller altså som en lukket kreds, når det afgøres, om der skal varmes – men det får stadig sin del, når der varmes.
+    # Uden målte andele gælder intet af det (ingen viden om kredsene).
+    loops = Loops(rooms)
+    gated = loops.gated
     gate = [True] * n
+    fu = [1.0] * n  # den del af varmen, der går til rum, som mangler den, ved timens start – sættes af ``floors``
+
+    def room_for(i: int) -> float:
+        """Så mange kW kan gulvet få i time i: hele gulvet som før; en del af gulvet det, den del tager ved timens
+        fremløbsgrænse – dog altid varmepumpens laveste effekt (den kan ikke gå lavere; fremløbet bliver så højere)."""
+        if fo[i] >= 1.0 - 1e-9 or em <= 0:
+            return pcap[i]
+        return min(model.p_max, max(model.p_min, fo[i] * (lim[i] - target) * em))
+
+    def can_take(f: float, i: int) -> bool:
+        """Kan den åbne del af gulvet tage varmepumpens laveste effekt ved det højeste fremløb?"""
+        if f >= 1.0 - 1e-9:
+            return True
+        if em <= 0:
+            return f * model.p_max >= model.p_min - 1e-9
+        return f * (max(top, lim[i]) - target) * em >= model.p_min - 1e-9
 
     def starts(sim: dict[str, list[float]], i: int) -> dict[str, float]:
         """Rummenes temperatur ved begyndelsen af time i."""
@@ -636,24 +764,21 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
     # målet, og reglen om for få åbne kredse gælder ikke (før stod varmepumpen stille, selv med »jeg fryser« slået til)
     cr = [boost if i < boost_hours else 0.0 for i in range(n)] if boost > 0 and boost_hours > 0 else None
 
-    def taking(st: dict[str, float], i: int = 0) -> float:
-        """Den del af gulvet, der tager varme (målte andele): de altid åbne kredse og de åbne telestat-kredse, hvis andel
-        løftes som i simuleringen (højst 3×)."""
-        up = cr[i] if cr else 0.0
-        open_t = sum(r.share or 0.0 for r in sh if r.t_close is not None and st[r.name] < r.t_close + up)
-        return min(1.0, (s_all - s_tele + min(s_tele, 3.0 * open_t)) / s_all)
-
     def floors(sim: dict[str, list[float]]) -> list[bool]:
-        """Pr. time: kan gulvene tage varmepumpens laveste effekt ved timens start?"""
+        """Pr. time: kan gulvene tage varmepumpens laveste effekt ved timens start? Sætter også den åbne del (``fo``), som
+        timens rum, fremløb og pris regnes af (se ``Loops``), og hvor meget af varmen der går til rum, som mangler den."""
         if not gated:
             return [True] * n
         out = []
         for i in range(n):
-            if cr and cr[i] > 0:
-                out.append(True)
-                continue
-            st = starts(sim, i)
-            out.append(taking(st, i) * pcap[i] >= model.p_min - 1e-9)
+            st, up = starts(sim, i), (cr[i] if cr else 0.0)
+            fp[i], fo[i], gain = loops.state(st, up)
+            # varmen i de åbne kredse: hvor meget af den går til rum, der mangler den (under gulv + bånd)?
+            use = sum(loops.phi[r.name] for r in loops.rooms
+                      if r.name in gain and (r.t_full is None or st[r.name] < r.t_full + up))
+            fu[i] = use / fp[i] if fp[i] > 0 else 0.0
+            # »jeg fryser« er en manuel tilsidesættelse: dens timer er aldrig lukkede (0.67.0)
+            out.append(bool(cr and cr[i] > 0) or (can_take(fo[i], i) and fu[i] >= useful_min - 1e-9))
         return out
 
     def reaches(r: PlanRoom, sim: dict[str, list[float]], j: int) -> bool:
@@ -662,16 +787,18 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
 
     def drop_closed() -> float:
         """Fjern varmen i timer, hvor gulvene ikke kan tage den – forfra, da en senere time kan åbne, når en tidligere
-        falder væk. Giver den fjernede varme (kWh)."""
+        falder væk – og skær en time ned til det, den åbne del af gulvet kan tage. Giver den fjernede varme (kWh)."""
         gone = 0.0
-        for _ in range(n + 1):
+        for _ in range(2 * n + 2):
             g = floors(simulate_rooms(rooms, hours, q, past_q, cr))
-            i = next((k for k in range(n) if q[k] > 0 and not g[k]), None)
+            i = next((k for k in range(n) if q[k] > 0 and fr[k] > 0
+                      and (not g[k] or q[k] > room_for(k) * av[k] * fg[k] + 1e-9)), None)
             if i is None:
                 gate[:] = g
                 break
-            gone += q[i]
-            q[i] = 0.0
+            left = room_for(i) * av[i] * fg[i] if g[i] else 0.0
+            gone += q[i] - left
+            q[i] = left
             for j in orphans():
                 gone += q[j]
                 q[j] = 0.0
@@ -680,7 +807,7 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
     def add_cost(i: int, amount: float) -> float:
         """Ekstra el-pris (kr) for at lægge ``amount`` kWh mere i time i."""
         p0, p1 = q[i], q[i] + amount
-        if p1 > pcap[i] * av[i] * fg[i] + 1e-9:
+        if p1 > room_for(i) * av[i] * fg[i] + 1e-9:
             return float("inf")
         return hours[i].price * (el(i, p1) - el(i, p0))
 
@@ -756,14 +883,25 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
             return all(t >= limit(r, i) + _mg(r, i) + pre[i] - 1e-6 or t >= b - 1e-6
                        for r in rooms for i, (t, b) in enumerate(zip(sim2[r.name], base[r.name])))
 
+        def after_cut(i: int) -> float:
+            """Timens varme uden sin sidste portion – en time på laveste effekt falder helt væk."""
+            return q[i] - STEP if q[i] - STEP >= model.p_min * av[i] * fg[i] - 1e-9 else 0.0
+
+        def cut_gain(i: int) -> float:
+            """Kr pr. kWh varme, der spares ved at tage timens sidste portion (pris × el for den, inkl. lavere COP ved højere
+            fremløb). Står timen på laveste effekt, falder hele timen væk – så er det timens gennemsnitspris, der spares
+            (0.68.0: før blev den vægtet som en sidste portion, så en billig time på laveste effekt kunne ryge før en dyr)."""
+            lo = after_cut(i)
+            return hours[i].price * (el(i, q[i]) - el(i, lo)) / (q[i] - lo)
+
         sim = simulate_rooms(rooms, hours, q, past_q, cr)
         for _ in range(400):
-            # Dyreste sidste portion først (pris × ekstra el for den, inkl. lavere COP ved højere fremløb)
-            cands = sorted((i for i in free if q[i] > 0), key=lambda i: -hours[i].price * (el(i, q[i]) - el(i, max(q[i] - STEP, 0.0))))
+            # Dyreste varme først
+            cands = sorted((i for i in free if q[i] > 0), key=lambda i: -cut_gain(i))
             cut = False
             for i in cands:
                 old = q[i]
-                q[i] = old - STEP if old - STEP >= model.p_min * av[i] * fg[i] - 1e-9 else 0.0
+                q[i] = after_cut(i)
                 # Falder nabotimen væk, falder den delvist frie time med (den kan ikke stå alene)
                 gone = {j: q[j] for j in orphans()}
                 for j in gone:
@@ -849,9 +987,11 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
         p = round(q[i], 2)  # kWh varme i timen (= kW i en hel time)
         # effekten, mens der varmes (højere i en delvist fri time, en time med varmt vand og i rimvejr)
         pw = p / (av[i] * fg[i]) if p > 0 else 0.0
-        flow = flow_for(model, pw, target) if p > 0 else None
+        # kun en del af gulvet er åbent: det varmere vand, den del skal have, står i timens fremløb og COP (0.68.0)
+        part = fo[i] if gated and fo[i] < 1.0 - 1e-9 else 1.0
+        flow = flow_for(model, pw, target, part) if p > 0 else None
         # COP for den varme, huset får: i rimvejr skal varmepumpen lave mere, end huset får (faktoren)
-        cop = _cop(model, h.t_out, pw, target) * fg[i] if p > 0 else None
+        cop = _cop(model, h.t_out, pw, target, part) * fg[i] if p > 0 else None
         # COP, hvis varmepumpen varmer i timen (0.53.0, til varmeprisen): planens effekt, ellers dens laveste
         cop_ref = cop if cop else _cop(model, h.t_out, model.p_min, target) * fg[i]
         e_el = p / cop if cop else 0.0
@@ -862,6 +1002,7 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
                            **({"dhw": round(1 - av[i] / fr[i], 2)} if fr[i] > 0 and av[i] < fr[i] - 1e-9 else {}),
                            **({"frost": round(fg[i], 3)} if abs(fg[i] - 1) >= 0.005 else {}),
                            **({"hold": True} if i in held else {}),
+                           **({"åben": round(fp[i], 2)} if p > 0 and part < 1.0 else {}),
                            **({"lukket": True} if not shut[i] and fr[i] > 0 and p == 0 else {}), **_wind_out(h)})
         plan.heat_kwh += p
         plan.el_kwh += e_el
@@ -872,18 +1013,33 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
     notes: list[str] = []
     if pre_txt:
         notes.append(pre_txt)
+    clk = lambda ts: lab(ts).split("kl. ")[-1]  # noqa: E731
+    plan.useful_wait = useful_min > 0 and any(not shut[i] and fr[i] > 0 and can_take(fo[i], i) for i in range(n))
     first_shut = next((i for i in range(n) if not shut[i] and fr[i] > 0), None)
     if first_shut is not None:
         last_shut = first_shut
         while last_shut + 1 < n and not shut[last_shut + 1] and fr[last_shut + 1] > 0:
             last_shut += 1
-        clk = lambda ts: lab(ts).split("kl. ")[-1]  # noqa: E731
         # Et rum under gulvet imens accepteres (0.61.0): varmepumpen kører ikke for få åbne kredse
         under = [r.name for r in rooms if any(plan.rooms[r.name][j] < r.t_min - 1e-9 for j in range(first_shut, last_shut + 1))]
-        notes.append(f"venter {lab(hours[first_shut].ts)}–{clk(hours[last_shut].ts + 3600)}: rummene står ved telestaternes "
-                     f"lukketemperatur, og de åbne kredse kan ikke tage varmepumpens laveste effekt ({model.p_min:.2f} kW)"
-                     + (f"; {', '.join(under)} går under gulvet imens – det accepteres, så varmepumpen ikke kører for få kredse"
-                        if under else ""))
+        span = f"venter {lab(hours[first_shut].ts)}–{clk(hours[last_shut].ts + 3600)}: "
+        low = f"; {', '.join(under)} går under gulvet imens – det accepteres" if under else ""
+        if not can_take(fo[first_shut], first_shut):
+            pct = round(100 * max(fp[first_shut:last_shut + 1]))
+            notes.append(span + f"kredsene står ved telestaternes lukketemperatur – de åbne ({pct} % af gulvet) kan ikke tage "
+                         f"varmepumpens laveste effekt ({model.p_min:.2f} kW), heller ikke ved det højeste fremløb" + low)
+        else:
+            need = f"{prio} kræver {round(100 * useful_min)} %" if prio else f"kravet er {round(100 * useful_min)} %"
+            notes.append(span + f"rummene er varme nok – kun {round(100 * fu[first_shut])} % af varmen ville gå til rum, der mangler "
+                         f"den ({need})" + low)
+    # Varme med kun en del af gulvet åbent (0.68.0): sig hvor meget, og hvad det gør ved fremløbet
+    some = [i for i, x in enumerate(plan.hours) if x.get("åben")]
+    if some:
+        a = b = some[0]
+        while b + 1 in some:
+            b += 1
+        notes.append(f"{lab(hours[a].ts)}–{clk(hours[b].ts + 3600)} er {round(100 * min(plan.hours[j]['åben'] for j in range(a, b + 1)))} % "
+                     f"af gulvet åbent: fremløb ca. {max(plan.hours[j]['flow'] for j in range(a, b + 1)):.0f} °C (regnet med i prisen)")
     if closed_kwh >= 0.5:
         notes.append(f"{closed_kwh:.1f} kWh varme ikke lagt i timer, hvor gulvene ikke kan tage den")
     if plan.trimmed_kwh >= 0.5:
@@ -894,6 +1050,63 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
     plan.reason = (f"{on} timer, {plan.heat_kwh} kWh varme for ca. {plan.cost_kr} kr" + "".join(" – " + x for x in notes)
                    + (" – " + "; ".join(plan.warnings) if plan.warnings else ""))
     return plan
+
+
+# Stigens lærte virkning (°C pr. kWh el pr. trin) er få målinger pr. trin, og de støjer: et trin kan komme ud negativt eller
+# med en tyvendedel af nabotrinnets (6/12-2026: planen regnede 0,7 kW el for næsten ingen varme, fyldte alle frie timer og
+# forudsagde alligevel 17 °C – og trak naborummenes forudsigelse i den anden kildes plan med ned). Planen bruger derfor
+# kun det, målingerne kan bære (0.68.0):
+# - et højere trin giver ikke MERE varme pr. kWh el end et lavere – trin, der siger det, lægges sammen med naboerne (snit)
+# - virkningen på et trin er mindst halvdelen og højst det dobbelte af virkningen midt i området
+# - mere el giver aldrig mindre varme: hver ekstra kWh el giver mindst halvdelen af virkningen midt i området
+EFF_REL_MIN, EFF_REL_MAX = 0.5, 2.0
+
+
+def eff_heat(curve: list[tuple[float, float]] | None, e_min: float, e_max: float) -> Callable[[float], float] | None:
+    """El pr. time → varme i rummodellernes enhed (kWh el ved virkningen midt mellem ``e_min`` og ``e_max``) ud fra stigens
+    lærte virkning pr. trin [(kW el, °C pr. kWh el)]. None, når der er under tre trin, eller målingerne ikke viser, at de
+    høje trin giver mindre pr. kWh el end de lave – så regnes el og varme ens."""
+    by_kw: dict[float, list[float]] = {}
+    for k, e in curve or []:
+        if k is not None and e is not None and float(k) > 0:
+            by_kw.setdefault(round(float(k), 3), []).append(float(e))
+    xs = sorted(by_kw)
+    if len(xs) < 3:
+        return None
+    blocks: list[list[float]] = []  # [sum, antal] – nabotrin, hvor det højere siger mere pr. kWh el, puljes
+    for x in xs:
+        blocks.append([sum(by_kw[x]) / len(by_kw[x]), 1.0])
+        while len(blocks) > 1 and blocks[-2][0] / blocks[-2][1] < blocks[-1][0] / blocks[-1][1]:
+            s_, c_ = blocks.pop()
+            blocks[-1][0] += s_
+            blocks[-1][1] += c_
+    es = [b[0] / b[1] for b in blocks for _ in range(round(b[1]))]
+
+    def at(x: float) -> float:  # lineært mellem trinene, fladt udenfor
+        if x <= xs[0]:
+            return es[0]
+        for k in range(1, len(xs)):
+            if x <= xs[k]:
+                return es[k - 1] + (es[k] - es[k - 1]) * (x - xs[k - 1]) / (xs[k] - xs[k - 1])
+        return es[-1]
+
+    ref = at((e_min + e_max) / 2)
+    if ref <= 0 or es[0] <= es[-1] + 1e-9:
+        return None
+    rel = [min(EFF_REL_MAX, max(EFF_REL_MIN, e / ref)) for e in es]
+    heat = [xs[0] * rel[0]]
+    for k in range(1, len(xs)):
+        heat.append(max(xs[k] * rel[k], heat[-1] + EFF_REL_MIN * (xs[k] - xs[k - 1])))
+
+    def heat_of(x: float) -> float:
+        if x <= xs[0]:
+            return x * rel[0]
+        for k in range(1, len(xs)):
+            if x <= xs[k]:
+                return heat[k - 1] + (heat[k] - heat[k - 1]) * (x - xs[k - 1]) / (xs[k] - xs[k - 1])
+        return max(x * rel[-1], heat[-1] + EFF_REL_MIN * (x - xs[-1]))
+
+    return heat_of
 
 
 def make_air_plan(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 0.3, e_max: float = 1.0,
@@ -915,7 +1128,7 @@ def make_air_plan(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 0
     ``eff_curve``: stigens lærte virkning [(kW el, °C pr. kWh el)] pr. trin. Med mindst tre punkter regner planen med, at
     de høje trin giver mindre varme pr. kWh el: rummene får el × virkning (i forhold til virkningen midt i området), og en
     portion lægges i den time, hvor den giver mest varme pr. krone – så spredes varmen over flere timer på lavere trin,
-    når det kan betale sig (lært, ikke en fast regel).
+    når det kan betale sig (lært, ikke en fast regel). Målingerne støjer, så kun det, de kan bære, bruges (``eff_heat``).
 
     Varmen måles ikke, så der er intet husbehov at fordele. Planen varmer kun så meget, at rummene holder
     gulv + komfort + usikkerhed (+ forvarmning i blokerede timer), i de billigste frie timer før behovet
@@ -937,23 +1150,12 @@ def make_air_plan(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 0
     free = [i for i, h in enumerate(hours) if not h.blocked]
     planned = [r for r in rooms if r.t_min > -50]
     capped = [r for r in rooms if r.t_max is not None]
-    pts = sorted((float(k), float(e)) for k, e in (eff_curve or []) if k and e and k > 0 and e > 0)
-    use_eff = len(pts) >= 3
-
-    def eff(x: float) -> float:
-        """Lært virkning (°C pr. kWh el) ved x kW el – lineært mellem trinene, fladt udenfor."""
-        if x <= pts[0][0]:
-            return pts[0][1]
-        for (k0, e0), (k1, e1) in zip(pts, pts[1:]):
-            if x <= k1:
-                return e0 + (e1 - e0) * (x - k0) / (k1 - k0) if k1 > k0 else e1
-        return pts[-1][1]
-
-    e_ref = eff((e_min + e_max) / 2) if use_eff else 1.0
+    heat_of = eff_heat(eff_curve, e_min, e_max)
+    use_eff = heat_of is not None
 
     def qe(x: float) -> float:
         """El omsat til rummenes enhed: el × virkning i forhold til virkningen midt i området."""
-        return x * eff(x) / e_ref if use_eff and x > 0 else x
+        return heat_of(x) if heat_of is not None and x > 0 else x
 
     def sim_q() -> dict[str, list[float]]:
         return simulate_rooms(rooms, hours, [qe(x) for x in q], past_q)

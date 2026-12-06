@@ -196,6 +196,9 @@ START_K_MAX = 10.0  # højst så meget lært startløft over returen
 START_K_DECAY = 0.25  # en start, der kommer igennem opstarten, sænker det lærte løft så meget (prøver lavere igen)
 # Varmemodel bestemmer start og stop – varmepumpens egen termostat skal ikke nå at stoppe kompressoren (start/stop slider)
 ANTI_STOP_GAP = 2.0  # stopværn: mens kompressoren kører, holdes målet højst så meget under fremløbet (stop ved ca. målet + 4 °C)
+# Delvist åbent gulv (0.68.0): planens fremløb for timen er regnet af kredsenes andele, ikke målt – stopværnet må følge
+# fremløbet så meget over det, før varmepumpens egen termostat får lov at stoppe kompressoren
+PART_GUARD_K = 3.0
 DF_VALVE_S = 120  # et stop så kort efter en afrimning er 4-vejsventilens skift – intet rigtigt stop
 RESTART_S = 600  # en genstart så kort efter et stop, der ikke tæller (ventilskift, afrimning, varmt vand), er samme kørsel
 DHW_SHIFT_S = 120  # et stop højst så længe før varmt vand melder tændt er skiftet til varmt vand – intet rigtigt stop
