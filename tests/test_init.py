@@ -4241,8 +4241,8 @@ async def test_thermostat_found_from_the_valve_device(ha: HomeAssistant) -> None
 
 async def test_thermostat_found_from_the_room_sensors_when_the_valve_is_gone(ha: HomeAssistant, monkeypatch) -> None:
     """0.71.1 – et rum, hvor telestaten er taget af (kredsen står altid åben), har stadig sin termostat: den findes via
-    rummets temperaturføler – eller fugtføler – på samme enhed og får sit mål skrevet som de andre, så den viser, om rummet
-    kalder på varme. En varmekildes egen klimaentitet er aldrig et rums termostat, en enhed med flere klimaentiteter giver
+    rummets temperaturføler – eller fugtføler – på samme enhed og får sit mål skrevet, så den viser, om rummet kalder på
+    varme (0.71.2: rummets gulv – den har ingen ventil at holde åben). En varmekildes egen klimaentitet er aldrig et rums termostat, en enhed med flere klimaentiteter giver
     ingen, rum ved en luft-luft-kilde findes ikke via følerne, og en valgt termostat går forud."""
     from homeassistant.helpers import device_registry as dr
 
@@ -4274,6 +4274,7 @@ async def test_thermostat_found_from_the_room_sensors_when_the_valve_is_gone(ha:
         ha.states.async_set(eid, "heat", {"temperature": 18.0, "min_temp": 5.0, "max_temp": 30.0, "target_temp_step": 0.5})
     ha.states.async_set("climate.vp", "heat", {"temperature": 30})
     ha.states.async_set("climate.ll", "heat", {"temperature": 21})
+    ha.states.async_set("binary_sensor.e_ventil", "on", {})
     hyd = {"name": "VP", "source_type": "hydronic", "electricity_energy": "sensor.vp_el", "onoff_target": "climate.vp"}
     air = {"name": "LL", "source_type": "air_air", "electricity_energy": "sensor.ll_el"}
     e = MockConfigEntry(domain=DOMAIN, title="Hus", version=2, data={"name": "Hus", "outdoor_temp": "sensor.ude"},
@@ -4287,7 +4288,7 @@ async def test_thermostat_found_from_the_room_sensors_when_the_valve_is_gone(ha:
              {"name": "Rum C", "temperature": "sensor.rum_c_temp", "always_open": True, "minimum": 20.0},
              {"name": "Rum D", "temperature": "sensor.rum_d_temp", "always_open": True, "minimum": 20.0},
              {"name": "Loft", "temperature": "sensor.loft_temp", "heat_source": sid_a, "minimum": 20.0},
-             {"name": "Rum E", "temperature": "sensor.rum_e_temp", "always_open": True, "thermostat": "climate.e_valgt", "minimum": 20.0},
+             {"name": "Rum E", "temperature": "sensor.rum_e_temp", "valve": "binary_sensor.e_ventil", "thermostat": "climate.e_valgt", "minimum": 20.0},
              {"name": "Uden", "temperature": "sensor.ude", "minimum": 20.0}]  # hverken telestat, altid åben eller kilde: ikke et rum ved gulvvarmen
     for r in rooms:
         ha.config_entries.async_add_subentry(e, ConfigSubentry(data=r, subentry_type="room", title=r["name"], unique_id=None))
@@ -4299,14 +4300,25 @@ async def test_thermostat_found_from_the_room_sensors_when_the_valve_is_gone(ha:
                    "Rum E": "climate.e_valgt", "Uden": None}
     s = c.sources[sid_h]
     assert [r["name"] for r in c.thermostat_rooms(s)] == ["Stue", "Entre", "Rum E"] and not c.thermostat_rooms(c.sources[sid_a])
-    # målet skrives som til de andre: varmepumpen varmer → gulv + bånd + 0,5
+    # målet skrives: et rum med telestat holdes åbent (varmepumpen varmer → gulv + bånd + 0,5); et rum uden (»altid åben«)
+    # står på sit gulv, så termostaten kun kalder på varme, når rummet reelt er under sit mål (0.71.2)
     calls: list = []
     ha.services.async_register("climate", "set_temperature", lambda call: calls.append((call.data["entity_id"], call.data["temperature"])))
     sw = next(x.entity_id for x in ha.states.async_all("switch") if x.entity_id.endswith("_controls_the_thermostats"))
     await ha.services.async_call("switch", "turn_on", {"entity_id": sw}, blocking=True)
     await ha.async_block_till_done(wait_background_tasks=True)
     band = c.setting("comfort_offset")
-    assert sorted(calls) == [("climate.e_valgt", 20.0 + band + 0.5), ("climate.entre", 19.0 + band + 0.5), ("climate.stue", 20.0 + band + 0.5)]
+    assert sorted(calls) == [("climate.e_valgt", 20.0 + band + 0.5), ("climate.entre", 19.0), ("climate.stue", 20.0)]
+    assert [(x["rum"], x.get("åben")) for x in c.thermostat_plan(s)] == [("Stue", True), ("Entre", True), ("Rum E", None)]
+    # varmepumpen slukker: kun rummet med telestat åbnes for cirkulationen (gulv + »åbnes med«) – de altid åbne står stille
+    for eid, v in (("climate.stue", 20.0), ("climate.entre", 19.0), ("climate.e_valgt", 20.0 + band + 0.5)):
+        ha.states.async_set(eid, "heat", {"temperature": v, "min_temp": 5.0, "max_temp": 30.0, "target_temp_step": 0.5})
+    calls.clear()
+    ha.states.async_set("climate.vp", "off", {"temperature": 30})
+    await ha.async_block_till_done()
+    await c._house_tick()
+    await ha.async_block_till_done(wait_background_tasks=True)
+    assert calls == [("climate.e_valgt", 20.0 + c.setting("thermostat_open"))]
 
 
 async def test_reserve_lag_gets_no_extra_command(ha: HomeAssistant) -> None:

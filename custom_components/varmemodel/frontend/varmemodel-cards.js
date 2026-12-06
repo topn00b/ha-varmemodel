@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.71.1';
+  const VERSION = '0.71.2';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -1127,7 +1127,7 @@
         const cs2 = st(h, s2.e('circulation_stopped'));
         if (cs2) { const ca2 = cs2.attributes || {}; o += row('Cirkulation', cs2.state === 'on' ? `stoppet ${when(ca2.stoppet_kl)} – pumpen står` : (ca2.slukket_siden ? `cirkulerer siden ${when(ca2.slukket_siden)}${ca2.fordeler_dt != null ? ` · fordeler ΔT ${fmt(ca2.fordeler_dt, 1)} °C` : ''}` : 'varmepumpen varmer'));
           const th = (ca2.termostater || []).filter((x) => x['mål'] != null);
-          if (th.length) o += row('Termostaterne', th.map((x) => `${esc(x.rum)} ${fmt(x['står'], 1)}${Math.abs((x['står'] ?? -99) - x['mål']) >= 0.25 ? ` → ${fmt(x['mål'], 1)}` : ''} °C`).join(' · ')); }
+          if (th.length) o += row('Termostaterne', th.map((x) => `${esc(x.rum)} ${fmt(x['står'], 1)}${Math.abs((x['står'] ?? -99) - x['mål']) >= 0.25 ? ` → ${fmt(x['mål'], 1)}` : ''} °C${x['åben'] ? ' (altid åben)' : ''}`).join(' · ')); }
       }
       for (const [k, n, u] of [['thermostat_open', 'Termostaterne sættes over gulvet med, når varmepumpen er off', '°C'], ['circulation_stop_dt', 'Cirkulation slut under fordelerens ΔT', '°C'],
         ['circulation_stop_min', 'Cirkulation slut efter lav ΔT i', 'min'], ['circulation_max_h', 'Cirkulation højst', 't'], ['dhw_boost_hours', 'Bad nu gælder højst', 't']]) { const e = vm.e(k); if (e) o += row(n, numSel(h, e, u)); }

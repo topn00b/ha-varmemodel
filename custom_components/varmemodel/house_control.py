@@ -138,12 +138,18 @@ def pump_wanted(comp: str | None, comp_since: float | None, source_on: bool | No
 
 
 def thermostat_target(floor: float, on: bool, heating: bool, band: float, boost: float, open_k: float,
-                      t_min: float, t_max: float, step: float, margin: float = THERMO_MARGIN_K) -> float:
+                      t_min: float, t_max: float, step: float, margin: float = THERMO_MARGIN_K, shuts: bool = True) -> float:
     """Termostatens mål: varmepumpen varmer → gulv + bånd + ``margin`` (+ »jeg fryser«); slukket → gulv + »åbnes med«;
     uden for fyringssæsonen → gulvet. Aldrig under gulvet (0.61.0). Rundet op til termostatens trin og holdt inden for
-    dens grænser (højst 30 °C)."""
+    dens grænser (højst 30 °C).
+
+    ``shuts=False`` (0.71.2): rummets kreds står altid åben, så termostaten styrer ingen ventil – den skal hverken holde
+    kredsen åben, mens der varmes, eller åbne den for cirkulationen bagefter. Den står på rummets gulv (+ »jeg fryser« i
+    fyringssæsonen) og kalder derfor kun på varme, når rummet reelt er under sit mål."""
     if not heating:
         v = floor
+    elif not shuts:
+        v = floor + boost
     elif on:
         v = floor + band + margin + boost
     else:
@@ -250,8 +256,11 @@ class HouseControl:
             at = st.attributes
             t_min, t_max = _num(at.get("min_temp")) or 5.0, _num(at.get("max_temp")) or 35.0
             stp = _num(at.get("target_temp_step")) or 0.5
-            tgt = thermostat_target(floor, bool(on), heating, band, boost, open_k, t_min, t_max, stp)
-            out.append({"rum": r["name"], "e": r["thermostat"], "mål": tgt, "står": _num(at.get("temperature")), "gulv": floor})
+            # »altid åben«: ingen telestat at holde åben – termostaten viser kun, om rummet er under sit mål (0.71.2)
+            shuts = not r.get("always_open")
+            tgt = thermostat_target(floor, bool(on), heating, band, boost, open_k, t_min, t_max, stp, shuts=shuts)
+            out.append({"rum": r["name"], "e": r["thermostat"], "mål": tgt, "står": _num(at.get("temperature")), "gulv": floor,
+                        **({} if shuts else {"åben": True})})
         return out
 
     async def _thermostats_apply(self, s: Any) -> None:

@@ -58,6 +58,13 @@ def test_thermostat_targets() -> None:
     assert thermostat_target(19.3, True, True, **args) == 21.0  # 20,8 rundes op til termostatens trin – aldrig ned
     assert thermostat_target(19.3, False, True, **{**args, "open_k": 0.0}) == 19.5  # aldrig under gulvet
     assert thermostat_target(20.0, True, True, **{**args, "margin": 0.0}) == 21.0
+    # 0.71.2 – kredsen står altid åben (ingen telestat): termostaten viser kun behovet og står på gulvet, uanset om
+    # varmepumpen varmer eller er slukket; »jeg fryser« hæver målet som for de andre rum
+    assert thermostat_target(20.0, True, True, **args, shuts=False) == 20.0
+    assert thermostat_target(20.0, False, True, **args, shuts=False) == 20.0
+    assert thermostat_target(20.0, True, True, **{**args, "boost": 1.0}, shuts=False) == 21.0
+    assert thermostat_target(20.0, True, False, **{**args, "boost": 1.0}, shuts=False) == 20.0  # uden for fyringssæsonen
+    assert thermostat_target(19.3, True, True, **args, shuts=False) == 19.5  # rundet op – aldrig under gulvet
 
 
 def test_pump_wanted_follows_compressor_runon_and_circulation():
