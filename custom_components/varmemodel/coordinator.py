@@ -1266,6 +1266,8 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
                         "minutter": round((now - float(lk[1])) / 60) if lk else None, "forudsagt": t_now,
                         "bruger": "vejrudsigten" if t_now is not None else "5 °C (ingen vejrudsigt)"}
         hours, safety = build_hours(h0, prices, fc, blocks, t_now, PLAN_HORIZON_H)
+        for h in hours:  # timens farve (0.81.0): på økonomi købes varmen i de grønne timer
+            h.zone = self.zone_codes.get(h.ts, "")
         try:
             self._season_update(fc, h0, t_now, now)  # fyringssæsonen af døgnets middel i vejrudsigten (0.47.0)
         except Exception:  # noqa: BLE001

@@ -35,6 +35,9 @@ class PlanHour:
     price: float  # kr pr. kWh el
     t_out: float  # forventet udetemperatur
     blocked: bool = False  # fx rød pris: ingen varme
+    # Timens prisfarve, når den er kendt: 'g' grøn, 'y' gul, 'r' rød (0.81.0). På økonomi er de gule timer de dyre
+    # (brugeren 7/12-2026: »i økonomi er de gule timer de dyre – rød er no-go«): varmen købes i de grønne.
+    zone: str = ""
     # Delvist fri time: kun ``free`` af timen kan bruges – resten er blokerede kvarterer i den ene ende. Den frie del ligger
     # først i timen (fortsætter timen før) eller sidst (``free_end``: fortsætter ind i timen efter) og bruges kun sammen med
     # den nabotime, så varmepumpen aldrig starter for at blive stoppet kort efter.
@@ -352,6 +355,19 @@ def floor_state(q_hist: list[float], floor: tuple[float, float, float], x0: floa
         u = max(v, 0.0) / h
         x = u + (x - u) * k
     return x
+
+
+def cheap_hours(hours: list[PlanHour], free: list[int]) -> set[int]:
+    """De billige af de frie timer på økonomi: de grønne, når timernes farve er kendt (en time uden farve tæller med, når
+    den ikke er dyrere end den dyreste grønne) – ellers periodens billigste tredjedel af de frie timer."""
+    green = [i for i in free if hours[i].zone == "g"]
+    if green:
+        top = max(hours[i].price for i in green)
+        return set(green) | {i for i in free if not hours[i].zone and hours[i].price <= top + 1e-9}
+    if not free:
+        return set()
+    bp = sorted(hours[i].price for i in free)
+    return {i for i in free if hours[i].price <= bp[(len(bp) + 2) // 3 - 1] + 1e-9}
 
 
 def allowance(economy: float, red_allowance: float, blocked: bool) -> float:
@@ -1139,8 +1155,7 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
     power: dict[str, Any] | None = None
     cap = 10.0 + sum(d for d, h in zip(demand, hours) if h.blocked)
     insure = prio == PRIORITY_NAMES["economy"] and not boost > 0
-    by_price = sorted(hours[i].price for i in free)
-    cheap = {i for i in free if hours[i].price <= by_price[(len(by_price) + 2) // 3 - 1] + 1e-9} if insure and free else set(free)
+    cheap = cheap_hours(hours, free) if insure and free else set(free)
     unins: set[str] = set()  # rum, hvis margen ikke blev købt, fordi der ikke var en billig time i tide
     # (0.80.0) Økonomi venter på de billige timer: et rum må i en dyr time gå så langt under gulvet som i en rød time
     # (brugerens eget tal), før der købes varme i en dyr time. Gulvet er stadig kravet – varmen til det købes i de billige
@@ -1903,12 +1918,29 @@ def _air_plan_once(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 
             run_from = i
         after.append(None if h.blocked else run_from)
 
+    # Økonomi (0.81.0, brugeren 7/12-2026: »i økonomi er de gule timer de dyre – rød er no-go« og »det giver da ikke så meget
+    # mening at køre fuld varme på imens at det stadig er relativt dyrt«): varmen købes i de grønne timer (uden farver: periodens
+    # billigste tredjedel af de frie timer). I de øvrige frie timer – de dyre – må rummet gå brugerens almindelige tal for røde timer under gulvet, og
+    # usikkerheden købes ikke dér. Samme regel som den vandbårne plan (0.80.0).
+    _free = [i for i in range(n) if not hours[i].blocked]
+    cheap_h = cheap_hours(hours, _free) if economy > 0 and _free else set(_free)
+
+    def dear(i: int) -> bool:
+        return economy > 0 and not hours[i].blocked and i not in cheap_h
+
+    def under(i: int) -> float:
+        """Så langt rummet må gå under gulvet i timen: røde timer (brugerens tal) og – på økonomi – de dyre."""
+        # i en dyr time: brugerens almindelige tal for røde timer – ikke økonomiens større tal, som kun gælder de røde
+        return red_allowance if dear(i) else allowance(economy, red_allowance, hours[i].blocked)
+
     def need(r: PlanRoom, i: int) -> float:
         # Brugerens valg: i blokerede (røde) timer må rummet gå op til ``red_allowance`` under gulvet for at spare
-        return r.t_min + _mg(r, i) + pre[i] - allowance(economy, red_allowance, hours[i].blocked)
+        # usikkerheden købes ikke i en dyr time – heller ikke for den første billige time lige efter (dens varme ville ligge
+        # i den dyre time før)
+        return r.t_min + (0.0 if dear(i) or (i > 0 and dear(i - 1)) else _mg(r, i)) + pre[i] - under(i)
 
     def floor_at(r: PlanRoom, i: int) -> float:
-        return r.t_min - allowance(economy, red_allowance, hours[i].blocked)
+        return r.t_min - under(i)
 
     def pre_targets(sim: dict[str, list[float]]) -> dict[tuple[str, int], float]:
         """Forvarmning før en blokering (0.49.2 – brugeren 30/11-2026: »inden rød forvarmes til +1 (der er en variabel til
@@ -2109,6 +2141,7 @@ def _air_plan_once(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 
             setpoint = sp if sp is not None else round(2 * (max((need(r, i) for r in planned), default=21.0) + 1.0)) / 2
         plan.hours.append({"ts": h.ts, "heat_kw": e, "el_kw": e, "flow": None, "setpoint": setpoint,
                            "price": round(h.price, 3), "t_out": round(h.t_out, 1), "blocked": h.blocked, "cop": None, **({"est": True} if h.est else {}),
+                           **({"dyr": True} if dear(i) else {}),
                            "cost": round(e * h.price, 2), "preload": round(pq[i], 2), "hold": i in held, **_wind_out(h),
                            **({"ude_faktor": round(fo[i], 2)} if og else {})})
         plan.el_kwh += e
@@ -2132,14 +2165,14 @@ def _hours_dump(hours: list[PlanHour]) -> list[dict[str, Any]]:
              **({"free": h.free, "free_end": h.free_end} if h.free < 1 else {}),
              **({"loss": h.loss} if h.loss != 1 else {}), **({"wind": h.wind} if h.wind is not None else {}),
              **({"sun": h.sun} if h.sun is not None else {}), **({"sun_kw": h.sun_kw} if h.sun_kw else {}),
-             **({"est": True} if h.est else {})} for h in hours]
+             **({"zone": h.zone} if h.zone else {}), **({"est": True} if h.est else {})} for h in hours]
 
 
 def _hours_load(rows: list[dict[str, Any]]) -> list[PlanHour]:
     return [PlanHour(ts=int(x["h"]) * 3600, price=x["price"], t_out=x["t_out"], blocked=bool(x["blocked"]),
                      free=float(x.get("free", 1.0)), free_end=bool(x.get("free_end", False)),
                      loss=float(x.get("loss", 1.0)), wind=x.get("wind"), sun=x.get("sun"),
-                     sun_kw=float(x.get("sun_kw", 0.0))) for x in rows]
+                     sun_kw=float(x.get("sun_kw", 0.0)), zone=str(x.get("zone", ""))) for x in rows]
 
 
 def _rooms_dump(rooms: list[PlanRoom]) -> list[dict[str, Any]]:

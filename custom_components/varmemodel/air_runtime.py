@@ -227,7 +227,9 @@ class AirControl:
         # (0.78.0) et rum, kilden ikke skal varme for (»Varmer for«), betjenes stadig af ventilationen – efter sit rigtige gulv:
         # den flytter kun den varme, der allerede er ved enheden
         floors = self._air_floors(s)
-        rooms = [replace(r, t_min=floors[r.name]) if r.t_min <= -50 and r.name in floors else r for r in show if r.name in names]
+        # (0.81.0: altid efter det rigtige gulv – også i en dyr time på økonomi, hvor planens grænse er lavere)
+        rooms = [replace(r, t_min=floors[r.name]) if r.name in floors and (r.t_min <= -50 or a.get("dyr_dip")) else r
+                 for r in show if r.name in names]
         rooms = [r for r in rooms if r.t_min > -50]
         maks = self.air_setting(s, AIR_VENT_NIGHT if night else AIR_VENT_DAY)
         running = bool(self.air_assist(s))
@@ -2062,8 +2064,15 @@ class AirControl:
         ast["plan_near"] = (p.method or {}).get("valg") == "behov"
         self.air_plan_inputs[s.sid] = (hours, plan_rooms, e_min, e_max, pkw)  # til diagnostikken: planen kan genkøres uden for huset
         p.reason += wind_note(p.hours)
+        ast["dyr_dip"] = 0.0
         if (eco := self.economy_for(s)) > 0:
-            p.reason += f" – økonomi: i røde timer må rummene gå {eco:.1f} °C under gulvet"
+            dip = self.setting(CONF_RED_ALLOWANCE)
+            p.reason += (f" – økonomi: i røde timer må rummene gå {eco:.1f} °C under gulvet, i gule {dip:.1f} °C; varmen købes i de grønne timer")
+            # (0.81.0) I en dyr time går stigen og pausen efter samme grænse som planen – ellers kørte stigen på øverste trin
+            # for et rum lige under gulvet, mens planen ventede på de billige timer
+            ast["dyr_dip"] = dip if p.hours and p.hours[0].get("dyr") else 0.0
+            if ast["dyr_dip"]:
+                show = [replace(r, t_min=round(r.t_min - dip, 2)) if r.t_min > -50 else r for r in show]
         plan = {"kind": "air_air", "hours": p.hours, "rooms": p.rooms, "rooms_planned": [r.name for r in show if r.t_min > -50],
                 "reason": p.reason, "warnings": p.warnings, "problems": p.problems, "el_kwh": p.el_kwh, "heat_kwh": p.heat_kwh, "cost_kr": p.cost_kr,
                 "demand_kwh": None, "target": None, "rooms_skipped": skipped,
