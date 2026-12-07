@@ -129,7 +129,7 @@
         }
       },
       "cop_steady": {
-        "name": "COP reference A0/W35 4 kW (steady state)"
+        "name": "COP reference A0/W35 (steady state)"
       },
       "cop_loss": {
         "name": "Extra electricity from start-up, defrost and standby"

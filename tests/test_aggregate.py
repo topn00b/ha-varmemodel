@@ -62,6 +62,28 @@ def test_heat_by_slot_counts_the_after_run_too() -> None:
     assert heat_by_slot(flow, hot, [], t0, t0 + 600) == {t0: None, t0 + 300: None}
 
 
+def test_meter_heat_by_slot_counts_the_litres_between_telegrams() -> None:
+    """En energimålers varme pr. portion af dens egne tællere (0.76.0): litrene mellem to telegrammer × ΔT × 4,186, fordelt
+    over tiden imellem. En portion er kun kendt, når hele den er dækket; et langt ophold mellem telegrammer er ukendt tid."""
+    from custom_components.varmemodel.aggregate import meter_heat_by_slot
+
+    t0 = 1_700_000_100 // 300 * 300
+    vol = [(t0 + 60 * i, 1000.0 + 16.0 * i) for i in range(11)]  # 16 L i minuttet i 10 minutter
+    dt = [(t0 + 60 * i, 4.0) for i in range(11)]
+    out = meter_heat_by_slot(vol, dt, t0, t0 + 900)
+    per5 = round(80 * 4.186 * 4.0 / 3600, 5)
+    assert out == {t0: per5, t0 + 300: per5, t0 + 600: None}
+    # ΔT stiger undervejs: hvert interval regnes med snittet af de to telegrammer
+    up = meter_heat_by_slot(vol, [(t0 + 60 * i, 4.0 + 0.1 * i) for i in range(11)], t0, t0 + 600)
+    assert abs(up[t0] - 80 * 4.186 * 4.25 / 3600) < 1e-4 and up[t0 + 300] > up[t0]
+    # et ophold på over 15 minutter mellem to telegrammer er ukendt – portionerne i det står uden tal
+    gap = [(t, v) for t, v in vol if t <= t0 + 120] + [(t0 + 1500, 1400.0)]
+    assert meter_heat_by_slot(gap, dt, t0, t0 + 600) == {t0: None, t0 + 300: None}
+    # uden ΔT eller med en tæller, der går baglæns: intet tal
+    assert meter_heat_by_slot(vol, [], t0, t0 + 300) == {t0: None}
+    assert meter_heat_by_slot([(t0, 1000.0), (t0 + 300, 900.0)], dt, t0, t0 + 300) == {t0: None}
+
+
 def test_bridge_holds_the_last_value_through_short_dropouts() -> None:
     """Korte udfald broes (0.75.0): en føler, der melder sig ud i sekunder, koster ikke målingen – den seneste værdi gælder,
     til den næste kommer. Et langt udfald, eller et udfald uden en måling før, står som ukendt."""

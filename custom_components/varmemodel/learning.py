@@ -11,6 +11,7 @@ from functools import partial
 import logging
 from math import cos, radians, sin
 import time
+from collections.abc import Callable
 from typing import Any
 
 from homeassistant.components.recorder import get_instance, history
@@ -64,6 +65,9 @@ from .const import (
     CONF_FLOW,
     CONF_FLOW_RATE,
     CONF_FLOW_TARGET,
+    CONF_LOOP_METER_DT,
+    CONF_LOOP_METER_VOLUME,
+    LOOP_METER_FRESH_S,
     CONF_PIPE_HP_IN,
     CONF_PIPE_HP_OUT,
     HEAT_FLOW_MIN_LPM,
@@ -367,8 +371,11 @@ class Learning:
                     # Timer, hvor Varmemodel selv satte fremløbet, tæller ikke med i husets eget fremløb (planens loft)
                     fits = await self.hass.async_add_executor_job(
                         partial(calibrate, hours, *self.plant(), flow_skip=self._flow_own(s)))
-                    steady, loss, lift, starts = await get_instance(self.hass).async_add_executor_job(self._steady_sync, s)
+                    steady, loss, lift, starts, plan_fit = await get_instance(self.hass).async_add_executor_job(self._steady_sync, s)
                     fits["cop_steady"], fits["cop_loss"] = steady, loss
+                    if plan_fit is not None:
+                        # COP-modellen i planens egen varmeenhed (0.76.0): lært af rørfølernes varme portion for portion
+                        fits["cop_plan"] = plan_fit
                     # Hvad en start koster (0.75.0): de målte starter lægges til de gemte (i hovedtråden), og tallet er
                     # medianen over dem alle
                     s.starts.update(starts)
@@ -417,6 +424,8 @@ class Learning:
             st = fits.get("cop_steady")
             if s.kind == SOURCE_HYDRONIC:
                 hu = self.heat_factor(s, fits.get("heat_unit"))  # timernes varme er rørfølernes: modellen i samme enhed
+                if (pf := fits.get("cop_plan")) is not None and pf.value is not None:
+                    st, hu = pf, 1.0  # … og er modellen lært i den enhed (0.76.0), bruges den, som den er
                 s.daily = {
                     "yesterday": daily_cop(hours, day_of, st, yday, hu),
                     "week": daily_cop(hours, day_of, st, week, hu),
@@ -563,6 +572,10 @@ class Learning:
         prev = s.accepted.get(key)
         if self.mode == MODE_FROZEN and prev:
             return
+        if key in ("cop_steady", "cop_plan") and (fit.extra or {}).get("knots") and not ((prev or {}).get("extra") or {}).get("knots"):
+            # COP-modellen har skiftet form (0.76.0: en kurve over el-effekten i stedet for et led pr. kW varme). Den gamle
+            # models tal kan ikke blandes med den nye – den nye gælder straks, uden ±10 %-grænsen mod den gamle
+            prev = None
         if key in ("cop_loss", "out_gain", "min_power", "start_loss") or (key == "floor" and fit.value is not None):
             # Ekstra el er en måling (målt mod målt), ikke en model: ingen ±10 %-grænse. Det samme gælder varmepumpens laveste
             # stabile effekt (0.73.0): den laveste effekt, den har holdt i hele timer. Gulvets lager (0.70.0) er tre tal, der
@@ -716,14 +729,15 @@ class Learning:
         day = lambda ts: dt_util.as_local(dt_util.utc_from_timestamp(ts)).date().isoformat()  # noqa: E731
         return [v for k, v in s.starts.items() if not hd or (hd.get(day(int(k))) or {}).get("ok", True)]
 
-    def _steady_sync(self, s: SourceState) -> tuple[Fit, Fit, list[list[float]], dict[str, list[float]]]:
-        """5-minutters portioner fra de seneste 14 dage lægges til de gemte; COP regnes på alle. Sidst i svaret: løftet
-        (fremløbsmål − retur) → effekt for de portioner, hvor returen og målet kendes (tom uden returføler eller mål)."""
+    def _steady_sync(self, s: SourceState) -> tuple[Fit, Fit, list[list[float]], dict[str, list[float]], Fit | None]:
+        """5-minutters portioner fra de seneste 14 dage lægges til de gemte; COP regnes på alle. Derefter i svaret: løftet
+        (fremløbsmål − retur) → effekt for de portioner, hvor returen og målet kendes (tom uden returføler eller mål), de
+        målte starter og – for en kilde med rørfølere – COP-modellen i planens egen varmeenhed (0.76.0, ellers None)."""
         heat, el, flow, comp_id = s.eid(CONF_HEAT), s.eid(CONF_ELECTRICITY), s.eid(CONF_FLOW), s.eid(CONF_COMPRESSOR)
         out = self._id(CONF_OUTDOOR)
         if not (heat and el and out and flow and comp_id):
             note = "kræver varme, el, ude, fremløb og kompressor"
-            return Fit(None, 0, note=note), Fit(None, 0, note=note), [], {}
+            return Fit(None, 0, note=note), Fit(None, 0, note=note), [], {}, None
         end = dt_util.utcnow()
         start = end - timedelta(days=BACKFILL_DAYS)
         ret_id = s.eid(CONF_RETURN)
@@ -744,17 +758,54 @@ class Learning:
             return agg.intervals(ch, end.timestamp())
 
         comp, defrost, dhw = ivs(CONF_COMPRESSOR), ivs(CONF_DEFROST), ivs(CONF_DHW)
+
+        def series(eid: str | None, conv: Callable[[float | None], float | None] | None = None) -> list[tuple[float, float | None]]:
+            res = history.get_significant_states(self.hass, start, end, [eid], include_start_time_state=True,
+                                                 significant_changes_only=False, no_attributes=True) if eid else {}
+            pts = [(max(x.last_updated, start).timestamp(), _num(x.state)) for x in res.get(eid, []) if isinstance(x, State)]
+            # korte udfald (følere, der melder sig ud i sekunder) broes, så de ikke koster hele portionen
+            return agg.bridge([(t, conv(v)) for t, v in pts] if conv else pts)
+
+        def unit_of(eid: str | None) -> str:
+            return str(getattr(self.hass.states.get(eid or ""), "attributes", {}).get("unit_of_measurement") or "").strip().lower()
+
+        # Portionens varme i planens enhed (0.76.0): rørfølerne minut for minut, når kilden har dem (også efter stoppet,
+        # hvor pumpen flytter rørenes varme ind – det bruger startens pris). Og kontrolmålingen: en energimåler i
+        # gulvkredsen, regnet af dens egne tællere. Begge er tillæg – mangler de, står portionen med varmemålerens varme alene
+        q5: dict[int, float | None] = {}
+        qr5: dict[int, float | None] = {}
+        pipes = self._pipes(s)
+        try:
+            if pipes:
+                unit = unit_of(s.eid(CONF_FLOW_RATE))
+                q5 = agg.heat_by_slot(series(s.eid(CONF_FLOW_RATE), lambda v: flow_lpm(v, unit)), series(s.eid(CONF_PIPE_HP_OUT)),
+                                      series(s.eid(CONF_PIPE_HP_IN)), start.timestamp(), end.timestamp(), 300,
+                                      WATER_KJ_PER_L_K, HEAT_FLOW_MIN_LPM)
+            if (ve := s.eid(CONF_LOOP_METER_VOLUME)) and (de := s.eid(CONF_LOOP_METER_DT)):
+                litres = 1000.0 if unit_of(ve) in ("m³", "m3") else 1.0
+                qr5 = agg.meter_heat_by_slot(series(ve, lambda v: None if v is None else v * litres), series(de),
+                                             start.timestamp(), end.timestamp(), 300, WATER_KJ_PER_L_K, LOOP_METER_FRESH_S)
+        except Exception:  # noqa: BLE001 – et tillæg; kalibreringen må ikke vælte på det
+            _LOGGER.debug("%s: portionernes varme i planens enhed kunne ikke regnes", s.name, exc_info=True)
         for sl in steady_slots(five, comp, defrost, dhw):
-            s.slots[str(sl.ts)] = [round(sl.q, 4), round(sl.e, 4), round(sl.t_out, 2), round(sl.t_flow, 2), sl.run_min]
+            qp, qr = q5.get(sl.ts), qr5.get(sl.ts)
+            s.slots[str(sl.ts)] = [round(sl.q, 4), round(sl.e, 4), round(sl.t_out, 2), round(sl.t_flow, 2), sl.run_min,
+                                   None if qp is None else round(qp, 4), None if qr is None else round(qr, 4)]
         cutoff = end.timestamp() - COLLECT_KEEP_DAYS * 86400
         s.slots = {k: v for k, v in s.slots.items() if int(k) >= cutoff}
         good = self._good_slots(s)
         steady = fit_cop_steady(good)
+        # Planens COP-model (0.76.0): samme tilpasning, men på portionernes varme i planens enhed – så bruges den, som den
+        # er, uden omregning med ét fælles forhold (forholdet mellem de to målinger er ikke det samme ved alle effekter)
+        in_plan = [replace(x, q=x.qp) for x in good if x.qp is not None and x.qp > 0] if pipes else []
+        plan_fit = fit_cop_steady(in_plan) if pipes else None
         lift: list[list[float]] = []
         try:
-            # Løftet → effekt bruges mod planens varme: i timernes enhed (rørfølernes), ikke varmemålerens
+            # Løftet → effekt bruges mod planens varme: i timernes enhed (rørfølernes), ikke varmemålerens – portionens egen
+            # måling i den enhed, når den findes, ellers varmemålerens omregnet
             hu = self.heat_factor(s, getattr(s, "heat_unit", None))
-            lift = fit_lift([replace(x, q=x.q * hu) for x in good if x.ts in ret5], ret5, self._target_series_sync(s, start, end))
+            lift = fit_lift([replace(x, q=x.qp if x.qp is not None and x.qp > 0 else x.q * hu) for x in good if x.ts in ret5],
+                            ret5, self._target_series_sync(s, start, end))
         except Exception:  # noqa: BLE001 – løftet er et tillæg; kalibreringen må ikke vælte på det
             _LOGGER.debug("%s: løftet kunne ikke læres", s.name, exc_info=True)
         starts: dict[str, list[float]] = {}
@@ -762,25 +813,11 @@ class Learning:
             # Hvad en start koster (0.75.0): opstart og efterløb mod kørslens egen stabile drift. Varmen i planens enhed:
             # rørfølernes minut for minut (også efter stoppet, hvor pumpen flytter rørenes varme ind), ellers varmemålerens
             e5 = {t: r.get("e") for t, r in five.items()}
-            if self._pipes(s):
-                unit = getattr(self.hass.states.get(s.eid(CONF_FLOW_RATE) or ""), "attributes", {}).get("unit_of_measurement")
-
-                def series(eid: str | None, lpm: bool = False) -> list[tuple[float, float | None]]:
-                    res = history.get_significant_states(self.hass, start, end, [eid], include_start_time_state=True,
-                                                         significant_changes_only=False, no_attributes=True) if eid else {}
-                    pts = [(max(x.last_updated, start).timestamp(), _num(x.state)) for x in res.get(eid, []) if isinstance(x, State)]
-                    # korte udfald (følere, der melder sig ud i sekunder) broes, så de ikke koster hele portionen
-                    return agg.bridge([(t, flow_lpm(v, unit)) for t, v in pts] if lpm else pts)
-
-                q5 = agg.heat_by_slot(series(s.eid(CONF_FLOW_RATE), True), series(s.eid(CONF_PIPE_HP_OUT)),
-                                      series(s.eid(CONF_PIPE_HP_IN)), start.timestamp(), end.timestamp(), 300,
-                                      WATER_KJ_PER_L_K, HEAT_FLOW_MIN_LPM)
-            else:
-                q5 = {t: r.get("q") for t, r in five.items()}
-            starts = {str(k): v for k, v in start_runs(q5, e5, comp, defrost, dhw, end.timestamp()).items()}
+            starts = {str(k): v for k, v in start_runs(q5 if pipes else {t: r.get("q") for t, r in five.items()},
+                                                       e5, comp, defrost, dhw, end.timestamp()).items()}
         except Exception:  # noqa: BLE001 – startens pris er et tillæg; kalibreringen må ikke vælte på den
             _LOGGER.debug("%s: startens pris kunne ikke måles", s.name, exc_info=True)
-        return steady, fit_cop_loss(steady, five, comp, defrost, dhw), lift, starts
+        return steady, fit_cop_loss(steady, five, comp, defrost, dhw), lift, starts, plan_fit
 
     def _target_series_sync(self, s: SourceState, start: datetime, end: datetime) -> list[tuple[float, float]]:
         """Fremløbsmålet, som det har stået i varmepumpen: trinserie [(tid, °C)] fra historikken (climate: attributten

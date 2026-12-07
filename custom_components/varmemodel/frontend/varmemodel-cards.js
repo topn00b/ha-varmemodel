@@ -15,11 +15,17 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.75.1';
+  const VERSION = '0.76.0';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
   const fmt = (v, d = 1) => (v === null || v === undefined || !Number.isFinite(+v) ? '–' : (+v).toFixed(d).replace('.', ','));
+  // COP-modellens kurve over el-effekten (0.76.0): ret linje mellem knækkene [{el, d}, …], fladt uden for de yderste
+  const curveAt = (kn, x) => {
+    if (x <= kn[0].el) return kn[0].d;
+    for (let i = 1; i < kn.length; i++) if (x <= kn[i].el) return kn[i - 1].d + (kn[i].d - kn[i - 1].d) * (x - kn[i - 1].el) / ((kn[i].el - kn[i - 1].el) || 1);
+    return kn[kn.length - 1].d;
+  };
   const sgn = (v, d = 1) => (v === null || v === undefined ? '–' : (v > 0 ? '+' : v < 0 ? '−' : '±') + fmt(Math.abs(v), d));
   const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   const st = (h, e) => (e && h.states[e]) || null;
@@ -82,7 +88,7 @@
   // Navnene på de tal, der kan mangle (sensor.*_status → venter)
   const WAIT_NAMES = { wind_effect: 'vind og sol for huset', sun: 'sol i rummene', heat_loss: 'husets varmetab', emission: 'gulvenes afgivelse',
     max_power: 'største effekt', min_power: 'laveste effekt', flow_learned: 'lært fremløb', floor: 'gulvets varmelager', defrost: 'afrimning', cooling: 'husets afkøling',
-    cop_steady: 'COP i stabil drift', cop_loss: 'ekstra el ved start og stop', start_loss: 'ekstra el pr. start', heat_unit: 'rørfølernes varme mod varmemålerens',
+    cop_steady: 'COP i stabil drift', cop_plan: 'COP i stabil drift (planens varmemåling)', cop_loss: 'ekstra el ved start og stop', start_loss: 'ekstra el pr. start', heat_unit: 'rørfølernes varme mod varmemålerens',
     out_gain: 'varme pr. kWh el efter udetemperaturen' };
   const when = (iso) => { const d = new Date(iso); return isNaN(d) ? '–' : `${dayTxt(d)}kl. ${hh(d.getHours())}${d.getMinutes() ? ':' + hh(d.getMinutes()) : ''}`; };
   const whenM = (iso) => { const d = new Date(iso); return isNaN(d) ? '–' : `${dayTxt(d)}kl. ${hh(d.getHours())}:${hh(d.getMinutes())}`; };
@@ -793,13 +799,15 @@
       o += row('COP i går', `${V(h, y, 2)} <span class="mut sm">${fmt(ya.varme_kwh, 0)} kWh varme / ${fmt(ya.el_kwh, 1)} kWh el · ude ${fmt(ya.ude_snit)} °C</span>`);
       o += row('– uden varmt vand / forventet', `${A(h, y, ya.cop_uden_varmt_vand, 2)} / ${A(h, sd, ya.forventet_stabil_cop, 2)} <span class="mut sm">(${sgn(num(ya.forskel_fra_stabil_pct))} %)</span>`);
       o += row('COP 7 døgn', V(h, s.e('cop_week'), 2));
-      o += row('COP ved 0 °C ude, fremløb 35 °C og 4 kW', V(h, sd, 2));
-      o += row('Pr. grad lavere fremløb', A(h, sd, sa.per_k_flow_pct, 1, '% bedre COP'));
+      // COP-modellen i planens egen varmeenhed (0.76.0), når kilden har rørfølere – ellers varmemålerens
+      const pm = sa.planens_model || sa;
+      o += row('COP ved 0 °C ude og fremløb 35 °C', sa.planens_model ? A(h, sd, pm.value, 2) : V(h, sd, 2));
+      o += row('Pr. grad lavere fremløb', A(h, sd, pm.per_k_flow_pct, 1, '% bedre COP'));
       { // Én varmeenhed (0.71.0): rørfølernes varme ÷ varmemålerens – planens COP er omregnet med det
         const hu = s.e('heat_unit'), ua = at(h, hu);
         if (sv(h, hu) !== null) {
           const tip = `Timernes varme måles med rørfølerne, COP-modellen er lært af varmemåleren. De seneste ${fmt(ua['døgn'], 0)} døgn (${fmt(ua.timer, 0)} timer uden varmt vand): rørfølerne ${fmt(ua['kwh_rør'], 0)} kWh varme mod varmemålerens ${fmt(ua['kwh_måler'], 0)}. Planen ganger COP-modellen med forholdet, så dens el passer med den målte.`;
-          o += row('Rørfølernes varme ÷ varmemålerens', `${M(h, hu, 2)} <span class="mut sm" title="${esc(tip)}">planens COP er omregnet</span>`);
+          o += row('Rørfølernes varme ÷ varmemålerens', `${M(h, hu, 2)} <span class="mut sm" title="${esc(sa.planens_model ? 'Timernes varme måles med rørfølerne, og planens COP-model er lært af rørfølernes varme portion for portion – forholdet bruges kun til tal, der er lært af varmemåleren.' : tip)}">${sa.planens_model ? 'planens COP er lært af rørfølerne' : 'planens COP er omregnet'}</span>`);
         }
       }
       o += row('Ekstra el ved opstart, afrimning og standby (10 dage)', V(h, s.e('cop_loss'), 1, '%'));
@@ -811,7 +819,7 @@
         }
       }
       o += row('Afrimninger pr. kompressortime', V(h, s.e('defrost'), 2));
-      o += '</div>' + copBars(ya['seneste_14_døgn'] || [], y);
+      o += '</div>' + this.copPower(h, sd, pm) + copBars(ya['seneste_14_døgn'] || [], y);
       o += '<div class="h2">Bygning</div><div class="grid">';
       o += row('Varmetab', `${V(h, hl, 1, 'W/K')} <span class="mut sm">målt ved ${fmt(ha.ude_fra)} til ${fmt(ha.ude_til)} °C ude</span>`);
       // Det faste led i varmebehovet: positivt = tilskud (sol, mennesker, apparater); negativt = varme, der går andre steder hen
@@ -838,6 +846,21 @@
       const fl = s.e('floor'), fa = at(h, fl);
       if (st(h, fl)) o += row('Gulvets varmelager', num(fa.c) ? `${A(h, fl, fa.c, 1, 'kWh/K')} <span class="mut sm" title="Fremløb = rum + gulvets temperatur over rummet + ${fmt(fa.kp, 1)} °C pr. kW. Lært af ${fmt(fa['målinger'], 0)} fulde driftstimer; typisk fejl ${fmt(fa.typisk_fejl, 1)} °C mod ${fmt(fa.rmse_steady, 1)} °C, når fremløbet regnes af effekten alene.">afgiver ${fmt(fa.h, 2)} kW/K · ${fmt(fa.kp, 1)} °C pr. kW</span>`
         : `<span class="mut sm">${num(st(h, fl).state) === 0 ? 'ikke set i målingerne' : 'ikke lært endnu'}</span>`);
+      return o + '</div>';
+    }
+    // COP efter effekt (0.76.0): husets egen kurve over el-effekten – hvert trin, som varmepumpen har kørt det
+    copPower(h, sd, pm) {
+      const kn = pm.knots || [];
+      if (kn.length < 2) return '';
+      const best = Math.max(...kn.map((k) => num(k.cop) ?? 0));
+      const tip = 'COP i stabil drift ved hvert effekttrin, som varmepumpen har kørt det – med trinnets eget fremløb, regnet til samme udetemperatur. ± er usikkerheden, regnet pr. kørsel. ★ er det bedste trin. »måler« er gulvkredsens energimåler mod planens varmemåling ved samme trin (i forhold til forholdet i alt) – står der intet, har måleren ikke målt ved den effekt endnu. Planen bruger kurven, når den vælger effekt.';
+      let o = `<div class="h2" title="${esc(tip)}">COP efter effekt <span class="mut sm">målt · ved ${fmt(pm.ude_ref, 0)} °C ude</span></div><div class="grid">`;
+      for (const k of kn) {
+        const kn1 = Math.round(num(k.kontrol_kørsler) ?? 0);
+        const kt = k.kontrol != null ? ` · måler ${sgn((k.kontrol - 1) * 100, 0)} % (${kn1} ${kn1 === 1 ? 'kørsel' : 'kørsler'})` : (pm.kontrol ? ' · måler: ikke målt her' : '');
+        o += `<div>${fmt(k.kw, 1)} kW varme <span class="mut sm">${fmt(k.el, 2)} kW el · fremløb ${fmt(k['fremløb'], 0)} °C</span></div>`
+          + `<div class="n">${A(h, sd, k.cop, 2)}${num(k.cop) === best ? ' ★' : ''} <span class="mut sm">± ${fmt(k.se, 2)} · ${fmt(k['kørsler'], 0)} kørsler${kt}</span></div>`;
+      }
       return o + '</div>';
     }
     air(h, vm, s) {
@@ -1294,7 +1317,9 @@
       const steady = compOn && onMin >= 10 && !defr && !dhw && hpk !== null && ep !== null && ep > 0.15;
       const live = steady ? hpk / ep : null;
       const sa = at(h, main.e('cop_steady')); const tout = sv(h, D.outdoor);
-      const exp = steady && num(sa.a) !== null && tout !== null && flow !== null ? sa.a + sa.b * tout + sa.c * flow + sa.d * hpk : null;
+      // modellens COP lige nu: effektens virkning er kurven over el-effekten (0.76.0) – en ældre model har et led pr. kW varme
+      const exp = steady && num(sa.a) !== null && tout !== null && flow !== null
+        ? sa.a + sa.b * tout + sa.c * flow + ((sa.knots || []).length ? curveAt(sa.knots, ep) : (num(sa.d) || 0) * hpk) : null;
       this._low = this._low || {};
       if (live !== null && exp !== null && live < exp - 0.5) this._low[main.name] = this._low[main.name] || Date.now(); else delete this._low[main.name];
       const lowMin = this._low[main.name] ? (Date.now() - this._low[main.name]) / 60e3 : 0;

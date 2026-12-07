@@ -129,7 +129,7 @@
         }
       },
       "cop_steady": {
-        "name": "COP-reference A0/W35 4 kW (stabil drift)"
+        "name": "COP-reference A0/W35 (stabil drift)"
       },
       "cop_loss": {
         "name": "Ekstra el ved opstart, afrimning og standby"

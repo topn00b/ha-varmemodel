@@ -24,7 +24,7 @@ from homeassistant.util import dt as dt_util
 
 from . import aggregate as agg
 from .air_runtime import AirControl
-from .calibration import plan_cop, wind_terms
+from .calibration import plan_cop, plan_curve, wind_terms
 from .common import (
     EST_MARGIN_MAX,
     HOLD_S,
@@ -1311,19 +1311,21 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
                 x = (a.get(key) or {}).get("value")
                 return float(x) if x is not None else default
 
-            st_extra = (a.get("cop_steady") or {}).get("extra") or {}
+            # Én varmeenhed (0.71.0): planens varme er timernes (rørfølernes, når kilden har dem). Er COP-modellen lært i den
+            # enhed (0.76.0, ``cop_plan``), bruges den, som den er; ellers er den lært af varmemålerens varme og omregnes med
+            # forholdet mellem de to, så planens el står i den målte enhed
+            in_plan = (a.get("cop_plan") or {}).get("value") is not None and bool(((a.get("cop_plan") or {}).get("extra") or {}).get("knots"))
+            st_extra = (a.get("cop_plan" if in_plan else "cop_steady") or {}).get("extra") or {}
             # Planen regner med stabil COP; det målte tab ved opstart og afrimning (%, kun et tab – aldrig en gevinst) trækkes fra
             lf = 1 - min(max(v("cop_loss", 0.0), 0.0), 30.0) / 100
-            # Én varmeenhed (0.71.0): COP-modellen er lært af varmemålerens varme, planens varme er timernes (rørfølernes,
-            # når kilden har dem) – forholdet mellem de to omregner modellen, så planens el står i den målte enhed
-            hu = self.heat_factor(s)
+            hu = 1.0 if in_plan else self.heat_factor(s)
             model = SourceModel(
                 heat_loss_w_k=v("heat_loss", 90.0),
                 # Varmecentralens tab til jorden lægges til husets behov som negativ gratis varme
                 gains_w=float(((a.get("heat_loss") or {}).get("extra") or {}).get("gains_w") or 0.0) - self._plant_loss_w(),
                 p_max=v("max_power", 6.0), p_min=min(v("min_power", 2.0), v("max_power", 6.0) * 0.8),
-                # COP efter ude, fremløb og effekt, som huset har målt den (0.73.0: også effektleddet – se ``plan_cop``)
-                cop=plan_cop(st_extra, lf, hu),
+                # COP efter ude, fremløb og effekt, som huset har målt den – effekten som en kurve over el-effekten (0.76.0)
+                cop=plan_cop(st_extra, lf, hu), cop_curve=plan_curve(st_extra, lf, hu),
                 # Gulvets typiske afgivelse (median) – 25 %-fraktilen gav et urealistisk højt fremløb
                 emission_kw_k=float(((a.get("emission") or {}).get("extra") or {}).get("median") or v("emission", 0.25)),
                 flow_c0=v("flow_learned", 34.0),

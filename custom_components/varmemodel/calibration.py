@@ -164,6 +164,12 @@ def ols(rows: list[list[float]], y: list[float]) -> tuple[list[float], list[floa
 def wls_cluster(rows: list[list[float]], y: list[float], w: list[float], cluster: list[Any]) -> tuple[list[float], list[float]] | None:
     """Vægtet mindste kvadrater med standardfejl, der tager højde for at målinger
     i samme klynge (fx samme kompressorkørsel) ikke er uafhængige."""
+    res = wls_cluster_cov(rows, y, w, cluster)
+    return None if res is None else (res[0], [sqrt(max(res[1][i][i], 0.0)) for i in range(len(res[0]))])
+
+
+def wls_cluster_cov(rows: list[list[float]], y: list[float], w: list[float], cluster: list[Any]) -> tuple[list[float], list[list[float]]] | None:
+    """Som ``wls_cluster``, men med hele kovariansen – til usikkerheden på en sum af led (fx COP ved et bestemt driftspunkt)."""
     k = len(rows[0]) if rows else 0
     if len(rows) <= k:
         return None
@@ -183,7 +189,7 @@ def wls_cluster(rows: list[list[float]], y: list[float], w: list[float], cluster
     g = len(groups)
     corr = g / (g - 1) if g > 1 else 1.0
     cov = [[corr * sum(inv[i][a] * meat[a][b] * inv[b][j] for a in range(k) for b in range(k)) for j in range(k)] for i in range(k)]
-    return beta, [sqrt(max(cov[i][i], 0.0)) for i in range(k)]
+    return beta, cov
 
 
 def _invert(m: list[list[float]]) -> list[list[float]] | None:
@@ -736,6 +742,10 @@ class Slot:
     t_out: float
     t_flow: float
     run_min: float
+    # 0.76.0: portionens varme i planens enhed (rørfølerne, når kilden har dem) og målt med kontrolmåleren (en
+    # energimåler i gulvkredsen) – None, når den måling mangler for portionen
+    qp: float | None = None
+    qr: float | None = None
 
 
 def steady_slots(
@@ -775,74 +785,246 @@ def steady_slots(
     return out
 
 
-def fit_cop_steady(slots: list[Slot], min_n: int = 100, min_runs: int = 20) -> Fit:
-    """COP i stabil drift = a + b·ude + c·fremløb + d·effekt (uden opstart og afrimning).
+# COP efter effekt (0.76.0). Hvor hårdt varmepumpen kører, flytter COP'en – men ikke som en ret linje: en fast del af
+# elforbruget (pumpe, blæser, styring) fylder mest ved lav effekt, og kompressoren er mindst effektiv i toppen. Den læres
+# derfor som en kurve med knæk over EL-effekten. El måles præcist; det gør varmen ikke. Lægges effektleddet på den målte
+# varme, står varmens støj på begge sider af ligningen (COP = varme ÷ el), og en støjende portion ligner »høj effekt og høj
+# COP«: i huset bag integrationen gav det et positivt effektled (+5 % pr. kW), som ramte varmen 13–18 % for højt ved høj
+# effekt på dage, modellen ikke havde set. Kurvens knæk lægges efter husets egne portioner, ikke efter faste effekter.
+CURVE_KNOTS = 5  # højst så mange knæk
+CURVE_Q = (0.04, 0.96)  # de yderste knæk: el-effektens fraktiler over portionerne – der, hvor varmepumpen jævnligt kører
+CURVE_MIN_RUNS = 5.0  # et knæk bruges, når det hviler på mindst så mange kørsler (effektivt antal, vægtet efter el)
+CURVE_MIN_GAP = 0.05  # kW el: tættere end det er to knæk ikke to forskellige effekter
+REF_DAY_TOL = 0.15  # kontrolmålerens døgn tæller, når dens forhold til planens varme ligger så tæt på de øvrige døgns
+REF_MIN_DAYS = 3  # … og der er mindst så mange døgn at sammenligne
 
-    Portionerne vægtes efter varme (så små portioner ikke fylder for meget), og
-    usikkerheden regnes pr. kompressorkørsel – portioner fra samme kørsel ligner
-    hinanden og er ikke uafhængige målinger. Fremløbsleddet c bruges kun, hvis
-    det er tydeligt negativt (mindst 2 standardfejl); ellers standardværdi.
+
+def curve_at(knots: Any, x: float) -> float:
+    """Kurvens værdi ved x: ret linje mellem knækkene [(x, y), …] (stigende x), fladt uden for de yderste."""
+    if not knots:
+        return 0.0
+    if x <= knots[0][0]:
+        return knots[0][1]
+    for k0, k1 in zip(knots, knots[1:]):
+        if x <= k1[0]:
+            return k0[1] + (k1[1] - k0[1]) * (x - k0[0]) / (k1[0] - k0[0]) if k1[0] > k0[0] else k1[1]
+    return knots[-1][1]
+
+
+def curve_cop(base: float, p: float, knots: Any, low: float = 1.2) -> float:
+    """COP for ``p`` kW varme, når COP = ``base`` + kurven(el-effekt), og el-effekten selv er p ÷ COP.
+
+    Kurven står i el-effekt (``knots`` = [(kW el, tillæg til COP), …]), planen regner i varme. På hvert stykke mellem to knæk
+    er COP en ret linje i el-effekten, så el-effekten for en given varme er roden i en andengradsligning – regnet nøjagtigt,
+    ikke ved gentagelse. Uden for de yderste knæk er tillægget det yderste knæks."""
+    if not knots:
+        return max(low, base)
+    c0 = max(low, base + knots[0][1])
+    if p <= knots[0][0] * c0:
+        return c0
+    for k0, k1 in zip(knots, knots[1:]):
+        c1 = max(low, base + k1[1])
+        if p <= k1[0] * c1:
+            sl = (k1[1] - k0[1]) / (k1[0] - k0[0]) if k1[0] > k0[0] else 0.0
+            k = base + k0[1] - sl * k0[0]  # COP = k + sl·el på stykket
+            if abs(sl) < 1e-9:
+                return max(low, k)
+            disc = k * k + 4.0 * sl * p
+            e = (-k + sqrt(disc)) / (2.0 * sl) if disc >= 0 else k1[0]
+            return max(low, k + sl * min(max(e, k0[0]), k1[0]))
+    return max(low, base + knots[-1][1])
+
+
+def curve_of(extra: dict[str, Any] | None) -> tuple[tuple[float, float], ...]:
+    """Kurvens knæk (kW el, tillæg til COP) i en lært COP-model – tom, når modellen er uden kurve."""
+    return tuple((float(k["el"]), float(k["d"])) for k in ((extra or {}).get("knots") or []))
+
+
+def model_cop(extra: dict[str, Any], t_out: float, t_flow: float, kw: float, el_kw: float | None = None) -> float:
+    """Modellens COP i stabil drift (``fit_cop_steady``) ved ``kw`` kW varme – i modellens egen varmeenhed. Kendes
+    el-effekten (``el_kw``, fx for en målt portion), bruges den direkte i kurven; ellers findes den af varmen. En ældre
+    model uden kurve regnes, som den blev lært (effektled pr. kW varme)."""
+    base = float(extra.get("a") or 0.0) + float(extra.get("b") or 0.0) * t_out + float(extra.get("c") or 0.0) * t_flow
+    curve = curve_of(extra)
+    if not curve:
+        return max(1.2, base + float(extra.get("d") or 0.0) * kw)
+    return max(1.2, base + curve_at(curve, el_kw)) if el_kw is not None else curve_cop(base, kw, curve)
+
+
+def _hat(knots: list[float], x: float) -> list[float]:
+    """Vægtene på kurvens knæk for el-effekten x: delt mellem de to naboknæk, hele vægten på det yderste uden for dem."""
+    out = [0.0] * len(knots)
+    if len(knots) == 1 or x <= knots[0]:
+        out[0] = 1.0
+    elif x >= knots[-1]:
+        out[-1] = 1.0
+    else:
+        j = bisect_left(knots, x)
+        f = (x - knots[j - 1]) / (knots[j] - knots[j - 1])
+        out[j - 1], out[j] = 1.0 - f, f
+    return out
+
+
+def _curve_knots(el: list[float], k: int) -> list[float] | None:
+    """k knæk ved el-effektens fraktiler (ét knæk: medianen). None, når to knæk falder oven i hinanden."""
+    e = sorted(el)
+    if k == 1:
+        return [e[len(e) // 2]]
+    lo, hi = CURVE_Q
+    kn = [e[round((lo + (hi - lo) * j / (k - 1)) * (len(e) - 1))] for j in range(k)]
+    return kn if all(y - x >= CURVE_MIN_GAP for x, y in zip(kn, kn[1:])) else None
+
+
+def _eff_runs(w: list[float], hats: list[list[float]], cl: list[Any], j: int) -> float:
+    """Så mange kørsler hviler knæk j reelt på: (Σ vægt)² ÷ Σ vægt² over kørslernes vægt på knækket – én lang kørsel, der
+    bærer det hele, tæller som én."""
+    acc: dict[Any, float] = {}
+    for wi, h, g in zip(w, hats, cl):
+        if h[j] > 0:
+            acc[g] = acc.get(g, 0.0) + wi * h[j]
+    s2 = sum(v * v for v in acc.values())
+    return sum(acc.values()) ** 2 / s2 if s2 > 0 else 0.0
+
+
+def fit_cop_steady(slots: list[Slot], min_n: int = 100, min_runs: int = 20) -> Fit:
+    """COP i stabil drift = b·ude + c·fremløb + kurven(el-effekt) (uden opstart og afrimning).
+
+    Portionerne vægtes efter el (så modellens varme for den målte el er den målte varme), og usikkerheden regnes pr.
+    kompressorkørsel – portioner fra samme kørsel ligner hinanden og er ikke uafhængige målinger. Fremløbsleddet c bruges
+    kun, hvis det er tydeligt negativt (mindst 2 standardfejl); ellers standardværdi.
+
+    Kurven (0.76.0, se ``CURVE_*``): op til ``CURVE_KNOTS`` knæk ved el-effektens fraktiler, færre, når et knæk ikke hviler
+    på ``CURVE_MIN_RUNS`` kørsler – med ét knæk er der ingen effektafhængighed. ``a`` er kurvens niveau ved portionernes
+    typiske el-effekt (medianen); knækkene står som tillæg til det. Har portionerne en kontrolmåling (``Slot.qr``, fx en
+    energimåler i gulvkredsen), står dens forhold til portionernes varme ved hvert knæk – i forhold til forholdet i alt.
     """
     s = [x for x in slots if COP_LIMITS[0] <= x.q / x.e <= COP_LIMITS[1]]
     lo, hi = _range([x.t_out for x in s])
-    runs = {round(x.ts - x.run_min * 60, -2) for x in s}
+    cl = [round(x.ts - x.run_min * 60, -2) for x in s]
+    runs = set(cl)
     if len(s) < min_n or len(runs) < min_runs:
         return Fit(None, len(s), t_out_min=lo, t_out_max=hi, note="for få kørsler i stabil drift")
     y = [x.q / x.e for x in s]
-    w = [x.q for x in s]
-    cl = [round(x.ts - x.run_min * 60, -2) for x in s]
-    kw = [x.q * 12 for x in s]  # 5 minutter → kW
-    res = wls_cluster([[1.0, x.t_out, x.t_flow, p] for x, p in zip(s, kw)], y, w, cl)
-    if not res:
+    w = [x.e for x in s]
+    el = [x.e * 12 for x in s]  # 5 minutter → kW el
+    found = None
+    for k in range(CURVE_KNOTS, 0, -1):
+        kn = _curve_knots(el, k)
+        if kn is None:
+            continue
+        hats = [_hat(kn, v) for v in el]
+        eff = [_eff_runs(w, hats, cl, j) for j in range(k)]
+        if k > 1 and min(eff) < CURVE_MIN_RUNS:
+            continue
+        res = wls_cluster_cov([[x.t_out, x.t_flow, *h] for x, h in zip(s, hats)], y, w, cl)
+        if res:
+            found = (kn, hats, eff, res)
+            break
+    if found is None:
         return Fit(None, len(s), t_out_min=lo, t_out_max=hi, note="kunne ikke tilpasses")
-    (a, b, c, d), (_, sb, sc, sd) = res
+    kn, hats, eff, ((b, c, *g), cov) = found
+    sc = sqrt(max(cov[1][1], 0.0))
     c_source = "fit"
     if not (c < 0 and sc < abs(c) / 2):
-        c_source = "prior"
-        c = PRIOR_COP_PER_K_FLOW / 2
-        r2 = wls_cluster([[1.0, x.t_out, p] for x, p in zip(s, kw)], [v - c * x.t_flow for v, x in zip(y, s)], w, cl)
+        r2 = wls_cluster_cov([[x.t_out, *h] for x, h in zip(s, hats)], [v - PRIOR_COP_PER_K_FLOW / 2 * x.t_flow for v, x in zip(y, s)], w, cl)
         if r2:
-            (a, b, d), (_, sb, sd) = r2
-    # Niveau: fittet rammer gennemsnittet af COP-tallene, men el er varme ÷ COP, så det giver for lidt el.
-    # Skalér, så modellens el for portionernes varme = den målte el (energivægtet, samme som COP i dag).
-    m0 = [max(1.2, a + b * x.t_out + c * x.t_flow + d * p) for x, p in zip(s, kw)]
+            c_source = "prior"
+            c = PRIOR_COP_PER_K_FLOW / 2
+            (b, *g), c2 = r2
+            # fremløbsleddet står fast: kovariansen får en tom række og søjle på dets plads
+            cov = [[0.0 if 1 in (i, j) else c2[i - (i > 1)][j - (j > 1)] for j in range(len(c2) + 1)] for i in range(len(c2) + 1)]
+    a = curve_at(list(zip(kn, g)), median(el))
+    curve = [(x, v - a) for x, v in zip(kn, g)]
+    # Niveau: planen går fra varme til el (el = varme ÷ COP), tilpasningen fra el til varme. Skalér, så modellens el for
+    # portionernes varme = den målte el (energivægtet, samme som COP i dag).
+    m0 = [curve_cop(a + b * x.t_out + c * x.t_flow, x.q * 12, curve) for x in s]
     level = sum(x.q / m for x, m in zip(s, m0)) / sum(x.e for x in s)
-    a, b, c, d = a * level, b * level, c * level, d * level
-    p_ref = COP_REF_KW
-    pred = [a + b * x.t_out + c * x.t_flow + d * p for x, p in zip(s, kw)]
+    a, b, c = a * level, b * level, c * level
+    curve = [(x, v * level) for x, v in curve]
+    pred = [a + b * x.t_out + c * x.t_flow + curve_at(curve, v) for x, v in zip(s, el)]
     r2v, rmse = _r2_rmse(y, pred)
-    cop_ref = a + b * 5 + c * 33 + d * p_ref
+    cop_ref = a + b * 5 + c * 33
+    sw = sum(w)
+    t_ref = sum(wi * x.t_out for wi, x in zip(w, s)) / sw  # portionernes udetemperatur (vægtet efter el)
+    # Kontrolmålingen: dens varme ÷ portionernes, døgn for døgn – et døgn langt fra de øvrige er en måler, der ikke målte
+    # det samme vand (fx en omløbsventil, der stod åben), og tælles ikke
+    ref_all, ref_ok = None, set()
+    days: dict[int, list[float]] = {}
+    for x in s:
+        if x.qr is not None and x.qr > 0:
+            d = days.setdefault(x.ts // 86400, [0.0, 0.0])
+            d[0] += x.qr
+            d[1] += x.q
+    if len(days) >= REF_MIN_DAYS:
+        mid = median(v[0] / v[1] for v in days.values())
+        ref_ok = {d for d, v in days.items() if abs(v[0] / v[1] / mid - 1) <= REF_DAY_TOL}
+        if len(ref_ok) >= REF_MIN_DAYS:
+            ref_all = sum(days[d][0] for d in ref_ok) / sum(days[d][1] for d in ref_ok)
+    knots: list[dict[str, Any]] = []
+    for j, (x, v) in enumerate(curve):
+        hw = [wi * h[j] for wi, h in zip(w, hats)]
+        # trinnets egne portioner: dem, der ligger nærmere dette knæk end naboerne – deres fremløb er trinnets fremløb
+        own = [(wi, z) for wi, z, h in zip(w, s, hats) if h[j] >= 0.5] or list(zip(hw, s))
+        flow = sum(wi * z.t_flow for wi, z in own) / sum(wi for wi, _ in own)
+        cop = a + b * t_ref + c * flow + v
+        lin = [t_ref, flow] + [1.0 if i == j else 0.0 for i in range(len(curve))]  # trinnets COP som sum af modellens led
+        var = sum(lin[i] * cov[i][k2] * lin[k2] for i in range(len(lin)) for k2 in range(len(lin)))
+        row = {"el": round(x, 2), "d": round(v, 4), "se": round(sqrt(max(var, 0.0)) * level, 3), "kørsler": round(eff[j], 1),
+               "n": len(own), "kw": round(x * cop, 2), "fremløb": round(flow, 1),
+               # COP ved dette trin, som varmepumpen har kørt det: med trinnets eget fremløb, ved den fælles udetemperatur
+               "cop": round(cop, 2)}
+        if ref_all:
+            # kun trinnets egne portioner (nærmere dette knæk end naboerne): kontrollen skal være målt VED effekten
+            rs = [(hi_, z) for hi_, z, h in zip(hw, s, hats)
+                  if h[j] >= 0.5 and z.qr is not None and z.qr > 0 and z.ts // 86400 in ref_ok]
+            ra = {}
+            for hi_, z in rs:
+                ra[round(z.ts - z.run_min * 60, -2)] = ra.get(round(z.ts - z.run_min * 60, -2), 0.0) + hi_
+            s2 = sum(u * u for u in ra.values())
+            n_eff = sum(ra.values()) ** 2 / s2 if s2 > 0 else 0.0
+            den = sum(hi_ * z.q / z.e for hi_, z in rs)
+            if n_eff >= 1 and den > 0:
+                row["kontrol"] = round(sum(hi_ * z.qr / z.e for hi_, z in rs) / den / ref_all, 3)
+                row["kontrol_kørsler"] = round(n_eff, 1)
+        knots.append(row)
     return Fit(
-        round(a + c * 35.0 + d * p_ref, 3), len(s), r2v, rmse and round(rmse, 3), lo, hi, "fit",
-        {"a": round(a, 4), "b": round(b, 4), "c": round(c, 4), "d": round(d, 4), "c_source": c_source,
+        round(a + c * 35.0, 3), len(s), r2v, rmse and round(rmse, 3), lo, hi, "fit",
+        {"a": round(a, 4), "b": round(b, 4), "c": round(c, 4), "d": 0.0, "c_source": c_source,
          "c_se_per_run": round(sc, 4), "c_ci95": [round(c - 1.96 * sc, 3), round(c + 1.96 * sc, 3)],
-         "d_se_per_run": round(sd, 4), "runs": len(runs), "level_factor": round(level, 4),
-         "per_k_flow_pct": round(-c / cop_ref * 100, 1), "per_kw_pct": round(-d / cop_ref * 100, 1),
-         "formula": "COP = a + b·ude + c·fremløb + d·effekt(kW)",
-         "value_is": "COP i stabil drift ved 0 °C ude, 35 °C fremløb og 4 kW",
-         "method": "5-minutters portioner fra 10 min efter start til afrimning, varmt vand eller stop; vægtet efter varme; usikkerhed pr. kørsel"},
+         "knots": knots, "el_ref": round(median(el), 2), "ude_ref": round(t_ref, 1),
+         "kontrol": None if not ref_all else {"forhold": round(ref_all, 3), "døgn": len(ref_ok), "døgn_udeladt": len(days) - len(ref_ok)},
+         "runs": len(runs), "level_factor": round(level, 4),
+         "per_k_flow_pct": round(-c / cop_ref * 100, 1),
+         "formula": "COP = a + b·ude + c·fremløb + kurven(el-effekt i kW)",
+         "value_is": "COP i stabil drift ved 0 °C ude, 35 °C fremløb og varmepumpens typiske el-effekt",
+         "method": "5-minutters portioner fra 10 min efter start til afrimning, varmt vand eller stop; vægtet efter el; "
+                   "effektens virkning som en kurve over el-effekten med knæk ved portionernes fraktiler; usikkerhed pr. kørsel"},
     )
 
 
 def plan_cop(extra: dict[str, Any], loss: float = 1.0, unit: float = 1.0) -> tuple[float, float, float, float]:
-    """Planens COP-model (a, b, c, d) af den lærte i stabil drift (``fit_cop_steady``): COP = a + b·ude + c·fremløb + d·effekt.
+    """Planens COP-model (a, b, c, d) af den lærte i stabil drift (``fit_cop_steady``): COP = a + b·ude + c·fremløb – plus
+    kurven over el-effekten (``plan_curve``), når modellen har den.
 
-    Effektleddet d bruges, som huset har målt det, når det er tydeligt (mindst 2 standardfejl fra nul, regnet pr. kørsel) –
-    også når det er positivt (0.73.0). En varmepumpe bruger en fast effekt til cirkulationspumpe, blæser og styring, og
-    kompressoren er mindst effektiv på sit laveste; derfor kan varmen pr. kWh el være lige så god ved høj effekt som ved
-    lav, selv om fremløbet er højere. Før blev et positivt led holdt fast ved referenceeffekten (»høj effekt må aldrig gøre
-    COP bedre«). Så regnede planen lav effekt billigere, end den er – i huset bag integrationen 4–5 % pr. kW, og den målte
-    el lå 11 % over planens ved varmepumpens laveste effekt – og spørgsmålet »lavt og længe eller kort og hårdt« blev afgjort
-    af en antagelse i stedet for af målingerne.
-
-    Er leddet ikke tydeligt, holdes det fast ved ``COP_REF_KW``, så niveauet passer. Fremløbsleddet må aldrig være positivt.
-    ``loss``: faktoren for tabet ved opstart og afrimning (under 1). ``unit``: varmen i planens enhed ÷ varmemålerens –
-    effektleddet står pr. kW varme i planens enhed og ganges derfor ikke med den."""
+    Effektens virkning står i kurven (0.76.0). En ældre model uden kurve havde et effektled pr. kW varme; det var lagt på den
+    målte varme og derfor skævt (se ``CURVE_*``) – det holdes fast ved ``COP_REF_KW``, så niveauet passer, og d er altid 0.
+    Fremløbsleddet må aldrig være positivt. ``loss``: faktoren for tabet ved opstart og afrimning (under 1). ``unit``:
+    varmen i planens enhed ÷ modellens."""
     a, b, c, d = (float(extra.get(k, v)) for k, v in (("a", 3.0), ("b", 0.15), ("c", -0.04), ("d", 0.0)))
-    se = extra.get("d_se_per_run")
-    if not (se is not None and float(se) > 0 and abs(d) >= 2 * float(se)):
-        a, d = a + d * COP_REF_KW, 0.0
-    return loss * unit * a, loss * unit * b, loss * unit * min(c, 0.0), loss * d
+    if not extra.get("knots"):
+        a += d * COP_REF_KW
+    return loss * unit * a, loss * unit * b, loss * unit * min(c, 0.0), 0.0
+
+
+def plan_curve(extra: dict[str, Any], loss: float = 1.0, unit: float = 1.0) -> tuple[tuple[float, float], ...]:
+    """Planens kurve over el-effekten: [(kW el, tillæg til COP), …] – tom uden kurve (eller med kun ét knæk).
+
+    Planens el er den stabile drifts el ÷ ``loss`` (tabet ved opstart og afrimning lagt på), så knækkene flytter med; og
+    tillægget står i planens varmeenhed (× ``unit``) med tabet trukket fra (× ``loss``) som resten af modellen."""
+    curve = curve_of(extra)
+    if len(curve) < 2 or loss <= 0:
+        return ()
+    return tuple((x / loss, loss * unit * v) for x, v in curve)
 
 
 HEAT_DAY_TOL = 0.15  # LG ÷ rør må flytte sig så meget fra niveauet, før dagen er et brud (0.62.0)
@@ -1024,8 +1206,7 @@ def cop_today(five: dict[int, dict[str, float | None]], comp: list[tuple[float, 
     cop_st = qs / es if es > 0.1 else None
     exp = None
     if steady is not None and steady.value is not None and sl:
-        a, b, c, d = (steady.extra.get(k, 0.0) for k in ("a", "b", "c", "d"))
-        exp = qs / sum(x.q / max(1.2, a + b * x.t_out + c * x.t_flow + d * x.q * 12) for x in sl)
+        exp = qs / sum(x.q / model_cop(steady.extra, x.t_out, x.t_flow, x.q * 12, x.e * 12) for x in sl)
     return {
         "heat_kwh": round(q, 2), "el_kwh": round(e, 2), "cop": round(cop, 2),
         "dhw_heat_kwh": round(qv, 2), "dhw_el_kwh": round(ev, 2),
@@ -1065,7 +1246,6 @@ def frost_cycles(slots: list[Slot], cop: dict[str, Any] | None) -> list[dict[str
     Cyklusser med under tre portioner (15 min.) tæller ikke."""
     if not cop or cop.get("a") is None:
         return []
-    a, b, c, d = (float(cop.get(k) or 0.0) for k in "abcd")
     rows = sorted((s for s in slots if s.e > 0 and COP_LIMITS[0] <= s.q / s.e <= COP_LIMITS[1]), key=lambda s: s.ts)
     out: list[dict[str, Any]] = []
     cur: list[Slot] = []
@@ -1073,7 +1253,7 @@ def frost_cycles(slots: list[Slot], cop: dict[str, Any] | None) -> list[dict[str
     def close() -> None:
         if len(cur) < 3:
             return
-        r = [(x.q / x.e) / max(1.2, a + b * x.t_out + c * x.t_flow + d * x.q * 12) for x in cur]
+        r = [(x.q / x.e) / model_cop(cop, x.t_out, x.t_flow, x.q * 12, x.e * 12) for x in cur]
         out.append({"t": int(cur[0].ts - cur[0].run_min * 60), "til": int(cur[-1].ts + 300), "min": round(cur[-1].run_min + 5),
                     "ude": round(sum(x.t_out for x in cur) / len(cur), 1), "kw": round(sum(x.q for x in cur) * 12 / len(cur), 1),
                     "ren": round(median(r[:3]), 3), "slut": round(median(r[-2:]), 3), "snit": round(median(r), 3), "n": len(cur),
@@ -1277,8 +1457,7 @@ def daily_cop(hours: list[Hour], day_of, steady: Fit | None, days: list[str], un
     es = sum(max(h.e, 0.0) for h in sp)
     exp = None
     if steady is not None and steady.value is not None:
-        a, b, c, d = (steady.extra.get(k, 0.0) for k in ("a", "b", "c", "d"))
-        w = [(h.q, unit * (a + b * h.t_out + c * h.t_flow + d * h.q / unit)) for h in sp
+        w = [(h.q, unit * model_cop(steady.extra, h.t_out, h.t_flow, h.q / unit)) for h in sp
              if h.q and h.q > 0.3 and h.t_out is not None and h.t_flow is not None]
         if w:
             exp = sum(x for x, _ in w) / sum(x / max(1.2, m) for x, m in w)

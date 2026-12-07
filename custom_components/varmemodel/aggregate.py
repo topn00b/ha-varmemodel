@@ -185,6 +185,39 @@ def heat_by_slot(flow: list[tuple[float, float | None]], hot: list[tuple[float, 
     return out
 
 
+def meter_heat_by_slot(vol: list[tuple[float, float | None]], dt: list[tuple[float, float | None]], start: float, end: float,
+                       slot: int = 300, kj: float = 4.186, fresh: float = 900.0) -> dict[int, float | None]:
+    """En energimålers varme pr. ``slot`` sekunder (kWh) af dens egne tællere (0.76.0): litrene mellem to telegrammer × ΔT
+    (snit af de to) × ``kj``, fordelt jævnt over tiden imellem – samme regnestykke som den løbende optælling. ``vol``:
+    volumentælleren i liter som (tid, stand), ``dt``: målerens ΔT i K som (tid, værdi). Et ophold længere end ``fresh``
+    mellem to telegrammer er ukendt tid; en portion er kun kendt, når hele den er dækket af telegrammer."""
+    v = sorted((t, x) for t, x in vol if x is not None)
+    d = sorted((t, x) for t, x in dt if x is not None)
+    ds = ([t for t, _ in d], [x for _, x in d])
+    heat: dict[int, float] = {}
+    cover: dict[int, float] = {}
+    for (t0, v0), (t1, v1) in zip(v, v[1:]):
+        if not 0 < t1 - t0 <= fresh or not 0.0 <= v1 - v0 < 5000.0:
+            continue
+        dd = [x for x in (_step_at(ds, t0 + 1), _step_at(ds, t1 + 1)) if x is not None]  # +1 s: samme telegram, to entiteter
+        if not dd:
+            continue
+        q = (v1 - v0) * kj * max(0.0, sum(dd) / len(dd)) / 3600.0
+        a = t0
+        while a < t1:
+            k = int(a // slot * slot)
+            b = min(t1, k + slot)
+            heat[k] = heat.get(k, 0.0) + q * (b - a) / (t1 - t0)
+            cover[k] = cover.get(k, 0.0) + (b - a)
+            a = b
+    out: dict[int, float | None] = {}
+    t = int(start) // slot * slot
+    while t + slot <= end:
+        out[t] = round(heat[t], 5) if cover.get(t, 0.0) >= slot - 1 else None
+        t += slot
+    return out
+
+
 def heat_by_hour(flow: list[tuple[float, float | None]], hot: list[tuple[float, float | None]], cold: list[tuple[float, float | None]],
                  producing: list[tuple[float, float]], skip: list[tuple[float, float]], start: float, end: float,
                  kj: float = 4.186, min_lpm: float = 5.0) -> dict[int, dict[str, float]]:

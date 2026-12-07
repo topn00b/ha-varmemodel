@@ -1629,3 +1629,25 @@ def test_air_plan_joins_runs_when_a_gap_is_cheaper_than_a_restart() -> None:
     capped = _air_room(t_now=20.3, t_max=20.4)
     c = make_air_plan(flat, [capped], e_min=0.3, e_max=1.0, running=True)
     assert "fortsat" not in (c.method or {})
+
+
+def test_plan_runs_where_the_houses_cop_curve_is_best() -> None:
+    """0.76.0: COP efter effekt er husets egen kurve over el-effekten (``SourceModel.cop_curve``). Er varmepumpen bedst midt
+    i sit område – ringere på laveste effekt (det faste elforbrug fylder) og i toppen – lægger planen varmen dér: færre
+    timer omkring det bedste trin frem for laveste effekt i mange. Og det er billigere, når kurven er sandheden."""
+    curve = ((0.9, -0.4), (1.5, 0.2), (2.4, -0.3))  # kW el → tillæg til COP: bedst ved 1,5 kW el (ca. 3,5 kW varme)
+    m = replace(M, cop_curve=curve)
+    p0, p1 = make_plan(hours(), M, [], 20.5), make_plan(hours(), m, [], 20.5)
+    on0 = [h["heat_kw"] for h in p0.hours if h["heat_kw"] > 0]
+    on1 = [h["heat_kw"] for h in p1.hours if h["heat_kw"] > 0]
+    assert max(on0) <= M.p_min + 1e-9 and len(on1) <= len(on0) - 4
+    assert sum(1 for v in on1 if 3.0 <= v <= 4.0) >= len(on1) - 2
+    rows = lambda p: [(h["heat_kw"], 3.0) for h in p.hours]  # noqa: E731
+    assert abs(sum(replay_el(m, 20.5, rows(p1))) - p1.el_kwh) < 0.2  # planens el er kurvens
+    assert sum(replay_el(m, 20.5, rows(p0))) > 1.05 * p1.el_kwh  # den gamle plans timer koster mere el
+    # timens COP i planen følger kurven: det bedste trin ligger over laveste effekt, selv om fremløbet er højere
+    best = max(h["cop"] for h in p1.hours if h["heat_kw"] > 3.0)
+    low = max((h["cop"] for h in p1.hours if 0 < h["heat_kw"] <= M.p_min + 1e-9), default=None)
+    assert low is None or best > low
+    # uden kurve er modellen den samme som før (det rette effektled bruges stadig, når det er givet)
+    assert make_plan(hours(), replace(M, cop_curve=()), [], 20.5).hours == p0.hours

@@ -144,7 +144,13 @@ class FitSensor(SourceEntity, SensorEntity):
     def extra_state_attributes(self) -> dict[str, Any]:
         a = self.src.accepted.get(self.key) or {}
         f = self.src.fits.get(self.key) or {}
+        more: dict[str, Any] = {}
+        if self.key == "cop_steady" and (p := self.src.accepted.get("cop_plan")) and p.get("value") is not None:
+            # COP-modellen i planens egen varmeenhed (0.76.0, lært af rørfølernes varme) – den, planen regner med
+            more["planens_model"] = {"value": p.get("value"), "målinger": p.get("n"), "begrænsning": p.get("guard"),
+                                     "beregnet": _ts_local(p.get("fitted_at")), **(p.get("extra") or {})}
         return {
+            **more,
             "kilde": a.get("source", "ingen data"),
             "typisk_fejl": a.get("rmse"),
             "begrænsning": a.get("guard"),

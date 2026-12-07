@@ -2820,8 +2820,8 @@ async def test_start_loss_is_learned_stored_and_used_by_the_plan(ha: HomeAssista
     night = {str(now - (i + 1) * 86400): [round(0.08 + 0.01 * i, 4), 0.1, -0.02, 3.5] for i in range(6)}
 
     def fake(src):
-        steady, loss, lift, _ = real(src)
-        return steady, loss, lift, dict(night)
+        steady, loss, lift, _, plan_fit = real(src)
+        return steady, loss, lift, dict(night), plan_fit
 
     c._steady_sync = fake  # noqa: SLF001
     s.starts = {str(now - 200 * 86400): [9.9, 9.9, 0.0, 3.0]}  # for gammel: ryddes
@@ -5375,12 +5375,38 @@ async def test_heat_unit_puts_the_cop_model_in_the_unit_of_the_hours(ha: HomeAss
     assert abs(c.heat_factor(s) - 1.1111) < 1e-4 and s.accepted["heat_unit"]["guard"] == "ny"
     st = ha.states.get(er.async_get(ha).async_get_entity_id("sensor", DOMAIN, f"{c.entry.entry_id}_{s.sid}_heat_unit"))
     assert st is not None
-    # planens COP-model: a, b og fremløbsleddet ganges med forholdet – effektleddet står allerede pr. kW i planens enhed
+    # planens COP-model: a, b og fremløbsleddet ganges med forholdet. En ældre model uden kurve: effektleddet holdes ved 4 kW
     s.accepted["cop_steady"] = {"value": 3.0, "extra": {"a": 4.5, "b": 0.15, "c": -0.07, "d": -0.05, "d_se_per_run": 0.01}}
     await c.async_replan()
     await ha.async_block_till_done()
     m1 = c.plan_inputs[s.sid][1]
-    assert [round(x, 4) for x in m1.cop] == [round(4.5 * 1.1111, 4), round(0.15 * 1.1111, 4), round(-0.07 * 1.1111, 4), -0.05]
+    assert [round(x, 4) for x in m1.cop] == [round((4.5 - 0.05 * 4.0) * 1.1111, 4), round(0.15 * 1.1111, 4), round(-0.07 * 1.1111, 4), 0.0]
+    assert m1.cop_curve == ()
+    # med kurve (0.76.0): knækkenes tillæg ganges også med forholdet
+    kn = [{"el": 0.5, "d": -0.4}, {"el": 1.0, "d": 0.2}, {"el": 2.0, "d": -0.2}]
+    s.accepted["cop_steady"] = {"value": 3.0, "extra": {"a": 4.5, "b": 0.15, "c": -0.07, "d": 0.0, "knots": kn}}
+    await c.async_replan()
+    await ha.async_block_till_done()
+    m2 = c.plan_inputs[s.sid][1]
+    assert [round(x, 4) for x in m2.cop] == [round(4.5 * 1.1111, 4), round(0.15 * 1.1111, 4), round(-0.07 * 1.1111, 4), 0.0]
+    assert [(x, round(v, 4)) for x, v in m2.cop_curve] == [(0.5, round(-0.4 * 1.1111, 4)), (1.0, round(0.2 * 1.1111, 4)), (2.0, round(-0.2 * 1.1111, 4))]
+    # … og er modellen lært i planens egen enhed (rørfølernes varme portion for portion), bruges den, som den er
+    s.accepted["cop_plan"] = {"value": 3.3, "n": 900, "extra": {"a": 6.1, "b": 0.15, "c": -0.1, "d": 0.0, "knots": kn, "ude_ref": 2.4}}
+    await c.async_replan()
+    await ha.async_block_till_done()
+    m3 = c.plan_inputs[s.sid][1]
+    assert m3.cop == (6.1, 0.15, -0.1, 0.0) and m3.cop_curve == ((0.5, -0.4), (1.0, 0.2), (2.0, -0.2))
+    att = ha.states.get(er.async_get(ha).async_get_entity_id("sensor", DOMAIN, f"{c.entry.entry_id}_{s.sid}_cop_steady")).attributes
+    assert att["planens_model"]["value"] == 3.3 and len(att["planens_model"]["knots"]) == 3 and len(att["knots"]) == 3
+    del s.accepted["cop_plan"]
+    # Modellen skifter form: den nye gælder straks – den gamles tal kan ikke blandes med den (ingen ±10 %-grænse)
+    s.accepted["cop_steady"] = {"value": 2.1, "extra": {"a": 4.5, "b": 0.15, "c": -0.07, "d": 0.15}, "fitted_at": now - 86400}
+    c._accept(s, "cop_steady", Fit(2.6, 800, source="fit", extra={"a": 5.2, "b": 0.14, "c": -0.07, "d": 0.0, "knots": kn}), now)  # noqa: SLF001
+    assert s.accepted["cop_steady"]["value"] == 2.6 and s.accepted["cop_steady"]["guard"] == "ny" and s.accepted["cop_steady"]["extra"]["knots"] == kn
+    # … derefter gælder grænsen igen (kurve mod kurve)
+    c._accept(s, "cop_steady", Fit(3.3, 800, source="fit", extra={"a": 6.0, "b": 0.14, "c": -0.07, "d": 0.0, "knots": kn[:2]}), now + 86400)  # noqa: SLF001
+    assert s.accepted["cop_steady"]["value"] < 3.0 and s.accepted["cop_steady"]["guard"].startswith("begrænset") and s.accepted["cop_steady"]["extra"]["a"] == 5.2
+    s.accepted["cop_steady"] = {"value": 3.0, "extra": {"a": 4.5, "b": 0.15, "c": -0.07, "d": 0.0}}
     # rimens faktor: rørfølerne måler også under afrimningen – planen lægger ikke rimens pris oven i
     s.accepted["defrost"] = {"value": 0.5, "extra": {"per_kwh": [{"t_out": -1.0, "per_kwh": 0.25, "kwh": 80.0}, {"t_out": 8.0, "per_kwh": 0.0, "kwh": 80.0}],
                                                      "per_kwh_all": 0.125}}

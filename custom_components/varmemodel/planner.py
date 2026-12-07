@@ -25,7 +25,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
-from .calibration import out_factor
+from .calibration import curve_cop, out_factor
 from .const import AIR_RUN_KWH
 
 
@@ -111,6 +111,10 @@ class SourceModel:
     p_max: float = 6.0  # kW varme
     p_min: float = 2.0  # kW varme – laveste stabile
     cop: tuple[float, float, float, float] = (3.0, 0.15, -0.04, 0.0)  # a, b, c, d
+    # COP efter effekt som husets egen kurve (0.76.0): [(kW el, tillæg til COP), …] – se ``calibration.fit_cop_steady``.
+    # COP = a + b·ude + c·fremløb + kurven(el-effekt), og el-effekten er selv varme ÷ COP (``calibration.curve_cop``).
+    # Tom: effektens virkning er det rette led d (pr. kW varme).
+    cop_curve: tuple[tuple[float, float], ...] = ()
     emission_kw_k: float = 0.25  # gulvets afgivelse
     flow_c0: float = 34.0  # lært fremløb ved 0 °C ude (ren rumvarme)
     flow_slope: float = -0.6  # lært fremløb: ændring pr. °C ude
@@ -307,9 +311,15 @@ def frost_factor(m: SourceModel, t_out: float) -> float:
     return pts[-1][1]
 
 
+def cop_at(m: SourceModel, base: float, p: float) -> float:
+    """COP ved ``p`` kW varme, når udetemperaturens og fremløbets led er lagt sammen i ``base``: husets kurve over
+    el-effekten, når den er lært – ellers det rette effektled."""
+    return curve_cop(base, p, m.cop_curve) if m.cop_curve else max(1.2, base + m.cop[3] * p)
+
+
 def _cop(m: SourceModel, t_out: float, p: float, target: float, part: float = 1.0) -> float:
-    a, b, c, d = m.cop
-    return max(1.2, a + b * t_out + c * flow_for(m, p, target, part) + d * p)
+    a, b, c, _d = m.cop
+    return cop_at(m, a + b * t_out + c * flow_for(m, p, target, part), p)
 
 
 def _el(m: SourceModel, t_out: float, p: float, target: float, part: float = 1.0) -> float:
@@ -710,7 +720,7 @@ def replay_el(model: SourceModel, target: float, rows: list[tuple[float, float]]
         u = q / s_h
         if q > 0:
             flow = max(FLOW_MIN, min(FLOW_MAX, target + u + (x - u) * s_k2 + s_kp * pw))
-            out.append(q / fg / max(1.2, c_a + c_b * t_out + c_c * flow + c_d * pw))
+            out.append(q / fg / cop_at(model, c_a + c_b * t_out + c_c * flow, pw))
         else:
             out.append(0.0)
         x = u + (x - u) * s_k
@@ -875,7 +885,7 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
         return max(FLOW_MIN, min(FLOW_MAX, target + u + (xs[i] - u) * s_k2 + s_kp * pw / part))
 
     def slab_cop(i: int, e: float, pw: float) -> float:
-        return max(1.2, c_a + c_b * hours[i].t_out + c_c * slab_flow(i, e, pw) + c_d * pw)
+        return cop_at(model, c_a + c_b * hours[i].t_out + c_c * slab_flow(i, e, pw), pw)
 
     def slab_update() -> None:
         """Gulvets temperatur time for time med planens varme – og hvad mere varme i en time koster i de senere timer."""
@@ -2064,6 +2074,7 @@ def plan_from_dump(d: dict[str, Any], **override: Any) -> Plan:
     """Genkør en plan fra ``plan_input_dump`` (tiderne starter ved 0). ``override`` erstatter enkelte argumenter,
     fx ``flow_margin`` eller ``flow_raise_max`` – til at afprøve en ændring mod en rigtig situation."""
     model = SourceModel(**{**d["model"], "cop": tuple(d["model"]["cop"]),
+                           "cop_curve": tuple((float(x), float(v)) for x, v in d["model"].get("cop_curve") or ()),
                            "floor": tuple(d["model"]["floor"]) if d["model"].get("floor") else None})
     kw = dict(d.get("kw") or {})
     spans = kw.pop("red_spans", None)

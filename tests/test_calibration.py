@@ -179,9 +179,101 @@ def test_cop_steady_recovers_coefficients() -> None:
     fit = fit_cop_steady(slots)
     assert fit.extra["c_source"] == "fit"
     assert abs(fit.extra["c"] + 0.04) < 0.01
-    assert abs(fit.extra["d"]) < 0.02
+    # ingen effektafhængighed i dataene: kurven er flad (0.76.0: effekten står i kurven, det rette led er altid 0)
+    assert fit.extra["d"] == 0.0 and all(abs(k["d"]) < 0.03 for k in fit.extra["knots"])
     assert abs(fit.value - (4.0 - 0.04 * 35)) < 0.08
     assert fit.extra["c_ci95"][0] < -0.04 < fit.extra["c_ci95"][1]
+
+
+def _hump(el_kw: float) -> float:
+    """Kunstig varmepumpe: bedst ved 1,0 kW el, ringere i begge ender (fast elforbrug i bunden, kompressoren i toppen)."""
+    return -0.6 * (1.0 - el_kw) / 0.5 if el_kw < 1.0 else -0.35 * (el_kw - 1.0)
+
+
+def _hump_slots(noise: float, seed: int = 5, n_runs: int = 80, ref: float | None = None) -> list:
+    from custom_components.varmemodel.calibration import Slot
+
+    rnd = random.Random(seed)
+    slots = []
+    for r in range(n_runs):
+        el = rnd.choice([0.5, 0.7, 1.0, 1.3, 1.7, 2.2]) * rnd.uniform(0.93, 1.07)  # kørslens el-effekt (kW)
+        u = rnd.uniform(-3, 9)
+        for j in range(12):
+            f = 27 + 2.5 * el + rnd.uniform(-1.5, 1.5)  # højere effekt = varmere fremløb
+            cop = 5.6 + 0.15 * u - 0.09 * f + _hump(el)
+            e = el / 12
+            q = e * cop * (1 + rnd.gauss(0, noise))  # varmemålingen støjer – el gør ikke
+            slots.append(Slot(r * 86400 // 4 + j * 300, q, e, u, f, 15.0 + 5 * j, None, None if ref is None else e * cop * ref))
+    return slots
+
+
+def test_cop_curve_follows_the_electric_power_not_the_noise_in_the_heat() -> None:
+    """0.76.0: effektens virkning læres som en kurve over EL-effekten. Støj i varmemålingen står på begge sider af COP =
+    varme ÷ el; lagt på den målte varme giver den et falsk »høj effekt = høj COP«. Kurven finder den rigtige form – bedst
+    midt i området, ringere i begge ender – også med 15 % støj i varmen."""
+    from custom_components.varmemodel.calibration import curve_at, curve_of, fit_cop_steady, wls_cluster
+
+    slots = _hump_slots(0.15)
+    fit = fit_cop_steady(slots)
+    kn = fit.extra["knots"]
+    assert len(kn) == 5 and fit.extra["c_source"] == "fit" and abs(fit.extra["c"] + 0.09) < 0.03
+    curve = curve_of(fit.extra)
+    best = curve_at(curve, 1.0)
+    # formen: laveste og højeste effekt ligger under midten – som den kunstige varmepumpe er lavet
+    assert abs((curve_at(curve, 0.5) - best) + 0.6) < 0.2 and abs((curve_at(curve, 2.2) - best) + 0.42) < 0.2
+    assert max(kn, key=lambda k: k["cop"])["el"] in (kn[1]["el"], kn[2]["el"])
+    # hvert trin viser, hvad det hviler på: kørsler, varme, fremløb og COP med usikkerhed
+    assert all(k["kørsler"] >= 5 and k["se"] > 0 and k["kw"] > 0 and 27 < k["fremløb"] < 34 for k in kn)
+    # det gamle effektled (pr. kW målt varme, vægtet efter varme) bliver positivt af støjen alene – det, kurven afløser
+    y = [x.q / x.e for x in slots]
+    res = wls_cluster([[1.0, x.t_out, x.t_flow, x.q * 12] for x in slots], y, [x.q for x in slots], [x.ts // 3600 for x in slots])
+    assert res and res[0][3] > 0.1
+    # med få kørsler pr. trin bruges færre knæk – og med for få slet ingen kurve (ét knæk = intet effektled)
+    assert len(fit_cop_steady(_hump_slots(0.05, n_runs=24)).extra["knots"]) < 5
+
+
+def test_cop_curve_gives_the_cop_for_a_heat_output() -> None:
+    """Kurven står i el-effekt, planen regner i varme: ``curve_cop`` finder den COP, hvor el-effekten netop er varme ÷ COP –
+    nøjagtigt på hvert stykke, og fladt uden for de yderste knæk."""
+    from custom_components.varmemodel.calibration import curve_at, curve_cop, model_cop
+
+    knots = ((0.5, -0.4), (1.0, 0.2), (1.3, 0.0), (2.2, -0.2))
+    for base in (2.6, 3.2, 4.1):
+        for p in (0.8, 1.4, 1.7, 2.9, 3.4, 3.9, 4.6, 6.5, 9.0):
+            cop = curve_cop(base, p, knots)
+            assert abs(cop - (base + curve_at(knots, p / cop))) < 1e-9
+    assert curve_cop(3.0, 0.5, knots) == 2.6 and curve_cop(3.0, 20.0, knots) == 2.8 and curve_cop(0.5, 1.0, knots) == 1.2
+    assert curve_cop(3.0, 2.0, ()) == 3.0 and curve_at((), 1.0) == 0.0
+    # modellens COP for en målt portion: el-effekten kendes og bruges direkte; ellers findes den af varmen
+    ex = {"a": 3.0, "b": 0.1, "c": -0.05, "d": 0.0, "knots": [{"el": x, "d": v} for x, v in knots]}
+    assert abs(model_cop(ex, 2.0, 30.0, 3.5, 1.0) - (3.0 + 0.2 - 1.5 + 0.2)) < 1e-9
+    assert abs(model_cop(ex, 2.0, 30.0, 3.5) - curve_cop(3.0 + 0.2 - 1.5, 3.5, knots)) < 1e-9
+    # en ældre model uden kurve regnes, som den blev lært
+    assert model_cop({"a": 3.0, "b": 0.1, "c": -0.05, "d": 0.1}, 2.0, 30.0, 4.0) == 3.0 + 0.2 - 1.5 + 0.4
+
+
+def test_cop_curve_shows_the_control_meter_where_it_has_measured() -> None:
+    """Har portionerne en kontrolmåling (en energimåler i gulvkredsen), står dens forhold til portionernes varme ved hvert
+    trin – i forhold til forholdet i alt, og kun hvor den har målt ved den effekt. Et døgn, hvor måleren ikke målte det samme
+    vand, tælles ikke."""
+    from custom_components.varmemodel.calibration import fit_cop_steady
+
+    slots = _hump_slots(0.03, ref=1.04)
+    fit = fit_cop_steady(slots)
+    assert fit.extra["kontrol"] == {"forhold": 1.04, "døgn": 20, "døgn_udeladt": 0}
+    assert all(abs(k["kontrol"] - 1.0) < 0.01 and k["kontrol_kørsler"] >= 1 for k in fit.extra["knots"])
+    # kontrolmåleren har kun målt fra 0,9 kW el og op: det laveste trin står uden kontrol
+    lo = fit.extra["knots"][0]["el"]
+    part = [x if x.e * 12 > 0.9 else type(x)(x.ts, x.q, x.e, x.t_out, x.t_flow, x.run_min, None, None) for x in slots]
+    kn = fit_cop_steady(part).extra["knots"]
+    assert kn[0]["el"] == lo and "kontrol" not in kn[0] and "kontrol" in kn[-1]
+    # … og et døgn med en måler, der viste 60 % for meget, udelades
+    day0 = min(x.ts for x in slots) // 86400
+    bad = [type(x)(x.ts, x.q, x.e, x.t_out, x.t_flow, x.run_min, None, x.qr * 1.6) if x.ts // 86400 == day0 else x for x in slots]
+    ex = fit_cop_steady(bad).extra
+    assert ex["kontrol"]["døgn_udeladt"] == 1 and abs(ex["kontrol"]["forhold"] - 1.04) < 0.005
+    # uden kontrolmåling: intet om den
+    assert fit_cop_steady(_hump_slots(0.03)).extra["kontrol"] is None
 
 
 def test_daily_cop_and_expected_steady() -> None:
@@ -603,24 +695,31 @@ def test_lowest_stable_power_is_what_the_heat_pump_has_held() -> None:
     assert fit_power(few)[1].value is None and fit_power(few)[0].value == 3.5
 
 
-def test_plan_cop_uses_the_measured_power_term() -> None:
-    """Planens COP-model af den lærte (0.73.0): effektleddet bruges, som det er målt, når det er tydeligt (mindst 2
-    standardfejl fra nul) – også når det er positivt. Ellers holdes det fast ved 4 kW, så niveauet passer. Fremløbsleddet
-    må aldrig være positivt; tabet ved opstart og afrimning og varmens enhed ganges på (enheden ikke på effektleddet)."""
-    ex = {"a": 4.8, "b": 0.18, "c": -0.09, "d": 0.16, "d_se_per_run": 0.016}
-    assert plan_cop(ex) == (4.8, 0.18, -0.09, 0.16)
+def test_plan_cop_takes_the_power_from_the_curve() -> None:
+    """Planens COP-model af den lærte (0.76.0): effektens virkning står i kurven over el-effekten – det rette led er altid 0.
+    En ældre model uden kurve havde et effektled pr. kW målt varme; det var skævt af støjen i varmen og holdes fast ved 4 kW,
+    så niveauet passer. Fremløbsleddet må aldrig være positivt; tabet ved opstart og afrimning og varmens enhed ganges på."""
+    from custom_components.varmemodel.calibration import curve_cop, plan_curve
+
+    old = {"a": 4.8, "b": 0.18, "c": -0.09, "d": 0.16, "d_se_per_run": 0.016}
+    assert plan_cop(old) == (4.8 + 0.16 * 4.0, 0.18, -0.09, 0.0) and plan_curve(old) == ()
+    assert plan_cop({**old, "d": -0.05}) == (4.8 - 0.05 * 4.0, 0.18, -0.09, 0.0) and plan_cop({"a": 3.0})[3] == 0.0
+    assert plan_cop({**old, "c": 0.02})[2] == 0.0
+    ex = {"a": 6.0, "b": 0.15, "c": -0.1, "d": 0.0, "knots": [{"el": 0.5, "d": -0.4}, {"el": 1.0, "d": 0.2}, {"el": 2.0, "d": -0.2}]}
+    assert plan_cop(ex) == (6.0, 0.15, -0.1, 0.0) and plan_curve(ex) == ((0.5, -0.4), (1.0, 0.2), (2.0, -0.2))
     a, b, c, d = plan_cop(ex, 0.95, 1.1)
-    assert [round(x, 4) for x in (a, b, c, d)] == [round(0.95 * 1.1 * 4.8, 4), round(0.95 * 1.1 * 0.18, 4), round(0.95 * 1.1 * -0.09, 4), 0.152]
-    # samme COP ved 4 kW, uanset om leddet bruges eller holdes fast
-    cop = lambda t, kw: t[0] + t[1] * 5.0 + t[2] * 33.0 + t[3] * kw  # noqa: E731
-    weak = plan_cop({**ex, "d_se_per_run": 0.1})
-    assert weak[3] == 0.0 and abs(cop(weak, 4.0) - cop(plan_cop(ex), 4.0)) < 1e-9
-    # … men ved varmepumpens laveste effekt er den målte COP lavere end den fastholdte
-    assert cop(plan_cop(ex), 1.7) < cop(weak, 1.7) - 0.3
-    # uden usikkerhed (en ældre kalibrering) eller uden effektled: holdt fast
-    assert plan_cop({k: v for k, v in ex.items() if k != "d_se_per_run"})[3] == 0.0 and plan_cop({"a": 3.0})[3] == 0.0
-    # et tydeligt negativt led bruges også; et positivt fremløbsled gør ikke
-    assert plan_cop({**ex, "d": -0.05, "d_se_per_run": 0.01})[3] == -0.05 and plan_cop({**ex, "c": 0.02})[2] == 0.0
+    assert [round(x, 4) for x in (a, b, c, d)] == [round(0.95 * 1.1 * 6.0, 4), round(0.95 * 1.1 * 0.15, 4), round(0.95 * 1.1 * -0.1, 4), 0.0]
+    # Kurven i planen: planens el er den stabile drifts ÷ tabsfaktoren, så knækkene flytter med; tillægget i planens enhed
+    cv = plan_curve(ex, 0.95, 1.1)
+    assert [(round(x, 4), round(v, 4)) for x, v in cv] == [(round(0.5 / 0.95, 4), round(0.95 * 1.1 * -0.4, 4)),
+                                                           (round(1.0 / 0.95, 4), round(0.95 * 1.1 * 0.2, 4)),
+                                                           (round(2.0 / 0.95, 4), round(0.95 * 1.1 * -0.2, 4))]
+    # … og planens COP for en varme er den stabile drifts COP for samme varme (i modellens enhed) × enhed × tabsfaktor
+    base = 6.0 + 0.15 * 3.0 - 0.1 * 30.0
+    steady = curve_cop(base, 3.3 / 1.1, plan_curve(ex))
+    assert abs(curve_cop(a + b * 3.0 + c * 30.0, 3.3, cv) - 0.95 * 1.1 * steady) < 1e-9
+    # ét knæk er ingen kurve
+    assert plan_curve({**ex, "knots": ex["knots"][:1]}) == ()
 
 
 def test_lift_levels_follow_the_heat_pumps_calm_range() -> None:
