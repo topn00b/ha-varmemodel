@@ -379,6 +379,7 @@ AIR_VENT_NOW_MIN_DD = 0.5  # … og så meget forskel × tid i alt (sum af kvadr
 # røres rundt (kold luft ved gulvet når føleren), eller den falder til ro igen. Den første time efter hvert start/stop måles
 # for sig og hører ikke med til den jævne virkning pr. hastighedstrin
 AIR_VENT_SPRING_S = 3600
+VENT_FC_HOURS = 48  # så mange timer frem regnes ventilationens hastighed time for time i rummenes forudsigelse (0.78.1)
 # Springet måles også ved store hastighedsskift (0.78.0): mindst så stor en del af den højeste hastighed, der er kørt (og
 # mindst 2 trin) – fx skiftet mellem dagens og nattens højeste hastighed. Den første time efter sådan et skift er springets,
 # ikke en måling af den jævne virkning; mindre skift (styringen efter behov flytter et par trin ad gangen) måles som før

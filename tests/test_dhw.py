@@ -251,3 +251,35 @@ def test_tank_loss_with_water_meter_uses_only_dry_hours() -> None:
     dead = learn_tank(temps, [], lambda x: int(x // 3600) % 24, 20.0, water=[(0.0, 5.0), (ts, 5.0)])
     assert dead.dry == 0
     assert TankModel.from_dict(dry.as_dict()).dry == dry.dry
+
+
+def test_el_per_degree_follows_the_outdoor_temperature_when_the_runs_show_it() -> None:
+    """0.78.1: el pr. °C læres mod udetemperaturen af de opvarmninger, varmepumpen har lavet alene – og bruges kun, når
+    de viser det sikkert (nok opvarmninger, nok forskel i vejret, hældningen mindst to standardfejl fra nul)."""
+    from custom_components.varmemodel.dhw import el_out_fit
+
+    obs = [[i * 86400.0, -4.0 + i, 0.40 - 0.012 * i + (0.004 if i % 2 else -0.004)] for i in range(14)]  # −4 … 9 °C ude
+    rel, ref, n = el_out_fit(obs)
+    assert n == 14 and abs(ref - 2.5) < 0.01 and -0.045 < rel < -0.03  # ca. −3,7 % pr. °C omkring 2,5 °C ude
+    assert el_out_fit(obs[:8])[:2] == (0.0, 0.0)  # for få opvarmninger
+    assert el_out_fit([[x[0], 2.0 + 0.1 * i, x[2]] for i, x in enumerate(obs)])[:2] == (0.0, 0.0)  # samme vejr hele tiden
+    assert el_out_fit([[x[0], x[1], 0.32 + (0.03 if i % 2 else -0.03)] for i, x in enumerate(obs)])[:2] == (0.0, 0.0)  # kun støj
+    # én opvarmning, hvor nogen brugte vand imens, flytter ikke tallet
+    assert abs(el_out_fit([*obs, [99.0, 3.0, 1.5]])[0] - rel) < 0.004
+
+    m = TankModel(el=0.32, el_out=rel, el_ref=ref)
+    assert m.el_at(None) == 0.32 and m.el_at(ref) == 0.32 and m.el_at(ref + 5) < 0.27 and m.el_at(ref - 5) > 0.37
+    assert TankModel(el=0.32).el_at(-10.0) == 0.32  # ikke lært: samme tal uanset vejret
+    assert m.el_at(60.0) == 0.16 and TankModel.from_dict(m.as_dict()).el_out == rel
+
+    # planen: to lige dyre timer – den milde vælges, når sammenhængen er lært; uden den den sene (mindst tab)
+    # (tanken når grænsen i time 2; time 1 er mild)
+    hrs = [DhwHour(ts=i * 3600, price=1.0, blocked=False, hour=i, t_out=8.0 if i == 1 else -2.0) for i in range(6)]
+    use = [True] * 24
+    warm = plan_dhw(hrs, 40.6, TankModel(el=0.32, el_out=rel, el_ref=ref, loss=0.02, hours=1), 40.0, 50.0, 55.0, use=use)
+    flat = plan_dhw(hrs, 40.6, TankModel(el=0.32, loss=0.02, hours=1), 40.0, 50.0, 55.0, use=use)
+    runs = lambda p: [i for i, x in enumerate(p["hours"]) if x["run"]]  # noqa: E731
+    assert runs(warm) == [1] and runs(flat) == [2]
+    assert sum(x["el"] for x in warm["hours"]) < 0.9 * sum(x["el"] for x in flat["hours"])
+    # en tank, der ikke mangler noget, varmes ikke, bare fordi en time er mild
+    assert not runs(plan_dhw(hrs, 49.0, TankModel(el=0.32, el_out=rel, el_ref=ref, loss=0.005, hours=1), 40.0, 50.0, 55.0, use=use))

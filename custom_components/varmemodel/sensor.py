@@ -671,6 +671,8 @@ class HotWaterSensor(SourceEntity, SensorEntity):
             "varmepumpen_nu": act.get("state"), "varmepumpens_mål": act.get("target"), "enig": d.get("agree"),
             "tank_model": ({"tab_pct_pr_time": round(100 * float(m.get("loss") or 0), 2), "tab_uden_vandforbrug": m.get("dry") or 0, "omgivelser": m.get("amb"), "forbrug_pr_time": m.get("draw"),
                             "opvarmning_grader_pr_min": m.get("heat"), "kwh_el_pr_grad": m.get("el"), "startgrænse": m.get("gap"),
+                            "el_pct_pr_grad_ude": round(100 * float(m.get("el_out") or 0), 1) or None, "el_ude_ref": m.get("el_ref") if m.get("el_out") else None,
+                            "el_ude_opvarmninger": len(m.get("obs") or []),
                             "pause_min": m.get("pause"),
                             "lært_af_timer": m.get("hours"), "lært_af_opvarmninger": m.get("runs"), "lært": _ts_local(m.get("t"))} if m else None),
             "styring": "Varmemodel styrer varmt vand" if d.get("control") else "kun anbefaling – Varmemodel styrer ikke varmt vand",

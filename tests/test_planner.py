@@ -590,6 +590,23 @@ def test_air_plan_uses_the_learned_need_at_the_unit() -> None:
     assert seen_now(replace(room, via_lift=lifts, via_cap=20.5), [unit, room]) == VIA_MET
 
 
+def test_neighbour_coupling_can_vary_by_hour() -> None:
+    """0.78.1: koblingen til en nabo kan gives time for time (femte led) – fx ventilationen, der kører hurtigt om dagen og
+    langsomt om natten. Forudsigelsen bruger timens tal; uden femte led gælder det faste tal, som før."""
+    from custom_components.varmemodel.planner import nb_k, simulate_rooms
+
+    hs = hours(n=6, price=lambda i: 1.0, t_out=lambda i: 4.0)
+    unit = PlanRoom(name="Gangen", t_now=22.0, t_min=-99.0, heat_now=0.0, heat_delayed=0.0, cool_per_hk=0.0, margin=0.3)
+    base = dict(name="Værelse", t_now=18.0, t_min=19.5, heat_now=0.0, heat_delayed=0.0, cool_per_hk=0.0, margin=0.3)
+    fixed = PlanRoom(**base, neighbours=[(0.10, 22.0, "Gangen", None)])
+    vary = PlanRoom(**base, neighbours=[(0.10, 22.0, "Gangen", None, [0.10, 0.10, 0.10, 0.02, 0.02, 0.02])])
+    q = [0.0] * 6
+    a, b = simulate_rooms([unit, fixed], hs, q)["Værelse"], simulate_rooms([unit, vary], hs, q)["Værelse"]
+    assert a[:3] == b[:3] and b[5] < a[5] - 0.2 and b[3] - b[2] < 0.3 * (a[3] - a[2])  # de sidste tre timer trækker en femtedel
+    assert nb_k(vary.neighbours[0], 0) == 0.10 and nb_k(vary.neighbours[0], 4) == 0.02 and nb_k(vary.neighbours[0], 40) == 0.02
+    assert nb_k(fixed.neighbours[0], 4) == 0.10 and nb_k((0.05, 20.0), 3) == 0.05
+
+
 def test_preload_window_shows_red_with_quarters() -> None:
     """Rød med kvarterer: planen regner i hele timer (blokeret 9–17), men vinduet viser den røde periodes præcise start
     og slut (08:30–17:15), når de røde perioder kendes."""

@@ -64,7 +64,9 @@ class PlanRoom:
     free_per_h: float = 0.0  # gratis varme °C pr. time
     margin: float = 0.3  # usikkerhed (°C) – rummet skal holdes over min + margin
     accuracy: float = 0.0  # rummodellens ærlige præcision (°C) uden loft – tjekkets afvigelsesgrænse
-    # Nabozoner: (°C pr. time pr. grad, naboens temperatur nu[, naboens navn[, naboens forudsigelse time for time]]).
+    # Nabozoner: (°C pr. time pr. grad, naboens temperatur nu[, naboens navn[, naboens forudsigelse time for time[,
+    # koblingen time for time]]]). Det femte led (0.78.1) afløser det faste tal i forudsigelsen, når koblingen ikke er
+    # den samme i alle timer – fx ventilationen, der kun må køre langsomt om natten.
     # Er naboen et rum i samme simulering (navnet), følger dens temperatur med time for time; ellers bruges dens egen
     # forudsigelse (fx fra en anden varmekildes plan), og først derefter temperaturen nu som fast værdi (0.45.0 – før
     # stod naboen stille på temperaturen nu i hele perioden, så rum ved siden af en luft-luft-pumpe blev regnet 1–2,5 °C
@@ -400,6 +402,12 @@ def seen_now(r: PlanRoom, rooms: list[PlanRoom]) -> float:
     return r.t_now if unit is None else via_seen(r.t_now, unit, via_lift_at(r, 0), r.via_cap)
 
 
+def nb_k(nb: tuple[Any, ...], i: int) -> float:
+    """Koblingen til en nabo i time ``i``: time for time, når den er givet (femte led), ellers det faste tal."""
+    ks = nb[4] if len(nb) > 4 else None
+    return float(ks[min(i, len(ks) - 1)]) if ks else nb[0]
+
+
 def neighbour_pull(r: PlanRoom, t: float, i: int, start: dict[str, float]) -> float:
     """Naboernes træk på rummet i time ``i`` (°C): Σ k × (naboens temperatur ved timens begyndelse − rummets).
 
@@ -407,11 +415,11 @@ def neighbour_pull(r: PlanRoom, t: float, i: int, start: dict[str, float]) -> fl
     timen før, time 0 = temperaturen nu); ellers temperaturen nu som fast værdi."""
     if not r.neighbours:
         return 0.0
-    ks = sum(abs(nb[0]) for nb in r.neighbours)
+    ks = sum(abs(nb_k(nb, i)) for nb in r.neighbours)
     f = NB_MAX_PULL / ks if ks > NB_MAX_PULL else 1.0
     pull = 0.0
     for nb in r.neighbours:
-        k, tn = nb[0], nb[1]
+        k, tn = nb_k(nb, i), nb[1]
         name = nb[2] if len(nb) > 2 else None
         series = nb[3] if len(nb) > 3 else None
         if name is not None and name in start:

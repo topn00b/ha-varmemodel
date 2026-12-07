@@ -32,6 +32,7 @@ from .const import (
     CONF_DHW_TARGET,
     CONF_DHW_TEMP,
     CONF_ELECTRICITY,
+    CONF_OUTDOOR,
     CONF_PLANT_ROOM,
     DHW_CONTROL,
     DHW_FINISH_CHECK_S,
@@ -76,7 +77,8 @@ class DhwControl:
             return None
         end = dt_util.utcnow()
         start = end - timedelta(days=10)
-        ids = [e for e in (tank, dhw, tgt, comp, heat_e, heat_p, wm) if e]
+        out_e = self._id(CONF_OUTDOOR)
+        ids = [e for e in (tank, dhw, tgt, comp, heat_e, heat_p, wm, out_e) if e]
         res = history.get_significant_states(self.hass, start, end, ids, include_start_time_state=True, significant_changes_only=False)
         temps = [(z.last_updated.timestamp(), v) for z in res.get(tank, []) if isinstance(z, State) and (v := _num(z.state)) is not None]
         ch = [(z.last_changed.timestamp(), z.state == "on") for z in res.get(dhw, []) if isinstance(z, State) and z.state not in ("unknown", "unavailable")] if dhw else []
@@ -114,7 +116,9 @@ class DhwControl:
         prev = (self.air.get(f"dhw:{s.sid}") or {}).get("model")
         m = learn_tank(temps, runs, lambda ts: dt_util.as_local(dt_util.utc_from_timestamp(ts)).hour, plant if plant is not None else 20.0,
                        targets=targets or None, el=cum or None, prev=TankModel.from_dict(prev) if prev else None,
-                       gap_runs=hp_runs if heat_e else None, water=water or None)
+                       gap_runs=hp_runs if heat_e else None, water=water or None,
+                       out=[(z.last_updated.timestamp(), v) for z in res.get(out_e, []) if isinstance(z, State) and (v := _num(z.state)) is not None]
+                       if out_e else None)
         if comp and runs:
             # Pausen i rumvarmen, når en opvarmning slutter (kompressoren står ved skiftet tilbage)
             cc = [(z.last_changed.timestamp(), z.state == "on") for z in res.get(comp, []) if isinstance(z, State) and z.state not in ("unknown", "unavailable")]
@@ -262,7 +266,7 @@ class DhwControl:
             # en delvist fri time kan bruges, når den frie del ligger først og er lang nok til en opvarmning
             return h.blocked or (h.free < 1 and (h.free_end or h.free * 60 < run_min))
 
-        hrs = [DhwHour(ts=h.ts, price=h.price, blocked=blocked(h), hour=dt_util.as_local(dt_util.utc_from_timestamp(h.ts)).hour) for h in hours
+        hrs = [DhwHour(ts=h.ts, price=h.price, blocked=blocked(h), hour=dt_util.as_local(dt_util.utc_from_timestamp(h.ts)).hour, t_out=h.t_out) for h in hours
                if h.ts + 3600 > now]
         if not hrs:
             return

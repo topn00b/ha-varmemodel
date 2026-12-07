@@ -4600,8 +4600,8 @@ async def test_ventilation_sees_the_door_and_the_jump_at_start(ha: HomeAssistant
     assert view["Loft"]["dør"] == "åben" and view["Loft"]["dør_ændret"] and view["Loft"]["tilstand"] == "sikker"
     assert view["Kvist"]["dør"] == "lukket" and view["Kvist"]["tilstand"] == "ingen" and view["Kvist"]["spring_sikker"]
     # rummets forudsigelse: koblingen til luften ved enheden er døren nu plus det, ventilationen lægger til, mens den kører
-    ref, door, fan = c.vent_coupling(s, "Loft")
-    assert ref == "sensor.rum_3" and door == lo["l_nu"] and fan == 0.0  # slukket
+    ref, door, fan, fan_h = c.vent_coupling(s, "Loft")
+    assert ref == "sensor.rum_3" and door == lo["l_nu"] and fan == 0.0 and set(fan_h) == {0.0} and len(fan_h) == 48  # slukket
     ha.states.async_set("select.vent_mode", "On", {"options": ["Auto", "Off", "On"]})
     assert abs(c.vent_coupling(s, "Loft")[2] - 5 * lo["k"]) < 1e-9 and c.vent_coupling(s, "Kvist")[2] == 0.0
     assert c.vent_coupling(s, "Reposen") is None
@@ -4612,6 +4612,21 @@ async def test_ventilation_sees_the_door_and_the_jump_at_start(ha: HomeAssistant
                                                        "neighbours": {c._label("sensor.rum_3"): {"per_h_k": 0.08}}}}  # noqa: SLF001
     pr = c._plan_room(r, s, 19.5)  # noqa: SLF001
     assert abs(pr.neighbours[0][0] - (0.08 + lo["l_nu"] + 5 * lo["k"])) < 1e-9
+    # 0.78.1: nattens og dagens højeste hastighed er ikke den samme – forudsigelsen regner ventilationen time for time. Den
+    # kører på 5 = dagens grænse nu, så den regnes på grænsen i hver time: 5 om dagen, 1 om natten (22–06)
+    ha.states.async_set("number.vent_speed", "5", {"min": 1, "max": 10})
+    c.settings.update({f"{air}.air_vent_day": "5", f"{air}.air_vent_night": "1", f"{air}.air_night_start": "22:00:00", f"{air}.air_night_end": "06:00:00"})
+    h0 = int(time.time() // 3600 * 3600)
+    night = [(x := dt_util.as_local(dt_util.utc_from_timestamp(h0 + j * 3600)).hour) >= 22 or x < 6 for j in range(48)]
+    if not night[0]:
+        fan_h = c.vent_coupling(s, "Loft")[3]
+        assert all(abs(x - (1 if n_ else 5) * lo["k"]) < 1e-4 for x, n_ in zip(fan_h, night))
+        pr = c._plan_room(r, s, 19.5)  # noqa: SLF001
+        assert len(pr.neighbours[0]) == 5 and abs(pr.neighbours[0][4][night.index(True)] - (0.08 + lo["l_nu"] + lo["k"])) < 1e-4
+        # efter behov under grænsen (hastighed 3 af højst 5): hastigheden nu, dog aldrig over timens grænse
+        ha.states.async_set("number.vent_speed", "3", {"min": 1, "max": 10})
+        assert all(abs(x - (1 if n_ else 3) * lo["k"]) < 1e-4 for x, n_ in zip(c.vent_coupling(s, "Loft")[3], night))
+        ha.states.async_set("number.vent_speed", "5", {"min": 1, "max": 10})
     a["vent_fit"] = {**fit, "rum": {}}
     assert c._plan_room(r, s, 19.5).neighbours[0][0] == 0.08  # noqa: SLF001 – intet lært: rummodellens tal, som før
 

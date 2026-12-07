@@ -19,6 +19,9 @@ GRID = 0.1  # °C: planens opløsning for tanktemperaturen (følerens)
 USE_MIN = 0.1  # °C: en time på døgnet, hvor forbruget i gennemsnit tager mindst så meget (følerens opløsning), er brugstid
 LOSS_WIN, LOSS_MIN = 6, 4  # timer: vinduet, tabet i ro måles over, og det korteste rolige stræk, der tæller
 T_LO, T_HI = 5.0, 70.0  # planens temperaturområde
+# El pr. °C mod udetemperaturen (0.78.1): mindst så mange opvarmninger over mindst så mange °C ude; gemt i højst så mange døgn
+EL_OUT_MIN_N, EL_OUT_MIN_SPAN, EL_OUT_DAYS, EL_OUT_KEEP = 12, 5.0, 120, 300
+EL_OUT_MAX = 2.0  # planen regner højst med dobbelt/halv el pr. °C af den grund
 
 
 @dataclass
@@ -38,6 +41,13 @@ class TankModel:
     hours: int = 0  # timer i ro, tab og forbrug er lært af
     runs: int = 0  # opvarmninger, opvarmning, el og startgrænse er lært af
     dry: int = 0  # rolige vinduer uden vandforbrug ifølge vandmåleren, tabet er lært af (0 = uden vandmåler, 0.56.0)
+    # Udetemperaturen (0.78.1): el pr. °C ændrer sig med så stor en andel pr. °C ude omkring ``el_ref`` (negativ = billigere
+    # i mildt vejr). 0 = ikke lært: bruges kun, når opvarmningerne selv viser det sikkert (se ``el_out_fit``).
+    el_out: float = 0.0
+    el_ref: float = 0.0
+    el_n: int = 0  # opvarmninger, sammenhængen er lært af
+    # de opvarmninger, varmepumpen har lavet alene: (tidspunkt, ude, kWh el pr. °C) – gemt, så vejret når at skifte
+    obs: list[list[float]] = field(default_factory=list)
 
     def use(self) -> list[bool]:
         """Brugstiden: de timer på døgnet, hvor der bruges varmt vand (lært af tankens fald). Før noget er lært: alle."""
@@ -48,13 +58,49 @@ class TankModel:
         d["draw"] = [round(x, 2) for x in self.draw]
         return d
 
+    def el_at(self, t_out: float | None) -> float:
+        """kWh el pr. °C ved udetemperaturen ``t_out`` – det lærte tal, når udetemperaturen ikke er kendt eller ikke lært."""
+        if t_out is None or not self.el_out:
+            return self.el
+        return self.el * min(EL_OUT_MAX, max(1 / EL_OUT_MAX, 1 + self.el_out * (t_out - self.el_ref)))
+
     @classmethod
     def from_dict(cls, d: dict[str, Any] | None) -> TankModel:
         d = d or {}
-        m = cls(**{k: d[k] for k in ("loss", "amb", "heat", "el", "gap", "gap_t", "pause", "hours", "runs", "dry") if d.get(k) is not None})
+        m = cls(**{k: d[k] for k in ("loss", "amb", "heat", "el", "gap", "gap_t", "pause", "hours", "runs", "dry", "el_out", "el_ref", "el_n") if d.get(k) is not None})
         if isinstance(d.get("draw"), list) and len(d["draw"]) == 24:
             m.draw = [float(x) for x in d["draw"]]
+        if isinstance(d.get("obs"), list):
+            m.obs = [[float(v) for v in x[:3]] for x in d["obs"] if isinstance(x, (list, tuple)) and len(x) >= 3]
         return m
+
+
+def el_out_fit(obs: list[list[float]]) -> tuple[float, float, int]:
+    """El pr. °C mod udetemperaturen, lært af opvarmningerne selv: (andel pr. °C ude, udetemperaturen i midten, antal).
+
+    En ret linje gennem (ude, kWh el pr. °C) med én runde, hvor det, der ligger mere end tre spredninger fra linjen, tages
+    ud (en opvarmning, hvor nogen brugte vand imens). Bruges kun, når der er mindst ``EL_OUT_MIN_N`` opvarmninger over
+    mindst ``EL_OUT_MIN_SPAN`` °C ude, og hældningen er mindst to standardfejl fra nul – ellers (0, 0, antal)."""
+    pts = [(x[1], x[2]) for x in obs if x[2] > 0]
+    fit = None
+    for _round in range(2):
+        n = len(pts)
+        if n < EL_OUT_MIN_N or max(p[0] for p in pts) - min(p[0] for p in pts) < EL_OUT_MIN_SPAN:
+            return 0.0, 0.0, n
+        mx, my = sum(p[0] for p in pts) / n, sum(p[1] for p in pts) / n
+        sxx = sum((p[0] - mx) ** 2 for p in pts)
+        b = sum((p[0] - mx) * (p[1] - my) for p in pts) / sxx
+        res = [p[1] - my - b * (p[0] - mx) for p in pts]
+        sd = (sum(r * r for r in res) / max(1, n - 2)) ** 0.5
+        fit = (b, mx, my, sd / sxx ** 0.5, n)
+        keep = [p for p, r in zip(pts, res) if abs(r) <= 3 * sd + 1e-9]
+        if len(keep) == n:
+            break
+        pts = keep
+    b, mx, my, se, n = fit
+    if my <= 0 or abs(b) < 2 * se:
+        return 0.0, 0.0, n
+    return round(b / my, 4), round(mx, 1), n
 
 
 def _at(series: list[tuple[float, float]], t: float) -> float | None:
@@ -70,7 +116,7 @@ def _at(series: list[tuple[float, float]], t: float) -> float | None:
 def learn_tank(temps: list[tuple[float, float]], runs: list[tuple[float, float]], hour_of: Any, amb: float = 20.0,
                targets: list[tuple[float, float]] | None = None, el: list[tuple[float, float]] | None = None,
                prev: TankModel | None = None, gap_runs: list[tuple[float, float]] | None = None,
-               water: list[tuple[float, float]] | None = None) -> TankModel:
+               water: list[tuple[float, float]] | None = None, out: list[tuple[float, float]] | None = None) -> TankModel:
     """Tankens model ud fra målinger.
 
     ``temps``: (tidspunkt, tanktemperatur) i tidsrækkefølge. ``runs``: (start, slut) for varmepumpens opvarmninger.
@@ -82,6 +128,9 @@ def learn_tank(temps: list[tuple[float, float]], runs: list[tuple[float, float]]
     Med en vandmåler (0.56.0) tæller kun timer, hvor måleren stod stille i timen og timen før (koldt vand, der er løbet
     ind, når først føleren lidt efter), med i tabets vinduer, og tabet er medianen af dem: vinduerne er rolige, så den
     laveste fjerdedel ville undervurdere tabet. Står måleren stille i hele perioden, er den formentlig død og bruges ikke.
+
+    ``out`` (0.78.1): (tidspunkt, udetemperatur). De opvarmninger, varmepumpen lavede alene, gemmes med udetemperaturen
+    (``obs``, højst ``EL_OUT_DAYS`` døgn), og el pr. °C mod ude læres af dem (``el_out_fit``).
 
     - Tab og forbrug: for hver hel time uden opvarmning (og uden for timen efter en – føleren er forsinket) ses på
       faldet. Tabet i ro læres af vinduer på seks sammenhængende rolige timer (glidende, en time ad gangen; et kortere
@@ -140,6 +189,7 @@ def learn_tank(temps: list[tuple[float, float]], runs: list[tuple[float, float]]
         m.draw = [round(max(0.0, sum(by[k]) / len(by[k])), 2) if by.get(k) else 0.0 for k in range(24)]
         m.hours = len(rows)
     rates, els, gaps = [], [], []
+    new_obs: list[list[float]] = []
     for a, b in runs:
         if b - a < 300:
             continue
@@ -156,11 +206,20 @@ def learn_tank(temps: list[tuple[float, float]], runs: list[tuple[float, float]]
             e0, e1 = _at(el, a), _at(el, b + 300)
             if e0 is not None and e1 is not None and e1 > e0:
                 els.append((e1 - e0) / (y - x))
+                # varmepumpen alene (ingen elpatron lagt sammen med kørslen): med udetemperaturen midt i opvarmningen
+                alone = gap_runs is None or any(abs(a - ga) < 600 and abs(b - gb) < 600 for ga, gb in gap_runs)
+                if out and alone and (to := _at(out, (a + b) / 2)) is not None:
+                    new_obs.append([round(a), round(to, 1), round((e1 - e0) / (y - x), 4)])
     if rates:
         m.heat = round(median(rates), 3)
         m.runs = len(rates)
     if els:
         m.el = round(median(els), 3)
+    if out:
+        last = max((x[0] for x in new_obs), default=temps[-1][0])
+        old = [x for x in m.obs if x[0] > last - EL_OUT_DAYS * 86400 and not any(abs(x[0] - y[0]) < 600 for y in new_obs)]
+        m.obs = sorted(old + new_obs)[-EL_OUT_KEEP:]
+        m.el_out, m.el_ref, m.el_n = el_out_fit(m.obs)
     if gaps:
         # Opvarmninger, der lægges om natten, starter altid langt under målet – det mindste, der er set, er derfor kun en
         # øvre grænse for varmepumpens egen startgrænse: den sættes aldrig op af den grund (hverken over den forrige eller
@@ -222,6 +281,7 @@ class DhwHour:
     price: float  # kr pr. kWh el
     blocked: bool  # ingen opvarmning i timen (fx rød)
     hour: int  # lokal time på døgnet (til forbruget)
+    t_out: float | None = None  # forventet udetemperatur i timen (0.78.1) – el pr. °C følger den, når det er lært
 
 
 def finishing(fin: dict[str, Any] | None, run_on: bool, on: bool | None, tank: float, target: float | None, now: float,
@@ -307,7 +367,7 @@ def plan_dhw(hours: list[DhwHour], tank: float, m: TankModel, t_min: float, t_no
         til rådighed i timen – efter en eventuel opvarmning, før tab og forbrug)."""
         mins = kwh = 0.0
         if g is not None and t < g and (t <= g - m.gap + 1e-9 or (i == 0 and going)):
-            mins, kwh, t = (g - t) / m.heat if m.heat > 0 else 0.0, (g - t) * m.el, g
+            mins, kwh, t = (g - t) / m.heat if m.heat > 0 else 0.0, (g - t) * m.el_at(hours[i].t_out), g
         f = frac0 if i == 0 else 1.0
         return t - f * (m.loss * max(0.0, t - m.amb) + m.draw[hours[i].hour]), mins, kwh, t
 
@@ -327,13 +387,14 @@ def plan_dhw(hours: list[DhwHour], tank: float, m: TankModel, t_min: float, t_no
     # Det, der står i tanken, når perioden slutter, er ikke spildt – og det, der mangler, skal varmes bagefter: begge dele
     # regnes til periodens billigste pris. Ellers ville planen varme så tidligt som muligt (mindst løft nu) i stedet for
     # så sent som muligt (mindst tab), og skubbe regningen ud over periodens kant
-    cheap = min((h.price for h in hours if not h.blocked), default=0.0)
+    # (0.78.1: i kr pr. °C, så en mild time ikke ser billigere ud end det, tanken er værd bagefter)
+    cheap = min((h.price * m.el_at(h.t_out) for h in hours if not h.blocked), default=0.0)
     # Det, der står over grænsen, er kun det værd, der er tilbage af det, når vandet næste gang bruges (tabet i ro i timerne
     # frem til næste brugstime efter perioden) – ellers stod en opvarmning i periodens sidste billige time lige med ingen
     end_h = (hours[-1].hour + 1) % 24 if hours else 0
     wait = next((j for j in range(24) if use[(end_h + j) % 24]), 0)
     keep = (1 - min(max(m.loss, 0.0), 0.5)) ** wait
-    nxt: list[tuple[float, float]] = [(0.0, round(-(val(s) - bar) * m.el * cheap * (keep if val(s) > bar else 1.0), 3)) for s in range(size)]
+    nxt: list[tuple[float, float]] = [(0.0, round(-(val(s) - bar) * cheap * (keep if val(s) > bar else 1.0), 3)) for s in range(size)]
     choice: list[list[float | None]] = []
     for i in range(n - 1, -1, -1):
         cur: list[tuple[float, float]] = [INF] * size

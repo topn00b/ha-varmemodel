@@ -825,9 +825,14 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
                 # via dens seneste forudsigelse (en anden varmekildes plan). En anden føler (fx et uopvarmet rum uden model) står fast
                 is_room = any(rc["key"] == nb_eid for rc in self.rooms_cfg)
                 per = float(nb.get("per_h_k") or 0.0)
+                per_h: list[float] | None = None
                 if vent is not None and nb_eid == vent[0]:
-                    per = max(0.0, per + vent[1]) + vent[2]
-                nbs.append((per, tn, nb_name if is_room else None, self._nb_series(nb_name) if is_room else None))
+                    door = max(0.0, per + vent[1])
+                    per = door + vent[2]
+                    # (0.78.1) ventilationens hastighed time for time (nattens og dagens grænse) – kun når den ikke er ens
+                    if len(set(vent[3])) > 1:
+                        per_h = [round(door + x, 5) for x in vent[3]]
+                nbs.append((per, tn, nb_name if is_room else None, self._nb_series(nb_name) if is_room else None, *([per_h] if per_h else [])))
         acc = max(float(ex.get("accuracy_6h_k") or 0.3), float(ex.get("validated_6h_k") or 0.0))
         # Usikkerhed = rummodellens afprøvede præcision over 6 timer (data som de er; mindst 0,1 °C for følerens opløsning)
         margin = max(0.1, acc)

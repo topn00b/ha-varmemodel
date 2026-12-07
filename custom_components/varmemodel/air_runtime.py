@@ -146,6 +146,7 @@ from .const import (
     AIR_VENT_SPEED_NEED,
     AIR_VENT_SPRING_MIN,
     AIR_VENT_SPRING_DV,
+    VENT_FC_HOURS,
     AIR_VENT_SPRING_S,
     AIR_VENT_SWITCH,
     CONF_ASSIST,
@@ -298,10 +299,14 @@ class AirControl:
                 out.append(r)
         return out, why
 
-    def vent_coupling(self, s: SourceState, name: str) -> tuple[str, float, float] | None:
+    def vent_coupling(self, s: SourceState, name: str) -> tuple[str, float, float, list[float]] | None:
         """Et ventilationsrums kobling til luften ved enheden, som den er nu (0.77.0) – til rummets forudsigelse: (føleren ved
         enheden, rettelsen til rummodellens nabo-led – døren, som den har stået de seneste timer – og det, ventilationen
-        lægger til med den hastighed, den kører med nu; begge pr. time pr. °C). None for andre rum, og før noget er lært."""
+        lægger til med den hastighed, den kører med nu; begge pr. time pr. °C). None for andre rum, og før noget er lært.
+
+        Fjerde led (0.78.1): det, ventilationen lægger til time for time fra denne time (``VENT_FC_HOURS`` timer) – nattens
+        og dagens højeste hastighed er ikke den samme. Kører den på timens grænse nu, regnes den på grænsen i hver time;
+        kører den lavere (efter behov), regnes hastigheden nu, dog aldrig over timens grænse. Står den, er det 0."""
         if not s.conf.get(CONF_ASSIST):
             return None
         names = {x.strip() for x in str(self.air_setting(s, AIR_VENT_ROOMS) or "").split("+") if x.strip()}
@@ -313,8 +318,16 @@ class AirControl:
         if self.air_assist(s):
             sp = s.conf.get(CONF_ASSIST_SPEED)
             v = (self._state_num(sp) or 0.0) if sp else 1.0
-        fan = max(0.0, float(f["k"])) * v if vent_state(f, AIR_VENT_FIT_MIN_N, AIR_VENT_FIT_SE) in ("sikker", "usikker") else 0.0
-        return ref, float(f.get("l_brug", f["l"])), fan
+        kf = max(0.0, float(f["k"])) if vent_state(f, AIR_VENT_FIT_MIN_N, AIR_VENT_FIT_SE) in ("sikker", "usikker") else 0.0
+        ns, ne = str(self.air_setting(s, "air_night_start")), str(self.air_setting(s, "air_night_end"))
+        h0 = int(time.time() // 3600 * 3600)
+        tops = []
+        for j in range(VENT_FC_HOURS):
+            lt = dt_util.as_local(dt_util.utc_from_timestamp(h0 + j * 3600))
+            tops.append(_num(self.air_setting(s, AIR_VENT_NIGHT if is_night(lt.hour * 60 + lt.minute, ns, ne) else AIR_VENT_DAY)))
+        at_top = v > 0 and tops[0] is not None and v >= tops[0] - 1e-9
+        speeds = [0.0 if v <= 0 else v if tp is None else tp if at_top else min(v, tp) for tp in tops]
+        return ref, float(f.get("l_brug", f["l"])), kf * v, [round(kf * x, 5) for x in speeds]
 
     def _vent_speed(self, s: SourceState, a: dict[str, Any], rooms: list[Any], pre: dict[str, float], g: float, t_out: float | None,
                     top: float | None, running: bool, boost: bool) -> dict[str, Any]:
