@@ -1223,35 +1223,23 @@ def test_open_part_waits_when_even_the_top_flow_cannot_carry_the_lowest_power() 
     assert "kan ikke tage varmepumpens laveste effekt" in p.reason and "højeste fremløb" in p.reason
 
 
-def test_priority_decides_whether_to_heat_rooms_that_are_warm_enough() -> None:
-    """0.68.0: rum uden telestat får varmen, også når de er varme nok (over gulv + bånd). Prioriteten afgør, hvor meget af
-    varmen der skal gå til rum, som mangler den: økonomi halvdelen, balance en fjerdedel, komfort intet krav. Her er kun
-    badet (17 % af varmen i de åbne kredse) under gulvet, mens stue og gang er varme nok."""
-    eco, bal, com = (_open_house_case(stue=21.3, gang=21.4, bad=19.8, priority=x) for x in ("economy", "balance", "comfort"))
-    for p, need in ((eco, "økonomi kræver 50 %"), (bal, "balance kræver 25 %")):
-        assert p.hours[0]["heat_kw"] == 0 and p.hours[0].get("lukket")
-        assert "rummene er varme nok – kun 17 % af varmen" in p.reason and need in p.reason
-        assert "Bad går under gulvet imens – det accepteres" in p.reason
-        assert any(x["heat_kw"] > 0 for x in p.hours[:6])  # når stuen er nede ved gulv + bånd, varmes der igen
-    assert com.hours[0]["heat_kw"] > 0 and "varme nok" not in com.reason and min(com.rooms["Bad"]) > min(eco.rooms["Bad"]) + 0.3
-    # badet og gangen under (36 % af varmen): nok til balance, ikke til økonomi
-    two = {x: _open_house_case(stue=21.3, gang=20.4, bad=19.8, priority=x).hours[0]["heat_kw"] for x in ("economy", "balance")}
-    assert two["economy"] == 0 and two["balance"] > 0
+def test_all_priorities_heat_while_it_is_cheap() -> None:
+    """0.80.0 (brugeren 7/12-2026: »Hvis ikke vi varmer huset imens det er billigt, så er det jo en absolut selvmodsigelse –
+    den regel må ud«): kravet om, at en vis del af varmen skal gå til rum, der mangler den, er væk. Her er kun badet under
+    gulvet, mens stue og gang er varme nok: alle tre trin varmer i de billige timer – ingen venter."""
+    for x in ("economy", "balance", "comfort"):
+        p = _open_house_case(stue=21.3, gang=21.4, bad=19.8, priority=x)
+        assert p.hours[0]["heat_kw"] > 0 and not p.hours[0].get("lukket") and not p.useful_wait
+        assert "varme nok" not in p.reason and "accepteres" not in p.reason
 
 
-def test_economy_heats_warm_rooms_when_waiting_costs_more() -> None:
-    """0.68.0: at vente på, at varme rum falder ned i båndet, er en økonomiregel. Koster ventetiden mere, end den sparer –
-    de billige timer går, mens rummene er varme nok, og varmen må købes i de dyre timer bagefter – gælder den ikke: der
-    varmes, mens strømmen er billig, og økonomi ender ikke dyrere end komfort for de samme rum."""
+def test_economy_is_never_dearer_than_comfort_for_warm_rooms() -> None:
+    """Varme rum: der varmes, mens strømmen er billig, og økonomi ender ikke dyrere end komfort for de samme rum (0.79.0:
+    økonomi køber ikke usikkerheden i de dyre timer)."""
     eco, bal, com = (_open_house_case(stue=21.3, gang=21.4, bad=21.2, priority=x) for x in ("economy", "balance", "comfort"))
     for p in (eco, bal):
         assert sum(1 for x in p.hours[:6] if x["heat_kw"] > 0) >= 5 and not p.useful_wait and p.deficit == 0
-        assert "varmer, mens rummene er varme nok" in p.reason and "kr billigere end at vente" in p.reason
-        assert p.cost_kr <= com.cost_kr  # (0.79.0: økonomi køber ikke usikkerheden i de dyre timer – billigere end komfort)
-    assert "billigere end at vente" not in com.reason
-    # sparer ventetiden penge (kun et lille rum mangler varme, og det koster mere at varme for det), venter økonomi som før
-    cold = {x: _open_house_case(stue=21.3, gang=21.4, bad=19.8, priority=x) for x in ("economy", "comfort")}
-    assert cold["economy"].useful_wait and cold["economy"].cost_kr < cold["comfort"].cost_kr - 5
+        assert p.cost_kr <= com.cost_kr
 
 
 def test_loops_share_the_heat_between_the_open_circuits() -> None:
@@ -1285,7 +1273,7 @@ def test_choices_come_from_each_priority_s_own_plan() -> None:
     eco, bal, com = (_open_house_case(stue=21.3, gang=21.4, bad=19.8, priority=x) for x in ("economy", "balance", "comfort"))
     rows = merge_choices(eco, bal, com)
     assert [r["trin"] for r in rows] == ["economy", "balance", "comfort"] and {r["rum"] for r in rows} == {"Bad"}
-    assert rows[2]["kr"] == com.cost_kr > rows[1]["kr"] == bal.cost_kr and rows[2]["under"] < rows[1]["under"]
+    assert rows[2]["kr"] == com.cost_kr and rows[1]["kr"] == bal.cost_kr
     assert merge_choices(eco, bal)[2]["kr"] == bal.cost_kr  # uden egen plan: som før, fra den fulde plan
 
 
@@ -1732,3 +1720,10 @@ def test_the_margin_is_only_bought_in_the_cheap_hours() -> None:
     # Under selve gulvet varmes der straks – også i en dyr time
     cold = PlanRoom("Bad", t_now=19.9, t_min=20.0, heat_now=0.05, heat_delayed=0.0, cool_per_hk=0.0, margin=0.3)
     assert sum(h["heat_kw"] for h in make_plan(hs, M, [cold], 20.0, priority="economy").hours[:6]) > 0
+    # … medmindre brugeren lader rummene gå under gulvet i røde timer (her 1,0 °C): så venter økonomi også i de dyre timer
+    # på de billige (0.80.0) – og siger det. Er rummet længere nede end det, varmes der straks.
+    wait = make_plan(hs, M, [cold], 20.0, priority="economy", red_allowance=1.0)
+    assert sum(h["heat_kw"] for h in wait.hours[:6]) == 0 and sum(h["heat_kw"] for h in wait.hours[6:]) > 0
+    assert "må gå op til 1.0 °C under gulvet, til de billige timer kommer" in wait.reason and wait.deficit == 0
+    deep = PlanRoom("Bad", t_now=18.8, t_min=20.0, heat_now=0.05, heat_delayed=0.0, cool_per_hk=0.0, margin=0.3)
+    assert sum(h["heat_kw"] for h in make_plan(hs, M, [deep], 20.0, priority="economy", red_allowance=1.0).hours[:6]) > 0
