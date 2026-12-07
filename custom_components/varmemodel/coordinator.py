@@ -24,7 +24,7 @@ from homeassistant.util import dt as dt_util
 
 from . import aggregate as agg
 from .air_runtime import AirControl
-from .calibration import wind_terms
+from .calibration import plan_cop, wind_terms
 from .common import (
     EST_MARGIN_MAX,
     HOLD_S,
@@ -1322,13 +1322,8 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
                 # Varmecentralens tab til jorden lægges til husets behov som negativ gratis varme
                 gains_w=float(((a.get("heat_loss") or {}).get("extra") or {}).get("gains_w") or 0.0) - self._plant_loss_w(),
                 p_max=v("max_power", 6.0), p_min=min(v("min_power", 2.0), v("max_power", 6.0) * 0.8),
-                # Til planlægning må høj effekt eller højt fremløb aldrig gøre COP bedre (fysik). Et positivt
-                # effektled i kalibreringen skyldes koldt gulv efter pauser (lav retur), ikke effekten selv.
-                # Er effektleddet positivt, holdes det fast ved 4 kW (kalibreringens referenceeffekt), så niveauet passer.
-                # (effektleddet står pr. kW varme i planens enhed: modellens kW er planens ÷ forholdet, så det ganges ikke med)
-                cop=(lf * hu * (float(st_extra.get("a", 3.0)) + max(float(st_extra.get("d", 0.0)), 0.0) * 4.0),
-                     lf * hu * float(st_extra.get("b", 0.15)), lf * hu * min(float(st_extra.get("c", -0.04)), 0.0),
-                     lf * min(float(st_extra.get("d", 0.0)), 0.0)),
+                # COP efter ude, fremløb og effekt, som huset har målt den (0.73.0: også effektleddet – se ``plan_cop``)
+                cop=plan_cop(st_extra, lf, hu),
                 # Gulvets typiske afgivelse (median) – 25 %-fraktilen gav et urealistisk højt fremløb
                 emission_kw_k=float(((a.get("emission") or {}).get("extra") or {}).get("median") or v("emission", 0.25)),
                 flow_c0=v("flow_learned", 34.0),

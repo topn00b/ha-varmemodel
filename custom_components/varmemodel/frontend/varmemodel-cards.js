@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.72.0';
+  const VERSION = '0.73.0';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -2062,7 +2062,7 @@
       // Målet, der faktisk står i varmepumpen; venter et nyt (fx forvarmning, der højst ændres hvert kvarter): »→ 35 °C kl. 13:47«
       const want = fs.mål_nu ?? fs.mål, inVp = fs.mål_vp;
       const op = fs.opvarmning || null;
-      const opNu = op && op.aktiv && !fs.slukket ? `opvarmning (${OPT_NAMES[op.trin] || op.trin}${op.fuld_nu ? ' – mere effekt, billigere' : ''}): retur + ${fmt((op['løft'] ?? 0) + (op.trim || 0), 0)} °C` : null;
+      const opNu = op && op.aktiv && !fs.slukket ? `opvarmning (${op.plan_nu ? 'planens effekt i timen' : (OPT_NAMES[op.trin] || op.trin) + (op.fuld_nu ? ' – mere effekt, billigere' : '')}): retur + ${fmt((op['løft'] ?? 0) + (op.plan_nu ? 0 : op.trim || 0), 0)} °C` : null;
       const why = værn || opNu || (fs.forvarmer ? `forvarmer +${fmt(fs.forvarmer, 0)} °C (søgning ${fmt(fs.mål, 0)})` : 'søger laveste');
       // Opvarmning: prioritetens løft over returen (lært) – så hårdt presses varmepumpen på vej mod planens fremløb
       let opBox = '';
@@ -2079,7 +2079,7 @@
         const efBox = ef ? `<div class="sm" style="margin-top:6px"><b>Økonomi: rolig drift eller mere effekt?</b> Planen regner begge ud med gulvet, som det står, og de samme rum.</div><div class="wrap"><table>${efRow(`rolig drift (højst ca. ${fmt(ef.kw, 1)} kW)`, ef.rolig, ef.valg === 'rolig')}${efRow(ef.fuld.timer_fuld ? `mere effekt i ${ef.fuld.timer_fuld} ${ef.fuld.timer_fuld === 1 ? 'time' : 'timer'} (op til ${fmt(ef.fuld.kw, 1)} kW)` : 'mere effekt i billigere timer', ef.fuld, ef.valg === 'fuld')}</table></div><div class="sm mut">${ef.valg === 'fuld' ? `Mere effekt sparer ${fmt(ef.spar, 1)} kr.` : esc(da((ef.grund || '').replace(/^./, (c) => c.toUpperCase())) + '.')} Mere effekt bruges kun, når den sparer mindst 1 kr og 5 %.</div>` : '';
         opBox = (op.rummene_bestemmer ? `<div class="sm amber" style="margin-top:6px">Trinnets effekt dækker ikke husets behov nu (${fmt(op.behov_kw, 1)} kW) med margen – rummene bestemmer selv.</div>` : '')
           + `<details id="fsLift"><summary class="sm">${esc(head)}</summary><div class="sm" style="margin-top:4px">Så højt står målet over returen på vej mod planens fremløb: ${lv('economy')} · ${lv('balance')} · ${komf}.${esc(nu)}</div><div class="wrap"><table><tr><th class="n">mål over retur</th><th class="n">varme</th><th class="n">portioner</th></tr>${tab}</table></div>`
-          + `<div class="sm mut" style="margin-top:4px">Varmepumpen regulerer selv fremløbet til målet, så løftet over returen bestemmer effekten. Median af husets egne 5-minutters portioner i stabil drift${op['lært'] ? `, lært ${esc(when(op['lært']))}` : ''}. Økonomi: løftet, der giver 15 % over den laveste effekt, varmepumpen holder stabilt – lavere taber den, højere koster mere pr. kWh varme og giver flere afrimninger. Balance: midt imellem det og dens største effekt. Fremløbet følger returen op, til planens mål er nået; opstartsløft og stopværn gælder stadig.</div>${efBox}</details>`;
+          + `<div class="sm mut" style="margin-top:4px">Varmepumpen regulerer selv fremløbet til målet, så løftet over returen bestemmer effekten. Median af husets egne 5-minutters portioner i stabil drift${op['lært'] ? `, lært ${esc(when(op['lært']))}` : ''}. Økonomi: løftet, der giver effekten midt i varmepumpens område – mellem den laveste, den holder stabilt, og den største. Har planen lagt mindre i timen, følger løftet planens effekt ned; mere bruges kun, når det er billigere. Balance: midt imellem økonomiens effekt og den største. Fremløbet følger returen op, til planens mål er nået; opstartsløft og stopværn gælder stadig.</div>${efBox}</details>`;
       }
       const pend = !fs.slukket && inVp != null && want != null && Math.abs(want - inVp) >= 1;
       // Gulvenes neutrale retur: returen ved fordeleren, når gulvkredsen cirkulerer uden varme – bunden for målet er den + 3 °C

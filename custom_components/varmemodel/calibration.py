@@ -104,6 +104,7 @@ MAX_FLOW_SPACE_HEATING = 40.0  # over det er det typisk varmt vand
 COP_LIMITS = (1.0, 7.5)  # timer udenfor er målefejl
 MIN_Q_NO_COMP = 2.5  # kWh: fuld driftstime, når kompressordata mangler
 PRIOR_COP_PER_K_FLOW = -0.08  # ca. −2,5 % pr. grad fremløb ved COP ~3,2
+COP_REF_KW = 4.0  # effekten, COP-modellens værdi står ved – og den, et utydeligt effektled holdes fast ved
 
 
 # ---------------------------------------------------------------- hjælpere
@@ -355,8 +356,17 @@ def fit_emission(hours: list[Hour], min_n: int = 20) -> Fit:
 
 
 # ---------------------------------------------------------------- effekt
+LOW_POWER_N = 3  # så mange hele timer skal varmepumpen have holdt en effekt, før den regnes for stabil
+
+
 def fit_power(hours: list[Hour], min_n: int = 20) -> tuple[Fit, Fit]:
-    """Maks. effekt (90 %-fraktil) og laveste stabile effekt (10 %-fraktil) i fulde driftstimer."""
+    """Maks. effekt (90 %-fraktil af fulde driftstimer) og laveste stabile effekt.
+
+    Laveste stabile effekt (0.73.0) er den laveste effekt, kompressoren har holdt i hele timer med ren rumvarme: den
+    ``LOW_POWER_N``. laveste time, så en enkelt eller to timer (en målefejl, et udfald) ikke bestemmer. Timer med afrimning
+    eller en umulig COP tæller ikke. Det er en måling af, hvad varmepumpen kan – ikke af, hvordan den plejer at blive kørt.
+    Før var tallet 10 %-fraktilen af de hele timer: den fulgte styringens egen drift. Kørte styringen aldrig lavt, steg
+    tallet – og med det planens mindste portion og det rolige område – selv om varmepumpen kunne gå meget længere ned."""
     full = [h for h in hours if h.q is not None and h.q > 0.3 and _space_heating(h)
             and (h.comp is None or h.comp >= 55)]
     q = [h.q for h in full]
@@ -370,10 +380,15 @@ def fit_power(hours: list[Hour], min_n: int = 20) -> tuple[Fit, Fit]:
     if len(known) < min_n:
         return pmax, Fit(None, len(known), t_out_min=lo, t_out_max=hi, note="for få timer med kompressordata")
     qk = [h.q for h in known]
-    ek = [h.e for h in known if h.e is not None]
     klo, khi = _range([h.t_out for h in known if h.t_out is not None])
-    pmin = Fit(round(quantile(qk, 0.1), 2), len(qk), None, None, klo, khi, "fit",
-               {"el_kw_p10": round(quantile(ek, 0.1), 2) if ek else None, "value_is": "10 %-fraktil af varme i timer hvor kompressoren kørte hele timen"})
+    low = sorted((h for h in known if not (h.defrost and h.defrost > 0)
+                  and (h.e is None or (h.e > 0 and COP_LIMITS[0] <= h.q / h.e <= COP_LIMITS[1]))), key=lambda h: h.q)
+    if len(low) < min_n:
+        return pmax, Fit(None, len(low), t_out_min=klo, t_out_max=khi, note="for få hele timer uden afrimning")
+    at = low[LOW_POWER_N - 1]
+    pmin = Fit(round(at.q, 2), len(low), None, None, klo, khi, "fit",
+               {"el_kw": round(at.e, 2) if at.e is not None else None, "typisk_lav_kw": round(quantile(qk, 0.1), 2),
+                "value_is": f"den laveste effekt, kompressoren har holdt i mindst {LOW_POWER_N} hele timer med ren rumvarme"})
     return pmax, pmin
 
 
@@ -793,7 +808,7 @@ def fit_cop_steady(slots: list[Slot], min_n: int = 100, min_runs: int = 20) -> F
     m0 = [max(1.2, a + b * x.t_out + c * x.t_flow + d * p) for x, p in zip(s, kw)]
     level = sum(x.q / m for x, m in zip(s, m0)) / sum(x.e for x in s)
     a, b, c, d = a * level, b * level, c * level, d * level
-    p_ref = 4.0
+    p_ref = COP_REF_KW
     pred = [a + b * x.t_out + c * x.t_flow + d * p for x, p in zip(s, kw)]
     r2v, rmse = _r2_rmse(y, pred)
     cop_ref = a + b * 5 + c * 33 + d * p_ref
@@ -807,6 +822,27 @@ def fit_cop_steady(slots: list[Slot], min_n: int = 100, min_runs: int = 20) -> F
          "value_is": "COP i stabil drift ved 0 °C ude, 35 °C fremløb og 4 kW",
          "method": "5-minutters portioner fra 10 min efter start til afrimning, varmt vand eller stop; vægtet efter varme; usikkerhed pr. kørsel"},
     )
+
+
+def plan_cop(extra: dict[str, Any], loss: float = 1.0, unit: float = 1.0) -> tuple[float, float, float, float]:
+    """Planens COP-model (a, b, c, d) af den lærte i stabil drift (``fit_cop_steady``): COP = a + b·ude + c·fremløb + d·effekt.
+
+    Effektleddet d bruges, som huset har målt det, når det er tydeligt (mindst 2 standardfejl fra nul, regnet pr. kørsel) –
+    også når det er positivt (0.73.0). En varmepumpe bruger en fast effekt til cirkulationspumpe, blæser og styring, og
+    kompressoren er mindst effektiv på sit laveste; derfor kan varmen pr. kWh el være lige så god ved høj effekt som ved
+    lav, selv om fremløbet er højere. Før blev et positivt led holdt fast ved referenceeffekten (»høj effekt må aldrig gøre
+    COP bedre«). Så regnede planen lav effekt billigere, end den er – i huset bag integrationen 4–5 % pr. kW, og den målte
+    el lå 11 % over planens ved varmepumpens laveste effekt – og spørgsmålet »lavt og længe eller kort og hårdt« blev afgjort
+    af en antagelse i stedet for af målingerne.
+
+    Er leddet ikke tydeligt, holdes det fast ved ``COP_REF_KW``, så niveauet passer. Fremløbsleddet må aldrig være positivt.
+    ``loss``: faktoren for tabet ved opstart og afrimning (under 1). ``unit``: varmen i planens enhed ÷ varmemålerens –
+    effektleddet står pr. kW varme i planens enhed og ganges derfor ikke med den."""
+    a, b, c, d = (float(extra.get(k, v)) for k, v in (("a", 3.0), ("b", 0.15), ("c", -0.04), ("d", 0.0)))
+    se = extra.get("d_se_per_run")
+    if not (se is not None and float(se) > 0 and abs(d) >= 2 * float(se)):
+        a, d = a + d * COP_REF_KW, 0.0
+    return loss * unit * a, loss * unit * b, loss * unit * min(c, 0.0), loss * d
 
 
 HEAT_DAY_TOL = 0.15  # LG ÷ rør må flytte sig så meget fra niveauet, før dagen er et brud (0.62.0)
@@ -1019,7 +1055,7 @@ def frost_fade(cycles: list[dict[str, Any]], min_n: int = 6) -> dict[str, Any] |
 # bestemmer effekten: lille løft = rolig drift, stort løft = alt, hvad den kan. Sammenhængen læres af husets egne portioner.
 LIFT_MIN_N = 8  # så mange portioner skal en hel grad have, før den tæller
 LIFT_MIN_BANDS = 4  # så mange grader skal være målt, før løftet bruges
-ECO_OVER_MIN = 1.15  # det rolige område ligger lidt over den laveste effekt, varmepumpen kan holde (under den taber den)
+ECO_RANGE = 0.5  # det rolige område: så stor en del af varmepumpens effektområde (fra den laveste effekt, den holder, til den største)
 LIFT_FULL = 0.95  # »alt, hvad den kan«: det laveste løft, der giver så stor en del af den største målte effekt
 FADE_T_OUT = 3.0  # rimvejr: under så mange °C ude sætter rimen sig
 
@@ -1095,16 +1131,21 @@ def kw_at(table: list[list[float]], lift: float) -> float | None:
 def lift_levels(table: list[list[float]], p_min: float | None, p_max: float | None) -> dict[str, Any] | None:
     """Prioritetens løft under opvarmning – så hårdt må varmepumpen presses på vej mod planens fremløb:
 
-    - økonomi: det rolige område – løftet, der giver ``ECO_OVER_MIN`` × den laveste effekt, varmepumpen holder stabilt
-      (``p_min``). Lavere end det taber den (og stopper/starter); højere koster mere pr. kWh varme og giver flere afrimninger.
-    - balance: midt imellem den effekt og varmepumpens største (``p_max``).
+    - økonomi: det rolige område – den nederste halvdel (``ECO_RANGE``) af varmepumpens effektområde: løftet, der giver
+      effekten midt mellem den laveste, den holder stabilt (``p_min``), og den største (``p_max``). Det er det højeste,
+      økonomi kører med uden videre; planen må lægge mindre (ned til den laveste effekt), og mere kun, når det er billigere.
+    - balance: midt imellem den effekt og varmepumpens største.
     - komfort: intet loft – målet direkte (står ikke i svaret).
-    Løft i hele grader (varmepumpens trin). None, når tabellen ikke er lært, eller roligt og fuldt ikke kan skelnes."""
+    Løft i hele grader (varmepumpens trin). None, når tabellen ikke er lært, eller roligt og fuldt ikke kan skelnes.
+
+    (Før 0.73.0 var det rolige område 15 % over den laveste stabile effekt – dengang lært som den lave ende af, hvordan
+    varmepumpen plejede at køre. Nu er den laveste effekt varmepumpens egen, og det rolige område er sat ud fra dens
+    spændvidde; for et typisk anlæg er det samme løft som før.)"""
     if not table or not p_min or not p_max:
         return None
     top = table[-1][1]
     full = next(r[0] for r in table if r[1] >= LIFT_FULL * top)
-    eco_kw = p_min * ECO_OVER_MIN
+    eco_kw = p_min + ECO_RANGE * max(p_max - p_min, 0.0)
     le = lift_for(table, eco_kw)
     if le is None:
         return None

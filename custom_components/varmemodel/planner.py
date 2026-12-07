@@ -250,9 +250,19 @@ WAIT_GAIN_KR, WAIT_GAIN_SHARE = 1.0, 0.10
 # Økonomi og effekt (0.70.0, brugeren 6/12-2026: »Økonomi må godt køre mange timer ved lav effekt, hvis varme kWh/kr kan
 # forsvare det og det forbedrer økonomien i forhold til f.eks. at køre fuld gas i de 8 billigste timer«). Planen lægges
 # med varmepumpens rolige effekt som loft og prøver så mere effekt i billigere timer; holder den rummene lige så godt for
-# mindst så meget mindre, bruges den. Er den først valgt, holdes den, så længe den er billigere (ellers skifter planen
-# frem og tilbage om småpenge)
+# mindst så meget mindre, bruges den. Er den først valgt, holdes den, så længe den sparer ``FULL_KEEP`` af kravet (ellers
+# skifter planen frem og tilbage om småpenge – men den kører heller ikke hårdere for ingenting)
 FULL_GAIN_KR, FULL_GAIN_SHARE = 1.0, 0.05
+FULL_KEEP = 0.5
+# Når søgningen efter en billigere fordeling sammenligner to planer, ses rummene så mange timer længere frem end planens
+# egne timer (0.73.0): gulvets forsinkede varme fra de sidste timer virker først efter planens slutning – uden det ser
+# varme sidst i planen gratis ud at flytte frem, og en plan, der tømmer sine sidste timer, ser billigere ud, end den er
+TAIL_H = 6
+# En start koster (0.73.0): slid på kompressoren og den dårlige virkningsgrad i de første minutter. Når planen søger en
+# billigere fordeling, tæller hver start så mange kr – og en pause på højst ``GAP_MAX_H`` timer mellem to kørsler lukkes
+# med varmepumpens laveste effekt, når det er billigere end starten (samme pris som luft-luft-planens ``AIR_START_KR``)
+START_KR = 1.0
+GAP_MAX_H = 3
 # Så mange gennemregninger af rummene må forsøget højst bruge pr. plan (typisk 100–250; ca. 0,4 ms stykket): løber det
 # tør, gælder den bedste plan, der er fundet indtil da
 FULL_SIM_BUDGET = 1500
@@ -794,6 +804,18 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
         run = run + 1 if h.blocked else 0
         pre.append(min(PRELOAD_MAX, max(preload, 0.0) * run / 6))
 
+    tail = [replace(hours[-1], ts=hours[-1].ts + 3600 * (k + 1)) for k in range(TAIL_H)]
+
+    def sim_tail() -> dict[str, list[float]]:
+        """Rummene med planens varme, som den står – og ``TAIL_H`` timer efter planens slutning uden varme (vejret som i den
+        sidste time). Bruges, når søgningen sammenligner to planer (se ``TAIL_H``)."""
+        return simulate_rooms(rooms, hours + tail, q + [0.0] * TAIL_H, past_q, cr)
+
+    def floor_at(r: PlanRoom, i: int) -> float:
+        """Rummets krav ved udgangen af time i (gulv + usikkerhed + forvarmning) – efter planens slutning som i dens sidste time."""
+        j = min(i, n - 1)
+        return limit(r, j) + _mg(r, i) + pre[j]
+
     demand = [max(0.0, (model.heat_loss_w_k * h.loss * (target + (boost if i < boost_hours else 0.0) - h.t_out) - model.gains_w) / 1000
                   - h.sun_kw)
               for i, h in enumerate(hours)]
@@ -999,6 +1021,43 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
         q[best] += best_a
         return best_a
 
+    def effect(r: PlanRoom, sim: dict[str, list[float]], j: int, i: int) -> float:
+        """Så mange °C hæver én kWh varme i time j rummet ved udgangen af time i – rummodellens egne led: varmen i samme
+        time og gulvets forsinkede varme 6 timer senere, begge aftagende med rummets afkøling, og den del af varmen,
+        rummets kreds får, som kredsene står i time j."""
+        f = 1.0
+        if r.share:
+            f = loops.state(starts(sim, j), cr[j] if cr else 0.0)[2].get(r.name, 0.0)
+        if r.out_gain:
+            f *= out_factor(r.out_gain, r.out_ref, hours[j].t_out)
+        keep = min(1.0, max(0.0, 1.0 - r.cool_per_hk))
+        e = r.heat_now * keep ** (i - j)
+        if i - j >= 6:
+            e += r.heat_delayed * keep ** (i - j - 6)
+        return f * e
+
+    def add_best(cands: list[int], r: PlanRoom, i_bad: int, sim: dict[str, list[float]]) -> float:
+        """Læg en portion i den time, hvor den hæver rummet ``r`` ved udgangen af time ``i_bad`` billigst (kr pr. °C) – ikke
+        i den billigste time pr. kWh (0.73.0). Et gulv giver en stor del af varmen flere timer senere: varme lige før, rummet
+        mangler den, virker kun lidt, så den billigste time pr. kWh kan være den dyreste pr. grad. Giver mængden tilbage
+        (0 = ingen plads, eller ingen time når rummet i tide)."""
+        best, best_c, best_a = None, float("inf"), 0.0
+        slab_update()
+        for i in cands:
+            if not usable(i) or not gate[i]:
+                continue
+            e = effect(r, sim, i, i_bad)
+            if e <= 1e-9:
+                continue
+            a = max(STEP, model.p_min * av[i] * fg[i]) if q[i] == 0 else STEP
+            c = add_cost(i, a) / (a * e)
+            if c < best_c:
+                best, best_c, best_a = i, c, a
+        if best is None:
+            return 0.0
+        q[best] += best_a
+        return best_a
+
     # 2) vandfyldning til husets behov – kun i timer, hvor gulvene kan tage varmen (regnet uden ny varme)
     if gated and rooms:
         gate[:] = floors(simulate_rooms(rooms, hours, q, past_q, cr))
@@ -1013,12 +1072,12 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
             break
     closed_kwh = drop_closed() if gated and rooms else 0.0
 
-    # 3) rummene: kommer et rum under min + usikkerhed, lægges varme i den billigste frie time før.
+    # 3) rummene: kommer et rum under min + usikkerhed, lægges varme i den frie time før, hvor den hæver rummet billigst
+    #    (kr pr. °C på det tidspunkt, rummet mangler den – ``add_best``, 0.73.0; før: den billigste time pr. kWh).
     #    Kan en time ikke rettes (fx rød lige nu, eller timerne før er fulde), springes netop den time
     #    over, og tjekket fortsætter – så der stadig varmes op før næste blokering. Husets behov i de
     #    blokerede timer må flyttes frem; derudover kan hvert rum højst kræve 10 kWh ekstra, så ét svagt
-    #    rum ikke trækker hele planen. Ved samme pris lægges varmen så sent som muligt før behovet
-    #    (mindre går tabt, og gulvets forsinkede varme når ind i blokeringen).
+    #    rum ikke trækker hele planen. Ved samme pris pr. grad lægges varmen så sent som muligt før behovet.
     skip: set[tuple[str, int]] = set()
     extra: dict[str, float] = {}
     over: dict[int, float] = {}  # trin 3d: timer over den rolige effekt (kW, mens der varmes)
@@ -1041,7 +1100,7 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
             continue
         if gated:
             gate[:] = floors(sim)
-        added = add_cheapest([j for j in reversed(free) if j <= i_bad and reaches(r, sim, j)], STEP)
+        added = add_best([j for j in reversed(free) if j <= i_bad and reaches(r, sim, j)], r, i_bad, sim)
         if added:
             extra[r.name] = extra.get(r.name, 0.0) + added
         else:
@@ -1055,7 +1114,7 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
     #     dermed fremløbet, når modellen forudser, at rummene klarer sig med mindre. Uden rummodeller: intet skæres.
     if rooms:
         def need_ok(sim2: dict[str, list[float]], base: dict[str, list[float]]) -> bool:
-            return all(t >= limit(r, i) + _mg(r, i) + pre[i] - 1e-6 or t >= b - 1e-6
+            return all(t >= floor_at(r, i) - 1e-6 or t >= b - 1e-6
                        for r in rooms for i, (t, b) in enumerate(zip(sim2[r.name], base[r.name])))
 
         def after_cut(i: int) -> float:
@@ -1106,6 +1165,19 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
                 slab_update()
                 return sum(hours[i].price * el(i, q[i]) for i in free if q[i] > 0)
 
+            def run_starts() -> int:
+                """Antal gange kompressoren skal starte i planen (en kørsel, der fortsætter fra nu, er ingen start)."""
+                c, on = 0, ran_before
+                for v in q:
+                    c += v > 1e-9 and not on
+                    on = v > 1e-9
+                return c
+
+            def score() -> float:
+                """Det, søgningen gør mindst: planens pris og en pris pr. start (``START_KR``) – så to korte kørsler med en
+                pause imellem ikke vælges frem for én lang for småpenge."""
+                return total() + START_KR * run_starts()
+
             budget = [FULL_SIM_BUDGET]
 
             def refill(base: dict[str, list[float]]) -> bool:
@@ -1114,11 +1186,11 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
                     budget[0] -= 1
                     if budget[0] < 0:
                         return False
-                    sim2 = simulate_rooms(rooms, hours, q, past_q, cr)
+                    sim2 = sim_tail()
                     bad: tuple[int, PlanRoom] | None = None
                     for r in rooms:
                         for i, (t, b) in enumerate(zip(sim2[r.name], base[r.name])):
-                            if t < limit(r, i) + _mg(r, i) + pre[i] - 1e-6 and t < b - 1e-6:
+                            if t < floor_at(r, i) - 1e-6 and t < b - 1e-6:
                                 if bad is None or i < bad[0]:
                                     bad = (i, r)
                                 break
@@ -1128,30 +1200,105 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
                         # varmen skal også kunne være i gulvene, som kredsene så står
                         return not orphans() and not any(q[k] > 0 and (not gate[k] or q[k] > room_for(k) * av[k] * fg[k] + 1e-9)
                                                          for k in free)
-                    if not add_cheapest([j for j in reversed(free) if j <= bad[0] and reaches(bad[1], sim2, j)], STEP):
+                    if not add_best([j for j in reversed(free) if j <= bad[0] and reaches(bad[1], sim2, j)], bad[1], bad[0], sim2):
                         return False
                 return False
 
+            def lump(k: int) -> float:
+                """Den mindste varme, timen kan have (varmepumpens laveste effekt i timens frie del)."""
+                return max(STEP, model.p_min * av[k] * fg[k])
+
+            def gaps() -> list[tuple[int | None, list[int], int]]:
+                """Korte pauser mellem to kørsler: (timen før – None, når kørslen fortsætter fra nu –, pausens timer, timen
+                efter). Kun pauser på højst ``GAP_MAX_H`` hele, frie timer, hvor gulvene kan tage varmen."""
+                out: list[tuple[int | None, list[int], int]] = []
+                i = 0
+                while i < n:
+                    if q[i] > 1e-9 or not (i == 0 and ran_before or i > 0 and q[i - 1] > 1e-9):
+                        i += 1
+                        continue
+                    j = i
+                    while j < n and q[j] <= 1e-9:
+                        j += 1
+                    hole = list(range(i, j))
+                    if (j < n and len(hole) <= GAP_MAX_H
+                            and all(fr[k] >= 1.0 and av[k] > 0 and gate[k] and lump(k) <= room_for(k) * av[k] * fg[k] + 1e-9
+                                    for k in hole)):
+                        out.append((i - 1 if i > 0 else None, hole, j))
+                    i = j
+                return out
+
+            def shave(base: dict[str, list[float]], keep: set[int]) -> None:
+                """Tag de dyreste portioner ud igen, så længe rummene holder lige så godt som i ``base`` – uden at slukke en
+                time (det ville give en ny pause) og uden at røre timerne i ``keep``."""
+                for _ in range(80):
+                    slab_update()
+                    cut = False
+                    for i in sorted((k for k in free if k not in keep and q[k] - STEP >= lump(k) - 1e-9), key=lambda k: -cut_gain(k)):
+                        budget[0] -= 1
+                        if budget[0] < 0:
+                            return
+                        q[i] -= STEP
+                        if need_ok(sim_tail(), base):
+                            cut = True
+                            break
+                        q[i] += STEP
+                    if not cut:
+                        return
+
             def improve() -> float:
-                """Flyt varme fra de dyreste timer til billigere, så længe planen bliver billigere. Giver planens pris (kr)."""
+                """Flyt varme fra de dyreste timer til billigere, og luk korte pauser mellem to kørsler, så længe planen bliver
+                billigere (pris + ``START_KR`` pr. start). Giver planens pris (kr)."""
                 for _ in range(60):
                     budget[0] -= 1
                     if budget[0] < 0:
                         break
-                    base = simulate_rooms(rooms, hours, q, past_q, cr)
+                    base = sim_tail()
                     if gated:
                         gate[:] = floors(base)
-                    kr0 = total()
+                    kr0 = score()
                     moved = False
                     for j in sorted((i for i in free if q[i] > 0), key=lambda i: -cut_gain(i)):
                         snap = list(q)
-                        q[j] = after_cut(j)
-                        for o in orphans():
-                            q[o] = 0.0
-                        if refill(base) and total() < kr0 - 0.01:
+                        # Hele timen, halvdelen eller den sidste portion (0.73.0): varmen lægges tilbage i hele portioner,
+                        # så én portion kan se dyr ud at flytte, selv om hele timen er billigere et andet sted
+                        low = model.p_min * av[j] * fg[j]
+                        half = snap[j] - STEP * max(1, round((snap[j] - low) / STEP / 2))
+                        best_q, best_kr = None, kr0 - 0.01
+                        for left in sorted({0.0, half if half >= low - 1e-9 else 0.0, after_cut(j)}):
+                            q[:] = snap
+                            q[j] = left
+                            for o in orphans():
+                                q[o] = 0.0
+                            if refill(base) and (kr := score()) < best_kr:
+                                best_q, best_kr = list(q), kr
+                        q[:] = snap
+                        if best_q is not None:
+                            q[:] = best_q
                             moved = True
                             break
-                        q[:] = snap
+                    if not moved:
+                        # En kort pause mellem to kørsler lukkes med varmepumpens laveste effekt; varmen tages fra de to
+                        # nabotimer og derefter fra de dyreste portioner, så rummene får det samme (0.73.0)
+                        for a, hole, b in gaps():
+                            snap = list(q)
+                            need = 0.0
+                            for k in hole:
+                                q[k] = lump(k)
+                                need += q[k]
+                            for k in (b, a):
+                                if k is not None and need > 1e-9:
+                                    take = min(need, STEP * int((q[k] - lump(k)) / STEP + 1e-9))
+                                    q[k] -= take
+                                    need -= take
+                            if gated:
+                                gate[:] = floors(sim_tail())
+                            if refill(base):
+                                shave(base, set(hole))
+                                if not orphans() and score() < kr0 - 0.01:
+                                    moved = True
+                                    break
+                            q[:] = snap
                     if not moved:
                         break
                 if gated:
@@ -1173,8 +1320,13 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
                 return min(model.p_max, max(model.p_min, fo[i] * (lim_calm[i] - target) * em))
 
             over = {i: q[i] / (av[i] * fg[i]) for i in free if q[i] > calm_cap(i) * av[i] * fg[i] + 0.05}
+            if not over and full_kr < calm_kr - 0.01:
+                # søgningen fandt en billigere plan, som holder sig inden for den rolige effekt: den er den rolige plan
+                q_calm, calm_kr, calm_row = list(q), full_kr, row(full_kr)
             spar = calm_kr - full_kr
-            need_kr = 0.0 if full_prev else max(FULL_GAIN_KR, FULL_GAIN_SHARE * calm_kr)
+            # Valget fra sidste plan holdes, så længe mere effekt sparer det halve af kravet (0.73.0 – før: enhver gevinst,
+            # så en nat blev kørt hårdere for 0,2 kr)
+            need_kr = max(FULL_GAIN_KR, FULL_GAIN_SHARE * calm_kr) * (FULL_KEEP if full_prev else 1.0)
             power = {"kw": round(model.p_max, 2), "rolig": calm_row, "spar": round(spar, 1),
                      "fuld": {**row(full_kr), "timer_fuld": len(over), "kw": round(max(over.values(), default=0.0), 2)}}
             if over and spar >= max(need_kr, 0.05):
@@ -1285,6 +1437,8 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
                            **({"dhw": round(1 - av[i] / fr[i], 2)} if fr[i] > 0 and av[i] < fr[i] - 1e-9 else {}),
                            **({"frost": round(fg[i], 3)} if abs(fg[i] - 1) >= 0.005 else {}),
                            **({"hold": True} if i in held else {}), **({"fuld": round(pw, 2)} if i in over and p > 0 else {}),
+                           # effekten, mens der varmes (0.73.0): den, styringen holder varmepumpen på i timen
+                           **({"effekt": round(max(pw, model.p_min), 2)} if p > 0 else {}),
                            **({"åben": round(fp[i], 2)} if p > 0 and part < 1.0 else {}),
                            **({"lukket": True} if not shut[i] and fr[i] > 0 and p == 0 else {}), **_wind_out(h)})
         plan.heat_kwh += p

@@ -554,8 +554,9 @@ class Learning:
         prev = s.accepted.get(key)
         if self.mode == MODE_FROZEN and prev:
             return
-        if key in ("cop_loss", "out_gain") or (key == "floor" and fit.value is not None):
-            # Ekstra el er en måling (målt mod målt), ikke en model: ingen ±10 %-grænse. Gulvets lager (0.70.0) er tre tal, der
+        if key in ("cop_loss", "out_gain", "min_power") or (key == "floor" and fit.value is not None):
+            # Ekstra el er en måling (målt mod målt), ikke en model: ingen ±10 %-grænse. Det samme gælder varmepumpens laveste
+            # stabile effekt (0.73.0): den laveste effekt, den har holdt i hele timer. Gulvets lager (0.70.0) er tre tal, der
             # hører sammen og findes på et net af værdier – de følger tilpasningen, når den er god nok (ellers beholdes de).
             # Luft-luft-kildens varme pr. kWh el efter ude (0.71.0) er det tal, rummenes modeller er regnet med – det er
             # allerede vejet mod standardtallet, så det er roligt nok i sig selv

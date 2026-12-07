@@ -17,6 +17,7 @@ from custom_components.varmemodel.calibration import (
     floor_mid,
     floor_series,
     fit_lift,
+    fit_power,
     frost_cycles,
     frost_fade,
     guard,
@@ -24,6 +25,7 @@ from custom_components.varmemodel.calibration import (
     kw_at,
     lift_for,
     lift_levels,
+    plan_cop,
     quantile,
     theil_sen,
 )
@@ -577,17 +579,70 @@ def test_lift_table_is_learned_from_the_house() -> None:
     assert fit_lift(slots, ret, sorted(target))[-1][2] == 8
 
 
+def test_lowest_stable_power_is_what_the_heat_pump_has_held() -> None:
+    """Laveste stabile effekt (0.73.0) er den laveste effekt, kompressoren har holdt i hele timer med ren rumvarme – den
+    tredjelaveste time, så en enkelt eller to ikke bestemmer. Ikke den lave ende af, hvordan varmepumpen plejer at køre
+    (10 %-fraktilen): kører styringen den altid omkring 3,5 kW, ville den laveste effekt ellers stige til det, selv om
+    varmepumpen kan gå meget længere ned. Timer med afrimning, varmt vand, en umulig COP eller kun en del af timen i
+    drift tæller ikke."""
+    rnd = random.Random(3)
+    hs = [Hour(ts=i * 3600, q=round(3.3 + rnd.random() * 0.8, 2), e=1.0, t_out=4.0, comp=60, dhw=0, defrost=0) for i in range(200)]
+    low = [Hour(ts=(200 + i) * 3600, q=q, e=0.45, t_out=4.0, comp=60, dhw=0, defrost=0) for i, q in enumerate((1.55, 1.56, 1.69, 1.70, 1.75))]
+    odd = [Hour(ts=300 * 3600, q=1.2, e=0.5, t_out=4.0, comp=60, dhw=0, defrost=1),  # afrimning: en del af timen uden varme
+           Hour(ts=301 * 3600, q=1.0, e=0.5, t_out=4.0, comp=30, dhw=0, defrost=0),  # kun en halv time i drift
+           Hour(ts=302 * 3600, q=0.9, e=0.5, t_out=4.0, comp=60, dhw=20, defrost=0),  # varmt vand
+           Hour(ts=303 * 3600, q=0.8, e=1.2, t_out=4.0, comp=60, dhw=0, defrost=0)]  # COP 0,67: en målefejl
+    pmax, pmin = fit_power(hs + low + odd)
+    assert pmin.value == 1.69 and pmin.extra["el_kw"] == 0.45 and pmin.n == 205
+    assert 3.3 < pmin.extra["typisk_lav_kw"] < 3.5 and "3 hele timer" in pmin.extra["value_is"]
+    assert 3.9 < pmax.value <= 4.1
+    # kun den almindelige drift: den laveste, den har holdt – stadig en måling, ikke en fraktil
+    assert 3.3 <= fit_power(hs)[1].value < 3.35
+    # for få hele timer uden afrimning: intet tal (det godkendte står)
+    few = [Hour(ts=i * 3600, q=3.5, e=1.0, t_out=4.0, comp=60, dhw=0, defrost=0 if i < 10 else 1) for i in range(40)]
+    assert fit_power(few)[1].value is None and fit_power(few)[0].value == 3.5
+
+
+def test_plan_cop_uses_the_measured_power_term() -> None:
+    """Planens COP-model af den lærte (0.73.0): effektleddet bruges, som det er målt, når det er tydeligt (mindst 2
+    standardfejl fra nul) – også når det er positivt. Ellers holdes det fast ved 4 kW, så niveauet passer. Fremløbsleddet
+    må aldrig være positivt; tabet ved opstart og afrimning og varmens enhed ganges på (enheden ikke på effektleddet)."""
+    ex = {"a": 4.8, "b": 0.18, "c": -0.09, "d": 0.16, "d_se_per_run": 0.016}
+    assert plan_cop(ex) == (4.8, 0.18, -0.09, 0.16)
+    a, b, c, d = plan_cop(ex, 0.95, 1.1)
+    assert [round(x, 4) for x in (a, b, c, d)] == [round(0.95 * 1.1 * 4.8, 4), round(0.95 * 1.1 * 0.18, 4), round(0.95 * 1.1 * -0.09, 4), 0.152]
+    # samme COP ved 4 kW, uanset om leddet bruges eller holdes fast
+    cop = lambda t, kw: t[0] + t[1] * 5.0 + t[2] * 33.0 + t[3] * kw  # noqa: E731
+    weak = plan_cop({**ex, "d_se_per_run": 0.1})
+    assert weak[3] == 0.0 and abs(cop(weak, 4.0) - cop(plan_cop(ex), 4.0)) < 1e-9
+    # … men ved varmepumpens laveste effekt er den målte COP lavere end den fastholdte
+    assert cop(plan_cop(ex), 1.7) < cop(weak, 1.7) - 0.3
+    # uden usikkerhed (en ældre kalibrering) eller uden effektled: holdt fast
+    assert plan_cop({k: v for k, v in ex.items() if k != "d_se_per_run"})[3] == 0.0 and plan_cop({"a": 3.0})[3] == 0.0
+    # et tydeligt negativt led bruges også; et positivt fremløbsled gør ikke
+    assert plan_cop({**ex, "d": -0.05, "d_se_per_run": 0.01})[3] == -0.05 and plan_cop({**ex, "c": 0.02})[2] == 0.0
+
+
 def test_lift_levels_follow_the_heat_pumps_calm_range() -> None:
-    """Prioritetens løft: økonomi = løftet, der giver 15 % over den laveste stabile effekt (det rolige område), balance = midt
-    imellem det og den største effekt, komfort intet loft. Hele grader; uden tabel eller uden forskel: intet."""
+    """Prioritetens løft: økonomi = løftet, der giver effekten midt i varmepumpens område (mellem den laveste, den holder
+    stabilt, og den største – det rolige område), balance = midt imellem det og den største effekt, komfort intet loft.
+    Hele grader; uden tabel eller uden forskel: intet."""
     tab = [[2.0, 3.18, 10], [3.0, 3.18, 55], [4.0, 3.59, 69], [5.0, 3.74, 138], [6.0, 4.25, 112], [7.0, 5.21, 92], [8.0, 6.52, 33],
            [9.0, 7.1, 23], [10.0, 7.6, 13], [11.0, 7.6, 10]]  # husets tabel 25/11-2026
     assert lift_for(tab, 3.63) is not None and 4.0 < lift_for(tab, 3.63) < 4.5 and lift_for(tab, 1.0) == 2.0 and lift_for(tab, 9.0) is None
     assert kw_at(tab, 4.0) == 3.59 and kw_at(tab, 1.0) == 3.18 and kw_at(tab, 20.0) == 7.6 and abs(kw_at(tab, 6.5) - 4.73) < 0.01
-    lv = lift_levels(tab, 3.16, 5.7)
+    lv = lift_levels(tab, 1.5, 5.7)  # midten af 1,5…5,7 kW = 3,6 kW
     assert lv["economy"] == {"løft": 4.0, "kw": 3.59} and lv["balance"] == {"løft": 6.0, "kw": 4.25}
     assert lv["fuld"] == {"løft": 10.0, "kw": 7.6} and "comfort" not in lv
-    assert lift_levels([], 3.16, 5.7) is None and lift_levels(tab, None, 5.7) is None and lift_levels(tab, 3.16, None) is None
+    assert lift_levels([], 1.5, 5.7) is None and lift_levels(tab, None, 5.7) is None and lift_levels(tab, 1.5, None) is None
+    # en tabel, der begynder ved 1 °C (0.73.0): varmepumpens laveste effekt er dens egen (1,69 kW), ikke den lave ende af,
+    # hvordan den plejer at køre – det rolige område følger ikke med ned til det laveste løft
+    tab2 = [[1.0, 2.13, 45], [2.0, 3.04, 73], [3.0, 3.72, 227], [4.0, 4.05, 444], [5.0, 4.49, 133], [6.0, 4.49, 41],
+            [7.0, 5.19, 15], [8.0, 5.48, 12]]
+    lv = lift_levels(tab2, 1.69, 5.73)
+    assert lv["economy"] == {"løft": 3.0, "kw": 3.72} and lv["balance"] == {"løft": 6.0, "kw": 4.49}
+    assert lv["fuld"] == {"løft": 8.0, "kw": 5.48}
+    assert lift_for(tab2, 1.69) == 1.0 and abs(lift_for(tab2, 2.6) - 1.52) < 0.01
     # varmepumpens laveste stabile effekt ligger over tabellens top: intet roligt område at holde den i
     assert lift_levels(tab, 7.5, 8.0) is None
     # en flad tabel (løftet ændrer ikke effekten): intet at styre efter

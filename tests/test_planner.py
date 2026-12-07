@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 
 from custom_components.varmemodel.planner import (
+    FULL_KEEP,
     NB_MAX_PULL,
     Loops,
     allowance,
@@ -1297,10 +1298,11 @@ def test_economy_takes_full_power_only_when_it_is_cheaper() -> None:
     hs = hours(18, price=lambda i: 1.0 if i < 4 else 4.5, t_out=lambda i: -2.0)
     p = make_plan(hs, SLAB, [SLAB_ROOM], 20.5, **kw)
     pw = p.power
-    assert pw["valg"] == "fuld" and pw["kw"] == 2.6 and pw["fuld"]["timer_fuld"] == 4 and pw["fuld"]["kw"] == 6.0
+    assert pw["valg"] == "fuld" and pw["kw"] == 2.6 and pw["fuld"]["timer_fuld"] >= 4 and pw["fuld"]["kw"] == 6.0
     assert abs(pw["spar"] - (pw["rolig"]["kr"] - pw["fuld"]["kr"])) < 0.11 and pw["spar"] > 10 and p.cost_kr == pw["fuld"]["kr"]
-    assert [x.get("fuld") for x in p.hours[:5]] == [6.0, 6.0, 6.0, 6.0, None] and all(x["heat_kw"] <= 2.6 for x in p.hours[4:])
-    assert "økonomi: mere effekt i 4 timer (op til 6.0 kW) er" in p.reason
+    # de fire billige timer køres for fuld kraft; de dyre timer bagefter holdes nær den rolige effekt
+    assert [x.get("fuld") for x in p.hours[:5]] == [6.0, 6.0, 6.0, 6.0, None] and all(x["heat_kw"] <= 3.5 for x in p.hours[4:])
+    assert f"økonomi: mere effekt i {pw['fuld']['timer_fuld']} timer (op til 6.0 kW) er" in p.reason
     assert "billigere end rolig drift (højst 2.6 kW i 18 timer" in p.reason
     calm = make_plan(hs, replace(SLAB, p_max=2.6), [SLAB_ROOM], 20.5, **SLAB_KW)  # den rolige plan alene (samme prisning)
     assert calm.power is None and max(x["heat_kw"] for x in calm.hours) <= 2.6 and calm.cost_kr > p.cost_kr + 10
@@ -1310,14 +1312,21 @@ def test_economy_takes_full_power_only_when_it_is_cheaper() -> None:
     assert flat.power["valg"] == "rolig" and flat.power["fuld"]["timer_fuld"] == 0 and not any(x.get("fuld") for x in flat.hours)
     assert max(x["heat_kw"] for x in flat.hours) <= 2.6 and "økonomi: rolig drift (højst 2.6 kW) er billigst" in flat.reason
     assert "gør ikke planen billigere" in flat.power["grund"]
-    # lille prisforskel: under grænsen (1 kr og 5 %) – med mindre fuld effekt blev valgt sidst
-    hs2 = hours(18, price=lambda i: 2.0 if i < 4 else 2.6, t_out=lambda i: -2.0)
+    # en prisforskel, der sparer lidt under grænsen (1 kr og 5 %): rolig drift – med mindre fuld effekt blev valgt sidst
+    # (så planen ikke skifter frem og tilbage om småpenge)
+    hs2 = hours(18, price=lambda i: 2.0 if i < 4 else 3.6, t_out=lambda i: -2.0)
     small = make_plan(hs2, SLAB, [SLAB_ROOM], 20.5, **kw)
-    assert small.power["valg"] == "rolig" and 0.05 < small.power["spar"] < 0.05 * small.power["rolig"]["kr"]
+    need = 0.05 * small.power["rolig"]["kr"]
+    assert small.power["valg"] == "rolig" and FULL_KEEP * need < small.power["spar"] < need
     assert "ville kun spare" in small.power["grund"] and max(x["heat_kw"] for x in small.hours) <= 2.6
     assert small.cost_kr == small.power["rolig"]["kr"]
     kept = make_plan(hs2, SLAB, [SLAB_ROOM], 20.5, full_prev=True, **kw)
     assert kept.power["valg"] == "fuld" and any(x.get("fuld") for x in kept.hours) and kept.cost_kr == kept.power["fuld"]["kr"]
+    # … men sparer mere effekt næsten ingenting, holdes den ikke (0.73.0 – før blev en nat kørt hårdere for 0,2 kr)
+    hs3 = hours(18, price=lambda i: 2.0 if i < 4 else 2.6, t_out=lambda i: -2.0)
+    tiny = make_plan(hs3, SLAB, [SLAB_ROOM], 20.5, full_prev=True, **kw)
+    assert tiny.power["valg"] == "rolig" and tiny.power["spar"] < FULL_KEEP * 0.05 * tiny.power["rolig"]["kr"]
+    assert max(x["heat_kw"] for x in tiny.hours) <= 2.6 and tiny.cost_kr == tiny.power["rolig"]["kr"]
 
 
 def test_the_search_for_more_power_has_a_budget(monkeypatch) -> None:
@@ -1334,6 +1343,63 @@ def test_the_search_for_more_power_has_a_budget(monkeypatch) -> None:
     assert [x["heat_kw"] for x in p.hours] == [x["heat_kw"] for x in calm.hours] and p.cost_kr == calm.cost_kr
     monkeypatch.setattr(planner, "FULL_SIM_BUDGET", 1500)
     assert make_plan(hs, SLAB, [SLAB_ROOM], 20.5, **kw).power["valg"] == "fuld"
+
+
+BATH = PlanRoom("Bad", t_now=20.5, t_min=20.0, heat_now=0.003, heat_delayed=0.04, cool_per_hk=0.004, margin=0.2)
+
+
+def test_heat_is_placed_where_it_lifts_the_room_cheapest() -> None:
+    """Mangler et rum varme, lægges den i den time, hvor den hæver rummet billigst – kr pr. °C, ikke kr pr. kWh (0.73.0).
+    Et gulv, der giver næsten al sin varme seks timer senere: de billigste timer ligger lige før, rummet mangler varmen,
+    men varme i dem når først frem bagefter. Før blev de fyldt alligevel (billigst pr. kWh), og planen brugte 11 % mere
+    varme end nødvendigt. Rummet holder sit krav, og der bliver ikke varmet mere end nødvendigt."""
+    hs = hours(18, price=lambda i: 1.5 if 8 <= i <= 10 else 2.0, t_out=lambda i: 2.0)
+    p = make_plan(hs, SLAB, [BATH], 20.5, **{**SLAB_KW, "calm_kw": 3.5})
+    assert p.deficit == 0 and min(p.rooms["Bad"][11:]) >= 20.2 - 0.005  # kravet (gulv + usikkerhed) holder, når varmen er nået frem
+    assert p.rooms["Bad"][-1] <= 20.25  # … uden overskud ved planens slutning
+    assert p.heat_kwh <= 24.5 and p.cost_kr <= 15.5  # (0.72.0: 26,5 kWh varme og 16,6 kr)
+    # de billige timer lige før fyldes ikke op: varmen ligger i de første timer, hvor den når frem i tide
+    q = [x["heat_kw"] for x in p.hours]
+    assert sum(q[:6]) >= 15.0 and max(q[8:11]) <= 3.0
+
+
+def test_a_short_pause_is_closed_when_it_costs_less_than_a_start(monkeypatch) -> None:
+    """En start koster (0.73.0): slid på kompressoren og en dårlig virkningsgrad de første minutter. Søgningen efter en
+    billigere fordeling tæller ``START_KR`` pr. start og lukker en pause på højst ``GAP_MAX_H`` timer mellem to kørsler med
+    varmepumpens laveste effekt, når det koster mindre end starten. Rummene holder lige så godt."""
+    from custom_components.varmemodel import planner
+
+    room = replace(BATH, t_now=20.6, heat_delayed=0.05, cool_per_hk=0.005)
+    hs = hours(18, price=lambda i: 1.5 if 8 <= i <= 10 else 2.0, t_out=lambda i: 2.0)
+    kw = {**SLAB_KW, "calm_kw": 3.5}
+    starts = lambda p: sum(1 for i, x in enumerate(p.hours) if x["heat_kw"] > 0 and (i == 0 or p.hours[i - 1]["heat_kw"] == 0))  # noqa: E731
+    one = make_plan(hs, SLAB, [room], 20.5, **kw)
+    assert starts(one) == 1 and one.hours[6]["heat_kw"] == one.hours[7]["heat_kw"] == SLAB.p_min and one.deficit == 0
+    # uden pris på en start: to kørsler med en pause imellem – lidt billigere i el, men under en starts pris
+    monkeypatch.setattr(planner, "START_KR", 0.0)
+    two = make_plan(hs, SLAB, [room], 20.5, **kw)
+    assert starts(two) == 2 and two.hours[6]["heat_kw"] == two.hours[7]["heat_kw"] == 0
+    assert 0 < one.cost_kr - two.cost_kr < 1.0 and abs(one.heat_kwh - two.heat_kwh) < 0.5
+    assert min(one.rooms["Bad"][6:]) >= min(two.rooms["Bad"][6:]) - 0.01
+    # en pause, der er længere end grænsen, lukkes ikke
+    monkeypatch.setattr(planner, "START_KR", 1.0)
+    monkeypatch.setattr(planner, "GAP_MAX_H", 1)
+    assert starts(make_plan(hs, SLAB, [room], 20.5, **kw)) == 2
+
+
+def test_plan_hours_carry_the_power_while_heating() -> None:
+    """Planens timer har effekten, mens der varmes (0.73.0) – den, styringen holder varmepumpen på: timens varme delt med
+    den del af timen, der må varmes i, og aldrig under varmepumpens laveste effekt. Timer uden varme har den ikke."""
+    hs = hours(18, price=lambda i: 1.5 if 8 <= i <= 10 else 2.0, t_out=lambda i: 2.0)
+    hs[1] = replace(hs[1], free=0.5)
+    p = make_plan(hs, SLAB, [replace(BATH, t_now=20.6, heat_delayed=0.05, cool_per_hk=0.005)], 20.5, **{**SLAB_KW, "calm_kw": 3.5})
+    on = [x for x in p.hours if x["heat_kw"] > 0]
+    assert on and all(x["effekt"] == round(max(x["heat_kw"] / x.get("free", 1.0), SLAB.p_min), 2) for x in on)
+    assert p.hours[1]["heat_kw"] == 1.75 and p.hours[1]["effekt"] == 3.5
+    assert all("effekt" not in x for x in p.hours if x["heat_kw"] == 0)
+    # »mere effekt« står stadig for sig: timer over den rolige effekt
+    hot = make_plan(hours(18, price=lambda i: 1.0 if i < 4 else 4.5, t_out=lambda i: -2.0), SLAB, [SLAB_ROOM], 20.5, **{**SLAB_KW, "calm_kw": 2.6})
+    assert all(x["effekt"] == x["fuld"] for x in hot.hours if x.get("fuld")) and any(x.get("fuld") for x in hot.hours)
 
 
 def test_calm_power_without_floor_numbers_and_on_other_priorities() -> None:

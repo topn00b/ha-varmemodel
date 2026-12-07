@@ -424,6 +424,7 @@ APPR_EVAL_S = 300  # mens loftet holder fremløbet nede, følges returen så tit
 APPR_TRIM_S = 840  # effekten måles over så lang tid, før løftet rettes (og så længe mellem to rettelser)
 APPR_TRIM_MAX = 2  # højst så mange grader lægges på løftet, når den målte effekt ligger under varmepumpens laveste stabile
 APPR_NEED = 1.25  # trinnets effekt skal dække husets behov nu med så meget, før loftet også gælder rummenes egne hævninger
+APPR_PLAN_KW = 0.25  # planens effekt i timen skal ligge så meget under prioritetens, før løftet følger planen ned (en portion)
 # Oversigten »Varmemodel mod jævn drift«
 CMP_MIN_HOURS = 18  # så mange timer af et døgn skal have pris og måling (uden varmt vand), før døgnet regnes
 CMP_KEEP_DAYS = 62  # så mange døgn gemmes
