@@ -358,16 +358,14 @@ def floor_state(q_hist: list[float], floor: tuple[float, float, float], x0: floa
 
 
 def cheap_hours(hours: list[PlanHour], free: list[int]) -> set[int]:
-    """De billige af de frie timer på økonomi: de grønne, når timernes farve er kendt (en time uden farve tæller med, når
-    den ikke er dyrere end den dyreste grønne) – ellers periodens billigste tredjedel af de frie timer."""
-    green = [i for i in free if hours[i].zone == "g"]
-    if green:
-        top = max(hours[i].price for i in green)
-        return set(green) | {i for i in free if not hours[i].zone and hours[i].price <= top + 1e-9}
+    """De billige af de frie timer på økonomi: periodens billigste tredjedel af de frie timer – og aldrig en gul time, når
+    timernes farve er kendt (0.81.1: farven gives døgn for døgn, så en grøn time sidst på aftenen kan koste det dobbelte af
+    nattens – den er ikke billig, når natten er med i planen). Er ingen af dem grønne, gælder tredjedelen alene."""
     if not free:
         return set()
     bp = sorted(hours[i].price for i in free)
-    return {i for i in free if hours[i].price <= bp[(len(bp) + 2) // 3 - 1] + 1e-9}
+    third = {i for i in free if hours[i].price <= bp[(len(bp) + 2) // 3 - 1] + 1e-9}
+    return {i for i in third if hours[i].zone != "y"} or third
 
 
 def allowance(economy: float, red_allowance: float, blocked: bool) -> float:
@@ -1919,8 +1917,8 @@ def _air_plan_once(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 
         after.append(None if h.blocked else run_from)
 
     # Økonomi (0.81.0, brugeren 7/12-2026: »i økonomi er de gule timer de dyre – rød er no-go« og »det giver da ikke så meget
-    # mening at køre fuld varme på imens at det stadig er relativt dyrt«): varmen købes i de grønne timer (uden farver: periodens
-    # billigste tredjedel af de frie timer). I de øvrige frie timer – de dyre – må rummet gå brugerens almindelige tal for røde timer under gulvet, og
+    # mening at køre fuld varme på imens at det stadig er relativt dyrt«): varmen købes i periodens billigste tredjedel af de
+    # frie timer – aldrig i en gul. I de øvrige frie timer – de dyre – må rummet gå brugerens almindelige tal for røde timer under gulvet, og
     # usikkerheden købes ikke dér. Samme regel som den vandbårne plan (0.80.0).
     _free = [i for i in range(n) if not hours[i].blocked]
     cheap_h = cheap_hours(hours, _free) if economy > 0 and _free else set(_free)

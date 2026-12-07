@@ -2067,7 +2067,7 @@ class AirControl:
         ast["dyr_dip"] = 0.0
         if (eco := self.economy_for(s)) > 0:
             dip = self.setting(CONF_RED_ALLOWANCE)
-            p.reason += (f" – økonomi: i røde timer må rummene gå {eco:.1f} °C under gulvet, i gule {dip:.1f} °C; varmen købes i de grønne timer")
+            p.reason += (f" – økonomi: i røde timer må rummene gå {eco:.1f} °C under gulvet, i gule {dip:.1f} °C; varmen købes i de billigste timer")
             # (0.81.0) I en dyr time går stigen og pausen efter samme grænse som planen – ellers kørte stigen på øverste trin
             # for et rum lige under gulvet, mens planen ventede på de billige timer
             ast["dyr_dip"] = dip if p.hours and p.hours[0].get("dyr") else 0.0

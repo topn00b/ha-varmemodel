@@ -1752,3 +1752,8 @@ def test_economy_buys_the_heat_in_the_green_hours() -> None:
     for h in hs:
         h.zone = ""
     assert cheap_hours(hs, list(range(12))) == set(range(4, 12)) and cheap_hours(hs, []) == set()
+    # 0.81.1: en grøn time, der er dyr i forhold til resten af perioden (aftenen før en billig nat), er ikke billig
+    late = hours(n=9, price=lambda i: 2.3 if i < 2 else (1.0 if i < 5 else 3.0), t_out=lambda i: 3.0)
+    for i, h in enumerate(late):
+        h.zone = "g" if i < 5 else "y"
+    assert cheap_hours(late, list(range(9))) == {2, 3, 4}
