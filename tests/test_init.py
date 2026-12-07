@@ -4186,8 +4186,8 @@ async def test_air_ladder_sensor_and_top_are_choices(ha: HomeAssistant) -> None:
     c, s, air = await _air_ref_entry(ha)
     ref = next(x for x in ha.states.async_all("select") if "luft_luft" in x.entity_id and x.attributes.get("options", [None])[0] == "enheden")
     assert ref.state == "enheden" and ref.attributes["options"] == ["enheden", "Loft", "Reposen"]
-    top = next(x for x in ha.states.async_all("select") if "luft_luft" in x.entity_id and x.attributes.get("options", [None])[0] == "16.0")
-    assert top.state == "22.5" and top.attributes["options"][-1] == "30.0"
+    top = next(x for x in ha.states.async_all("select") if "luft_luft" in x.entity_id and x.entity_id.endswith("highest_setpoint"))
+    assert top.state == "22.5" and top.attributes["options"][0] == "16.0" and top.attributes["options"][-1] == "30.0"
     p = SimpleNamespace(hours=[{"blocked": False, "t_out": 2.0, "el_kw": None} for _ in range(6)], rooms={"Loft": [19.0] * 6})
     cold = [PlanRoom("Loft", 19.0, 19.5, 0.7, 0.0, 0.02, margin=0.3, t_max=22.5)]
     c._air_step(s, "climate.ll", p, cold, True, False, time.time())  # noqa: SLF001
@@ -4313,8 +4313,9 @@ async def test_air_ladder_has_a_lowest_setpoint(ha: HomeAssistant) -> None:
     p = SimpleNamespace(hours=[{"blocked": False, "t_out": 2.0, "el_kw": None} for _ in range(6)], rooms={"Loft": [18.0] * 6})
     cold = [PlanRoom("Loft", 18.0, 19.5, 0.7, 0.0, 0.02, margin=0.3, t_max=22.5)]
     ok = [PlanRoom("Loft", 19.6, 19.5, 0.7, 0.0, 0.02, margin=0.3, t_max=22.5)]
-    low = next(x for x in ha.states.async_all("select") if "luft_luft" in x.entity_id and x.attributes.get("options", [None])[0] == "19.5")
-    assert low.state == "19.5" and low.attributes["options"][-1] == "30.0"  # ikke lavere end rummets gulv
+    low = next(x for x in ha.states.async_all("select") if "luft_luft" in x.entity_id and x.entity_id.endswith("lowest_setpoint"))
+    # uden et valg: rummets gulv. Valget er frit (0.79.0, brugeren 7/12-2026: »frit valg på setpunkterne«)
+    assert low.state == "19.5" and low.attributes["options"][0] == "16.0" and low.attributes["options"][-1] == "30.0"
     ha.states.async_set("climate.ll", "off", {**LL_ATTRS, "current_temperature": 18.0, "temperature": 20, "fan_mode": "Mid"})
     t = time.time()
     d = c._air_step(s, "climate.ll", p, cold, True, False, t)  # noqa: SLF001
@@ -4342,9 +4343,11 @@ async def test_air_ladder_has_a_lowest_setpoint(ha: HomeAssistant) -> None:
     await ha.async_block_till_done()
     d = c._air_step(s, "climate.ll", p, cold, True, False, t + 240)  # noqa: SLF001
     assert d["setpoint"] == 20.5 and c.air[air]["view"]["laveste"] == 20.5
-    # … men aldrig under rummenes gulv, og aldrig over stigens højeste setpunkt
+    # … og lavere end rummenes gulv (0.79.0: frit valg) – men aldrig over stigens højeste setpunkt
     c.settings[f"{air}.air_sp_low"] = "17.0"
-    assert c.air_setting(s, "air_sp_low") == "19.5"
+    assert c.air_setting(s, "air_sp_low") == "17.0"
+    c._air_step(s, "climate.ll", p, cold, True, False, t + 270)  # noqa: SLF001
+    assert c.air[air]["view"]["laveste"] == 17.0
     c.settings[f"{air}.air_sp_low"], c.settings[f"{air}.air_sp_top"] = "23.0", "21.0"
     d = c._air_step(s, "climate.ll", p, cold, True, False, t + 300)  # noqa: SLF001
     assert d["setpoint"] == 21.0

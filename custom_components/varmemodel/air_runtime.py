@@ -544,8 +544,6 @@ class AirControl:
             return [str(k) for k in range(lo, hi + 1)]
         if key in (AIR_SP_TOP, AIR_SP_LOW):
             lo, hi, stp = float(a.get("min_temp") or 16), float(a.get("max_temp") or 30), float(a.get("target_temp_step") or 0.5)
-            if key == AIR_SP_LOW and (base := self._air_floor_base(s)) is not None:
-                lo = base  # det laveste setpunkt kan ikke være lavere end det, rummene skal holde
             return [f"{lo + k * stp:.1f}" for k in range(int(round((hi - lo) / stp)) + 1)]
         return []
 
@@ -563,8 +561,10 @@ class AirControl:
             return " + ".join([n for n in names if n in picked] or base)
         if key == AIR_SP_LOW:
             # brugerens valg – men aldrig under rummenes højeste gulv (hæves gulvene, følger det laveste setpunkt med)
-            low = [x for x in (_num(v), self._air_floor_base(s)) if x is not None]
-            return f"{max(low):.1f}" if low else None
+            # (0.79.0, brugeren 7/12-2026: »frit valg på setpunkterne«) brugerens valg gælder, som det er – uden et valg er det
+            # rummenes højeste gulv
+            low = _num(v) if _num(v) is not None else self._air_floor_base(s)
+            return f"{low:.1f}" if low is not None else None
         if v is not None:
             return v
         if key in (AIR_SWITCH, AIR_VENT_SWITCH):
@@ -875,7 +875,9 @@ class AirControl:
         floors = [r.t_min for r in show if r.t_min > -50]
         # Stigens laveste setpunkt – modstykket til toppen: brugerens valg, men aldrig under rummenes højeste gulv. Der
         # skal mindst være så varmt ved enheden, som de rum, den betjener, skal holde – ellers kan de ikke nå deres gulv.
-        low_v = [x for x in (_num(self.settings.get(f"{s.sid}.{AIR_SP_LOW}")), round(max(floors) / stp) * stp if floors else None) if x is not None]
+        # (0.79.0: brugerens valg gælder frit – uden et valg er det rummenes højeste gulv)
+        low_u = _num(self.settings.get(f"{s.sid}.{AIR_SP_LOW}"))
+        low_v = [x for x in [low_u if low_u is not None else (round(max(floors) / stp) * stp if floors else None)] if x is not None]
         sp_low = min(top, max(lo, max(low_v))) if low_v else None
         if ref is None:
             # ingen føler ved enheden: fra rummenes højeste gulv

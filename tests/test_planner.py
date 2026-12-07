@@ -209,8 +209,11 @@ def test_preload_charges_floors_before_long_block() -> None:
     p3 = make_plan(hs, M, [room()], 20.0, preload=0.3, label=lambda ts: f"kl. {ts // 3600:02d}")
     end0 = simulate_rooms([room()], hs, [x["heat_kw"] for x in p0.hours])["Stue"][16]
     end3 = simulate_rooms([room()], hs, [x["heat_kw"] for x in p3.hours])["Stue"][16]
-    # Uden forvarmning holdes min + usikkerhed (20,2); med 0,3 °C pr. 6 t skal rummet stå 0,4 °C højere sidst i de 8 timer
-    assert end0 >= 20.2 - 0.05 and end3 >= 20.2 + 0.4 - 0.05 and end3 > end0 + 0.15
+    # Uden forvarmning holdes gulvet (20,0); med 0,3 °C pr. 6 t skal rummet stå 0,4 °C højere sidst i de 8 timer. Timerne
+    # før blokeringen er de dyre: på økonomi købes usikkerheden (0,2) ikke dér (0.79.0) – på komfort gør den
+    assert end0 >= 20.0 - 0.05 and end3 >= 20.0 + 0.4 - 0.05 and end3 > end0 + 0.15
+    c3 = make_plan(hs, M, [room()], 20.0, preload=0.3, priority="comfort")
+    assert simulate_rooms([room()], hs, [x["heat_kw"] for x in c3.hours])["Stue"][16] >= 20.2 + 0.4 - 0.05
     assert sum(x["heat_kw"] for x in p3.hours[:9]) > sum(x["heat_kw"] for x in p0.hours[:9])
     # Forvarmningen er markeret time for time og samlet i et vindue, der slutter når blokeringen begynder
     w = p3.preload
@@ -1244,7 +1247,7 @@ def test_economy_heats_warm_rooms_when_waiting_costs_more() -> None:
     for p in (eco, bal):
         assert sum(1 for x in p.hours[:6] if x["heat_kw"] > 0) >= 5 and not p.useful_wait and p.deficit == 0
         assert "varmer, mens rummene er varme nok" in p.reason and "kr billigere end at vente" in p.reason
-        assert p.cost_kr == com.cost_kr
+        assert p.cost_kr <= com.cost_kr  # (0.79.0: økonomi køber ikke usikkerheden i de dyre timer – billigere end komfort)
     assert "billigere end at vente" not in com.reason
     # sparer ventetiden penge (kun et lille rum mangler varme, og det koster mere at varme for det), venter økonomi som før
     cold = {x: _open_house_case(stue=21.3, gang=21.4, bad=19.8, priority=x) for x in ("economy", "comfort")}
@@ -1710,3 +1713,22 @@ def test_plan_runs_where_the_houses_cop_curve_is_best() -> None:
     assert low is None or best > low
     # uden kurve er modellen den samme som før (det rette effektled bruges stadig, når det er givet)
     assert make_plan(hours(), replace(M, cop_curve=()), [], 20.5).hours == p0.hours
+
+
+def test_the_margin_is_only_bought_in_the_cheap_hours() -> None:
+    """0.79.0 (brugeren 7/12-2026: »ja, byg det«): rummodellens usikkerhed er en forsikring. På økonomi købes den kun i
+    periodens billigste tredjedel af de frie timer – selve gulvet holdes i enhver time. Balance og komfort er uændrede."""
+    # Rummet står 0,05 °C over gulvet, taber intet og får ingen varme af sig selv: det holder gulvet, men ikke gulv + margen.
+    # De første seks timer er dyre, resten billige.
+    room = PlanRoom("Bad", t_now=20.05, t_min=20.0, heat_now=0.05, heat_delayed=0.0, cool_per_hk=0.0, margin=0.3)
+    hs = hours(n=18, price=lambda i: 4.0 if i < 6 else 1.0, t_out=lambda i: 19.5)
+    eco = make_plan(hs, M, [room], 20.0, priority="economy")
+    com = make_plan(hs, M, [room], 20.0, priority="comfort")
+    assert sum(h["heat_kw"] for h in eco.hours[:6]) == 0 and sum(h["heat_kw"] for h in eco.hours[6:]) > 0
+    assert sum(h["heat_kw"] for h in com.hours[:6]) > 0  # komfort køber margenen, også i de dyre timer
+    assert eco.cost_kr < com.cost_kr and eco.deficit == 0 and min(eco.rooms["Bad"]) >= 20.0
+    assert "uden sikkerhedsmargen" in eco.reason and "uden sikkerhedsmargen" not in com.reason
+    assert eco.rooms["Bad"][-1] >= 20.0 + 0.3 - 0.05  # i de billige timer er margenen købt
+    # Under selve gulvet varmes der straks – også i en dyr time
+    cold = PlanRoom("Bad", t_now=19.9, t_min=20.0, heat_now=0.05, heat_delayed=0.0, cool_per_hk=0.0, margin=0.3)
+    assert sum(h["heat_kw"] for h in make_plan(hs, M, [cold], 20.0, priority="economy").hours[:6]) > 0
