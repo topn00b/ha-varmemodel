@@ -769,7 +769,8 @@ class Learning:
                     res = history.get_significant_states(self.hass, start, end, [eid], include_start_time_state=True,
                                                          significant_changes_only=False, no_attributes=True) if eid else {}
                     pts = [(max(x.last_updated, start).timestamp(), _num(x.state)) for x in res.get(eid, []) if isinstance(x, State)]
-                    return [(t, flow_lpm(v, unit)) for t, v in pts] if lpm else pts
+                    # korte udfald (følere, der melder sig ud i sekunder) broes, så de ikke koster hele portionen
+                    return agg.bridge([(t, flow_lpm(v, unit)) for t, v in pts] if lpm else pts)
 
                 q5 = agg.heat_by_slot(series(s.eid(CONF_FLOW_RATE), True), series(s.eid(CONF_PIPE_HP_OUT)),
                                       series(s.eid(CONF_PIPE_HP_IN)), start.timestamp(), end.timestamp(), 300,

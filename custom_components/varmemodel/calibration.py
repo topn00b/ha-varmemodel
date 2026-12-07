@@ -983,7 +983,7 @@ def fit_start_loss(rows: list[list[float]], min_n: int = START_MIN_N) -> Fit:
     xs = [float(r[0]) for r in rows if r and r[0] is not None]
     n = len(xs)
     if n < min_n:
-        return Fit(None, n, note=f"for få målte starter ({n} af {min_n}) – kræver stilstand før og efter og ingen varmt vand i kørslen")
+        return Fit(None, n, note=f"for få målte starter ({n} af {min_n}) – en start tæller med 20 minutters stilstand før og efter")
     med = quantile(xs, 0.5) or 0.0
     return Fit(round(max(0.0, med), 3), n, None, None, None, None, "fit",
                {"starter": n, "median": round(med, 3), "nedre": round(quantile(xs, 0.25) or 0.0, 3),

@@ -138,6 +138,27 @@ def _inside(iv: list[tuple[float, float]], starts: list[float], t: float) -> boo
     return i >= 0 and iv[i][0] <= t < iv[i][1]
 
 
+def bridge(points: list[tuple[float, float | None]], max_gap: float = 600.0) -> list[tuple[float, float | None]]:
+    """En trinserie, hvor korte udfald er broet (0.75.0): mangler føleren i højst ``max_gap`` sekunder, gælder den
+    seneste måling, til den næste kommer. Varer udfaldet længere – eller er der ingen måling før – står det som ukendt."""
+    pts = sorted(points, key=lambda p: p[0])
+    out: list[tuple[float, float | None]] = []
+    i = 0
+    while i < len(pts):
+        t, v = pts[i]
+        if v is not None:
+            out.append((t, v))
+            i += 1
+            continue
+        j = i
+        while j < len(pts) and pts[j][1] is None:
+            j += 1
+        if not (out and out[-1][1] is not None and j < len(pts) and pts[j][0] - t <= max_gap):
+            out.append((t, None))
+        i = j
+    return out
+
+
 def heat_by_slot(flow: list[tuple[float, float | None]], hot: list[tuple[float, float | None]], cold: list[tuple[float, float | None]],
                  start: float, end: float, slot: int = 300, kj: float = 4.186, min_lpm: float = 5.0) -> dict[int, float | None]:
     """Varme pr. ``slot`` sekunder (kWh) = flow (L/min) ÷ 60 × ``kj`` × (varm − kold), lagt sammen minut for minut (venstre
