@@ -97,6 +97,14 @@ class PlanRoom:
     # på et rum i samme plan). Set fra varmepumpen er det aldrig koldere end luften dér minus ``VENT_LIFT``: er der varmt nok
     # ved enheden, er resten ventilationens opgave, og rummet får ikke varmepumpen til at varme mere. None = varmes direkte
     via: str | None = None
+    # Det, rummet kræver af luften ved enheden (0.78.0): så meget varmere end rummets eget krav skal luften dér være, time
+    # for time – lært af ventilationens virkning (rummets tab ved gulvet delt med koblingen ved den hastighed, ventilationen
+    # må køre med i timen). Tom = det faste ``VENT_LIFT``. ``via_jet``: det, kildens egen luft løfter føleren ved enheden,
+    # mens den kører (planens temperaturer er uden det – kravet er lært af føleren, som den viser). ``via_cap``: varmere
+    # kan luften ved enheden ikke blive (varmepumpen stopper selv) – er den dér, kan varmepumpen ikke gøre mere for rummet
+    via_lift: list[float] = field(default_factory=list)
+    via_jet: float = 0.0
+    via_cap: float | None = None
     # Luft-luft: varme pr. kWh el efter udetemperaturen (0.71.0). Kildens el ganges i hver time med
     # 1 + ``out_gain``·(ude − ``out_ref``) (``calibration.out_factor``) – tallene er dem, rummets model er lært med.
     # 0 = ingen faktor (vandbårne kilder måles på varme, som allerede har udetemperaturen i sig)
@@ -367,11 +375,29 @@ BIAS_CAP = 0.6  # K over 6 timer: én time trækker højst så meget (fx en udlu
 NB_MAX_PULL = 0.5  # naboernes samlede træk pr. time (Σk) må højst være så stort – ellers skaleres det, så ét timeskridt er stabilt
 
 
+VIA_MET = 99.0  # et ventilationsrum, varmepumpen ikke kan gøre mere for (luften ved enheden er på sit loft): mangler intet, set fra den
+
+
+def via_lift_at(r: PlanRoom, i: int) -> float:
+    """Så meget varmere end rummets krav skal luften ved enheden være i time ``i`` (se ``PlanRoom.via_lift``)."""
+    return r.via_lift[min(i, len(r.via_lift) - 1)] if r.via_lift else VENT_LIFT
+
+
+def via_seen(t: float, unit: float, lift: float, cap: float | None) -> float:
+    """Et ventilationsrums temperatur, set fra varmepumpen: aldrig koldere end luften ved enheden minus det, rummet kræver
+    af den (``lift``). Er luften dér på sit loft (``cap``), kan varmepumpen ikke gøre mere – så mangler rummet intet, set
+    fra den (``VIA_MET``); resten er ventilationens opgave, og rummets egen temperatur vises stadig, som den er."""
+    if cap is not None and unit >= cap - 1e-9:
+        return max(t, VIA_MET)
+    return max(t, unit - lift)
+
+
 def seen_now(r: PlanRoom, rooms: list[PlanRoom]) -> float:
     """Rummets temperatur nu, set fra varmepumpen: et ventilationsrum (``via``) er aldrig koldere end luften ved enheden
-    minus ``VENT_LIFT``. Andre rum – og et ventilationsrum, hvis rum ved enheden ikke er med – er deres egen temperatur."""
+    minus det, rummet kræver af den (lært – ellers ``VENT_LIFT``). Andre rum – og et ventilationsrum, hvis rum ved enheden
+    ikke er med – er deres egen temperatur."""
     unit = next((x.t_now for x in rooms if r.via and x.name == r.via and x is not r), None)
-    return r.t_now if unit is None else max(r.t_now, unit - VENT_LIFT)
+    return r.t_now if unit is None else via_seen(r.t_now, unit, via_lift_at(r, 0), r.via_cap)
 
 
 def neighbour_pull(r: PlanRoom, t: float, i: int, start: dict[str, float]) -> float:
@@ -1751,6 +1777,12 @@ def _air_plan_once(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 
     varmepumpen til at skrue op«, når der er varmt, hvor den selv når hen): de måles ved enheden. Set fra varmepumpen er
     rummet aldrig koldere end luften ved enheden minus ``VENT_LIFT`` – planen varmer kun for det, til luften dér er varm nok
     til at forsyne det. Resten er ventilationens opgave; rummets egen forudsigelse vises stadig, som den er.
+
+    Det lærte krav (0.78.0): har rummet sit eget krav til luften ved enheden (``PlanRoom.via_lift``, time for time – lært
+    af ventilationens virkning, så natten med lav hastighed kræver varmere luft end dagen), bruges det i stedet for det
+    faste tal. Luften ved enheden regnes, som føleren viser den: med kildens egen luft i de timer, den kører
+    (``via_jet``). Og kan luften dér ikke blive varmere (``via_cap``), mangler rummet intet, set fra varmepumpen – planen
+    siger det i begrundelsen i stedet for at lægge varme, der ikke kan afleveres.
     """
     n = len(hours)
     plan = Plan()
@@ -1771,6 +1803,7 @@ def _air_plan_once(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 
     capped = [r for r in rooms if r.t_max is not None]
     names = {r.name for r in rooms}
     via = {r.name: r.via for r in planned if r.via and r.via != r.name and r.via in names}
+    via_room = {r.name: r for r in planned if r.name in via}
     heat_of = eff_heat(eff_curve, e_min, e_max)
     use_eff = heat_of is not None
     # Varme pr. kWh el efter timens udetemperatur (kildens tal: det samme i alle dens rum)
@@ -1786,10 +1819,20 @@ def _air_plan_once(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 
 
     def seen(sim: dict[str, list[float]]) -> dict[str, list[float]]:
         """Rummenes temperaturer, set fra varmepumpen: ventilationens rum er aldrig koldere end luften ved enheden minus
-        ``VENT_LIFT`` (se ``PlanRoom.via``)."""
+        det, rummet kræver af den (se ``PlanRoom.via`` og ``via_seen``). Luften ved enheden er med kildens egen luft i de
+        timer, planen lader den køre."""
         if not via:
             return sim
-        return {**sim, **{k: [max(t, u - VENT_LIFT) for t, u in zip(sim[k], sim[v])] for k, v in via.items()}}
+        out = dict(sim)
+        for k, v in via.items():
+            r = via_room[k]
+            # Er rummet ved enheden så varmt, at føleren med kildens egen luft er på sit loft, kan varmepumpen ikke gøre mere
+            # for rummet – uanset om den kører i timen eller holder pause (derfor måles loftet her uden kildens egen luft)
+            top_u = None if r.via_cap is None else r.via_cap - r.via_jet
+            out[k] = [max(t, VIA_MET) if top_u is not None and u >= top_u - 1e-9
+                      else via_seen(t, u + (r.via_jet if q[i] > 0 else 0.0), via_lift_at(r, i), None)
+                      for i, (t, u) in enumerate(zip(sim[k], sim[v]))]
+        return out
 
     blocks = blocks_of(hours)
     # Den frie periode efter en blokering (0.49.2): for hver fri time den første frie time efter blokeringen før den
@@ -1900,6 +1943,14 @@ def _air_plan_once(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 
             if min(score.values()) < float("inf"):
                 cands.sort(key=lambda j: score[j])
         added = False
+        # Et ventilationsrum med et lært krav (0.78.0): luften ved enheden er varmest, mens varmepumpen kører – så timen selv
+        # prøves først. En portion, der ikke flytter noget for rummet i den time, lægges ikke – og heller ikke en, der varmer
+        # rummet ved enheden yderligere i en time, hvor det allerede er på sit loft: dér stopper varmepumpen selv, så varmen
+        # kan ikke gemmes til senere. Varme, der er der i forvejen, tæller, som den er
+        by_air = r.name in via and (bool(r.via_lift) or r.via_jet > 0 or r.via_cap is not None)
+        top_u = r.via_cap - r.via_jet if by_air and r.via_cap is not None else None
+        if by_air and i_bad in cands and q[i_bad] == 0:
+            cands = [i_bad, *(j for j in cands if j != i_bad)]
         for j in cands:
             a = e_min if q[j] == 0 else min(AIR_STEP, e_max - q[j])
             q[j] += a
@@ -1907,6 +1958,11 @@ def _air_plan_once(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 
             if capped and new_over_cap(sim2, sim):
                 q[j] -= a
                 full.add(j)
+                continue
+            if by_air and (seen(sim2)[r.name][i_bad] <= view[r.name][i_bad] + 1e-9
+                           or (top_u is not None and any(y >= top_u - 1e-9 and x > y + 1e-9
+                                                         for x, y in zip(sim2[via[r.name]], sim[via[r.name]])))):
+                q[j] -= a
                 continue
             sim, added = sim2, True
             break
@@ -1941,6 +1997,7 @@ def _air_plan_once(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 
     lab = label or (lambda ts: f"om {(ts - hours[0].ts) // 3600} t")
     back: dict[str, int] = {}
     left: list[str] = []  # ventilationens rum, der forudsiges under gulvet i en fri time, mens der er varmt nok ved enheden
+    at_cap: list[PlanRoom] = []  # … og dem, hvor luften ved enheden ikke kan blive varm nok (den er på sit loft)
     for r in planned:
         s, own = view[r.name], sim[r.name]
         rec = recovering(r, s)
@@ -1949,8 +2006,12 @@ def _air_plan_once(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 
             while j + 1 in rec:
                 j += 1
             back[r.name] = j + 1  # første time, rummet er oppe igen efter den første blokering
-        if r.name in via and any(not hours[j].blocked and own[j] < floor_at(r, j) - 0.05 <= s[j] for j in range(n)):
-            left.append(r.name)
+        if r.name in via and (low_j := [j for j in range(n) if not hours[j].blocked and own[j] < floor_at(r, j) - 0.05 <= s[j]]):
+            # kræver rummet varmere luft ved enheden, end den kan blive? Så er det loftet dér, der sætter grænsen
+            if r.via_cap is not None and any(floor_at(r, j) + via_lift_at(r, j) > r.via_cap + 1e-9 for j in low_j):
+                at_cap.append(r)
+            else:
+                left.append(r.name)
         rest = [j for j in range(n) if j not in rec]
         if not rest:
             continue
@@ -1975,6 +2036,12 @@ def _air_plan_once(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 
     if left:
         # (uden tankestreg: kortet deler begrundelsen i punkter ved dem)
         notes.append(f"{both(sorted(left))} forudsiges under gulvet, men der er varmt nok ved enheden: ventilationens opgave")
+    if at_cap:
+        # det højeste krav blandt rummene – og det, luften ved enheden højst kan blive (uden tankestreg, se ovenfor)
+        req = max(r.t_min + max(r.via_lift or [VENT_LIFT]) for r in at_cap)
+        cap_t = min(r.via_cap for r in at_cap if r.via_cap is not None)
+        notes.append(f"{both(sorted(r.name for r in at_cap))} forudsiges under gulvet: kræver op til {req:.1f} °C ved enheden, "
+                     f"men luften dér kan højst blive {cap_t:.1f} °C (højeste setpunkt)")
     sp =(min(r.t_max for r in capped) - 0.5) if capped else None
     pq, plan.preload, pre_txt = _preload_window(hours, q, lab, red_spans)
     for i, h in enumerate(hours):

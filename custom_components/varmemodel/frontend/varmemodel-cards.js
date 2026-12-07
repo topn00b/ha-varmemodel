@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.77.1';
+  const VERSION = '0.78.0';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -281,7 +281,17 @@
         });
         // Indstillinger: dropdowns, tal og tider skriver straks til Varmemodels entiteter
         r.addEventListener('change', (ev) => {
-          const el = ev.target; if (!el || !el.dataset || !el.dataset.svc) return;
+          const el = ev.target;
+          if (el && el.dataset && el.dataset.multi) {
+            // flervalg (»Varmer for«): de afkrydsede rum → den valgmulighed, der er netop den kombination
+            const eid = el.dataset.multi;
+            const picked = [...r.querySelectorAll('input[data-multi]')].filter((b) => b.dataset.multi === eid && b.checked).map((b) => b.value);
+            const opts = ((this._h.states[eid] || {}).attributes || {}).options || [];
+            const opt = picked.length ? opts.find((o) => { const p = o.split(' + '); return p.length === picked.length && picked.every((x) => p.includes(x)); }) : 'none';
+            if (opt) this._h.callService('select', 'select_option', { entity_id: eid, option: opt });
+            return;
+          }
+          if (!el || !el.dataset || !el.dataset.svc) return;
           const [dom, svc] = el.dataset.svc.split('.'); const eid = el.dataset.eid; let data = { entity_id: eid };
           if (svc === 'select_option') data.option = el.value;
           else if (svc === 'set_value' && dom === 'time') data.time = el.value.length === 5 ? el.value + ':00' : el.value;
@@ -392,7 +402,7 @@
 
   // Indstillinger for en Varmemodel-enhed som rigtige kontroller (dropdown, tal, tid, kontakt), grupperet
   const SET_GROUPS = [
-    ['Styring', ['air_control', 'air_boost', 'air_priority', 'air_economy', 'hydro_control', 'flow_control']],
+    ['Styring', ['air_control', 'air_boost', 'air_priority', 'air_rooms', 'air_economy', 'hydro_control', 'flow_control']],
     ['Blæser: laveste og højeste (støj)', ['air_fan_min', 'air_fan_day', 'air_fan_night', 'air_night_start', 'air_night_end']],
     ['Stigens temperaturer', ['air_ref', 'air_sp_low', 'air_sp_top']],
     ['Lameller', ['air_swing_v', 'air_swing_h']],
@@ -404,7 +414,7 @@
     air_priority: 'Prioritet', air_fan_min: 'Min. blæser', air_economy: 'Økonomi: må gå under gulvet i røde timer med',
     air_ref: 'Føler ved enheden', air_sp_low: 'Laveste setpunkt', air_sp_top: 'Højeste setpunkt',
     air_vent_control: 'Varmemodel styrer ventilationen', air_vent_rooms: 'Henter varme til', air_vent_day: 'Maks. hastighed dag', air_vent_night: 'Maks. hastighed nat',
-    air_vent_speed: 'Hastighed', air_vent_red: 'Kører også i blokerede timer',
+    air_vent_speed: 'Hastighed', air_vent_red: 'Kører også i blokerede timer', air_rooms: 'Varmer for',
   };
   // Valgenes navne på kortet (værdien, der gemmes, er uændret)
   const OPT_NAMES = { economy: 'økonomi', balance: 'balance', comfort: 'komfort', enheden: 'enhedens egen føler' };
@@ -608,6 +618,14 @@
         // (et setpunkt vises som temperatur; værdien, der gemmes, er uændret)
         const on = (x) => ((k === 'air_sp_top' || k === 'air_sp_low' || k === 'air_economy') && num(x) !== null ? `${fmt(num(x), 1)} °C`
           : k === 'air_economy' && x === 'house' ? 'som huset' : (OPT_NAMES[x] || x));
+        if (k === 'air_rooms') {
+          // (0.78.0) flervalg: et hak pr. rum – valget gemmes som den tilsvarende kombination i valg-entiteten
+          const all = String((a.options || [])[0] || '').split(' + ').filter((x) => x && x !== 'none');
+          const cur = s0.state === 'none' ? [] : String(s0.state).split(' + ');
+          const sum = !cur.length ? 'ingen rum – varmer ikke' : cur.length === all.length ? 'alle rum' : cur.join(', ');
+          ctl = `<details id="vmRooms-${esc(src.id)}" class="ms"><summary>${esc(sum)}</summary>${all.map((n) => `<label><input type="checkbox" data-multi="${esc(eid)}" value="${esc(n)}"${cur.includes(n) ? ' checked' : ''}>${esc(n)}</label>`).join('')}</details>`;
+          return `<div class="sr"><span title="De rum, varmepumpen skal holde på deres gulv med det, den har: sin egen varme og ventilationen. Et rum, der er valgt fra, vises og læres som før, og ventilationen betjener det stadig – men det får ikke varmepumpen til at varme.">${esc(name)}</span><span>${ctl}</span></div>`;
+        }
         if (dom === 'select') ctl = `<select data-svc="select.select_option" data-eid="${esc(eid)}">${(a.options || []).map((x) => `<option value="${esc(x)}"${x === s0.state ? ' selected' : ''}>${esc(on(x))}</option>`).join('')}</select>`;
         else if (dom === 'number') ctl = `<input type="number" data-svc="number.set_value" data-eid="${esc(eid)}" value="${esc(s0.state)}" min="${a.min}" max="${a.max}" step="${a.step}"><span class="mut sm"> ${esc(a.unit_of_measurement || '')}</span>`;
         else if (dom === 'time') ctl = hourSel(eid, s0.state);
@@ -1246,6 +1264,8 @@
   .sr{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:3px 0;font-size:13px;border-bottom:1px solid var(--divider-color)}
   .sr select,.sr input{font:inherit;font-size:13px;color:var(--primary-text-color);background:var(--card-background-color);border:1px solid var(--divider-color);border-radius:6px;padding:3px 6px}
   .sr input[type=number]{width:70px}
+  .ms{text-align:right}.ms summary{display:inline-block;margin-top:0;font-size:13px;color:var(--primary-text-color);border:1px solid var(--divider-color);border-radius:6px;padding:3px 8px}
+  .ms label{display:block;padding:5px 0 1px;font-size:13px;cursor:pointer}.ms input{margin:0 6px 0 0;vertical-align:middle;border:0;padding:0}
   .tg2{font:inherit;font-size:13px;font-weight:600;border-radius:12px;padding:3px 14px;border:1px solid var(--divider-color);background:var(--card-background-color);color:var(--primary-text-color);cursor:pointer}
   .tg2.on{background:${OR};border-color:${OR};color:#fff}
   .ax{font-size:11px;fill:var(--secondary-text-color,#999)}
@@ -1934,7 +1954,7 @@
           // Døren, som modellen har udledt den af de seneste timer, og springet i føleren, når ventilationen starter (0.77.0)
           const doors = Object.keys(vv.rum).filter((n) => vv.rum[n]['dør']).map((n) => `<span title="Koblingen til luften ved enheden uden ventilation de seneste timer: ${fmt(vv.rum[n].kobling_nu, 3)} pr. time pr. °C – rummodellens normale er ${fmt(vv.rum[n].kobling_normal, 3)}. Under det halve: lukket.">${esc(n)} ${esc(vv.rum[n]['dør'])}</span>`);
           const jumps = Object.keys(vv.rum).filter((n) => num(vv.rum[n].spring) !== null && Math.abs(vv.rum[n].spring) >= 0.3)
-            .map((n) => `${esc(n)} ${sgn(vv.rum[n].spring, 1)} °C${vv.rum[n].spring_sikker ? '' : ` (${fmt(vv.rum[n].spring_antal, 0)} gang${vv.rum[n].spring_antal === 1 ? '' : 'e'} – læres)`}`);
+            .map((n) => `${num(vv.rum[n]['spring_tænd']) !== null ? `<span title="Selve starten ${sgn(vv.rum[n]['spring_tænd'], 1)} °C, og ${sgn(vv.rum[n].spring_pr_trin, 2)} °C for hvert hastighedstrin">` : '<span>'}${esc(n)} ${sgn(vv.rum[n].spring, 1)} °C${vv.rum[n].spring_sikker ? '' : ` (${fmt(vv.rum[n].spring_antal, 0)} gang${vv.rum[n].spring_antal === 1 ? '' : 'e'} – læres)`}</span>`);
           // Den luft ved enheden, der holder hvert rum på dets gulv ved den højeste tilladte hastighed (0.77.1) – kun når den
           // skal være varmere, end den er nu
           const airNeed = (vs && vs['kræver_luft']) || {};
@@ -1946,7 +1966,7 @@
           return `Holder gulvet med luften nu (målt${since}): ${rows.join(' · ')}`
             + (airRows.length ? `<br><span title="Den temperatur ved enheden, der holder rummet på dets gulv ved den højeste tilladte hastighed (dag ${esc(vs.maks_dag)}, nat ${esc(vs.maks_nat)}), med vejret som nu. Det højeste setpunkt og de to grænser kan vælges efter det.">Kræver ved enheden (nu ${fmt(airNow, 1)} °C): ${airRows.join(' · ')}</span>` : '')
             + (doors.length ? `<br>Dør (udledt af målingerne): ${doors.join(' · ')}` : '')
-            + (jumps.length ? `<br><span title="Det, rummets føler flytter sig i den første time efter, at ventilationen starter (og det modsatte, når den stopper) – luften i rummet røres rundt. Måles for sig og tæller ikke som udluftning.">Føleren ved start: ${jumps.join(' · ')}</span>` : '');
+            + (jumps.length ? `<br><span title="Det, rummets føler flytter sig i den første time efter, at ventilationen starter (og det modsatte, når den stopper) – luften i rummet røres rundt. Måles for sig ved start, stop og store hastighedsskift – i to dele: selve starten og hvert hastighedstrin – og tæller ikke som udluftning. Tallet gælder den højeste hastighed om dagen.">Føleren ved start: ${jumps.join(' · ')}</span>` : '');
         })();
         L += `<div class="b"><div class="pvh">Ventilation<span class="mut sm"> · fordeler varmen</span></div>${vNow}`
           + sel('air_vent_control', 'Varmemodel styrer ventilationen')
@@ -1959,7 +1979,9 @@
                 const ve2 = va.ved_enheden; const ks = ve2 ? Object.keys(ve2) : [];
                 if (!ks.length) return '';
                 const low = Math.min(...ks.map((k) => num(ve2[k].margen)));
-                return `<div class="sm" style="margin-top:4px">${esc(ks.join(' og '))} måles ved ${esc(ve2[ks[0]].rum)} (gulv + 1 °C): ${Number.isFinite(low) ? sgn(low, 1) : '–'} °C</div>`;
+                // (0.78.0) det, rummene kræver af luften ved enheden: lært af ventilationens virkning – ellers gulv + 1 °C
+                const req = Math.max(...ks.map((k) => num(ve2[k]['kræver'])).filter((x) => x !== null));
+                return `<div class="sm" style="margin-top:4px">${esc(ks.join(' og '))} måles ved ${esc(ve2[ks[0]].rum)} (${Number.isFinite(req) ? `kræver ${fmt(req, 1)} °C dér` : 'gulv + 1 °C'}): ${Number.isFinite(low) ? sgn(low, 1) : '–'} °C</div>`;
               })()
             : `<div class="sr"><span>Tilstand</span><span>${ctl(va.ventilation_entitet)}</span></div>`
               + (va.ventilation_hastighed_entitet ? `<div class="sr"><span>Hastighed</span><span>${ctl(va.ventilation_hastighed_entitet)}</span></div>` : ''))

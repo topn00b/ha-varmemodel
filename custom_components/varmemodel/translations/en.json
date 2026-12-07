@@ -403,6 +403,12 @@
           "house": "same as the house"
         }
       },
+      "air_rooms": {
+        "name": "Heats rooms",
+        "state": {
+          "none": "no rooms"
+        }
+      },
       "operating_mode": {
         "name": "Operation",
         "state": {

@@ -51,6 +51,7 @@ from .air_control import (
     need_weights,
     power_defrosts,
     preload_per_room,
+    block_too_close,
     rest_at_top,
     room_gain,
     self_stops,
@@ -72,13 +73,15 @@ from .air_control import (
     vent_speed_need,
     vent_speed_pick,
     vent_spring,
+    spring_at,
+    vent_spring_parts,
     vent_state,
     w_count,
     w_key,
     w_own,
 )
 from .command import Command, step
-from .common import SourceState, _clock, _dk_txt, _lvl, _num, _ts, _ts_local_iso, wind_note
+from .common import SourceState, _clock, _clock_hm, _dk_txt, _lvl, _num, _ts, _ts_local_iso, wind_note
 from .const import (
     AIR_ANCHOR_BELOW,
     AIR_ANCHOR_HYST,
@@ -102,6 +105,8 @@ from .const import (
     AIR_PRIORITY,
     AIR_REF,
     AIR_REF_UNIT,
+    AIR_PRE_BLOCK_MIN,
+    AIR_REST_MIN_OFF,
     AIR_REST_MIN_ON,
     AIR_SOFT_MIN_RISE,
     AIR_SOFT_SHARE,
@@ -130,12 +135,17 @@ from .const import (
     AIR_VENT_NOW_S,
     AIR_VENT_RECOVER_H,
     AIR_VENT_RED,
+    AIR_ROOMS,
+    AIR_ROOMS_MAX,
+    AIR_ROOMS_NONE,
+    AIR_STOP_NEAR,
     AIR_VENT_ROOMS,
     AIR_VENT_SPEED,
     AIR_VENT_SPEED_HYST,
     AIR_VENT_SPEED_MAX,
     AIR_VENT_SPEED_NEED,
     AIR_VENT_SPRING_MIN,
+    AIR_VENT_SPRING_DV,
     AIR_VENT_SPRING_S,
     AIR_VENT_SWITCH,
     CONF_ASSIST,
@@ -159,7 +169,7 @@ from .const import (
     VENT_WORDS,
 )
 from .history import open_shares
-from .planner import PRIORITIES, VENT_LIFT, PlanHour, PlanRoom, make_air_plan, seen_now
+from .planner import PRIORITIES, VENT_LIFT, PlanHour, PlanRoom, make_air_plan, seen_now, via_lift_at
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -213,7 +223,11 @@ class AirControl:
         """Skal ventilationen køre nu – og med hvilken hastighed? (se _air_step)."""
         sel = str(self.air_setting(s, AIR_VENT_ROOMS) or "")
         names = [x.strip() for x in sel.split("+") if x.strip()]
-        rooms = [r for r in show if r.name in names and r.t_min > -50]
+        # (0.78.0) et rum, kilden ikke skal varme for (»Varmer for«), betjenes stadig af ventilationen – efter sit rigtige gulv:
+        # den flytter kun den varme, der allerede er ved enheden
+        floors = self._air_floors(s)
+        rooms = [replace(r, t_min=floors[r.name]) if r.t_min <= -50 and r.name in floors else r for r in show if r.name in names]
+        rooms = [r for r in rooms if r.t_min > -50]
         maks = self.air_setting(s, AIR_VENT_NIGHT if night else AIR_VENT_DAY)
         running = bool(self.air_assist(s))
         red = bool(self.air_setting(s, AIR_VENT_RED))
@@ -275,9 +289,10 @@ class AirControl:
             state = vent_state(f, AIR_VENT_FIT_MIN_N, AIR_VENT_FIT_SE)
             if state == "ingen":
                 why[r.name] = "målt: ingen virkning"
-            elif (f and state != "læres" and top is not None and f.get("spring_sikker") and f.get("spring", 0.0) < 0
-                  and not vent_helps(f["k"], max(1.0, top), g - r.t_now, f["spring"], AIR_VENT_RECOVER_H)):
-                why[r.name] = (f"føleren falder {abs(f['spring']):.1f} °C, når ventilationen starter – mere, end den giver på "
+            elif (f and state != "læres" and top is not None and (sp := spring_at(f, max(1.0, top), AIR_VENT_SPRING_MIN))[1]
+                  and sp[0] < 0 and not vent_helps(f["k"], max(1.0, top), g - r.t_now, sp[0], AIR_VENT_RECOVER_H)):
+                # (0.78.0) springet ved netop den højeste tilladte hastighed: tænd/sluk-delen + delen pr. hastighedstrin
+                why[r.name] = (f"føleren falder {abs(sp[0]):.1f} °C, når ventilationen starter – mere, end den giver på "
                                f"{AIR_VENT_RECOVER_H:.0f} time").replace(".", ",")
             else:
                 out.append(r)
@@ -410,6 +425,53 @@ class AirControl:
         rooms = ({x.strip() for x in sel.split("+") if x.strip()} & set(names)) - {ref}
         return (str(ref), rooms) if rooms else None
 
+    def _via_need(self, s: SourceState, a: dict[str, Any], show: list[PlanRoom], vv: tuple[str, set[str]],
+                  hours: list[PlanHour]) -> dict[str, dict[str, Any]]:
+        """Det, ventilationens rum kræver af luften ved enheden, time for time (0.78.0) – til ``PlanRoom.via_lift``/
+        ``via_jet``/``via_cap``.
+
+        Et rum, kilden skal varme for, holdes kun på sit gulv, når luften ved enheden er varm nok til, at ventilationen kan
+        bære rummets tab: tabet ved gulvet (rummodellen, med timens udetemperatur) delt med koblingen – døren, som den har
+        stået de seneste timer, plus det, ventilationen lægger til ved den højeste hastighed, den må køre med i timen (dag/nat).
+        Det er samme regnestykke som kortets »Kræver ved enheden«. Aldrig under ``VENT_LIFT`` (ventilationen starter først,
+        når luften er så meget varmere end rummet). ``via_cap`` er det, luften ved enheden kan blive: stigens højeste
+        setpunkt plus dybden, hvor varmepumpen stopper selv – kræver rummet mere, kan varmepumpen ikke gøre mere for det
+        (planen og stigen stopper dér, og planen siger det). Hjælper ventilationen målt ikke rummet, regnes kun døren. Er
+        virkningen ikke lært, gælder det faste tal, som før."""
+        ref_name, names = vv
+        ref_eid = self._air_ref(s)[2]
+        fits = (a.get("vent_fit") or {}).get("rum") or {}
+        meta = {m["navn"]: m for m in self._air_rooms_meta(s)}
+        cst = self.hass.states.get(self.air_climate(s) or "")
+        depth, _n = self._air_depth(a)
+        cap = None if cst is None else round(self._air_top(s, cst.attributes) + (depth - AIR_STOP_NEAR if depth is not None else 0.0), 2)
+        base = {"via_jet": round(self._air_lift(a, ref_eid), 2), "via_cap": cap}
+        ns, ne = str(self.air_setting(s, "air_night_start")), str(self.air_setting(s, "air_night_end"))
+        tops = {True: _num(self.air_setting(s, AIR_VENT_NIGHT)) or 0.0, False: _num(self.air_setting(s, AIR_VENT_DAY)) or 0.0}
+        g = next((r.t_now for r in show if r.name == ref_name), None)
+        rooms = [r for r in show if r.name in names and r.t_min > -50]
+        helped = {nt: {x.name for x in self._vent_helped(a, rooms, g, tp)[0]} for nt, tp in tops.items()} if g is not None else None
+        out: dict[str, dict[str, Any]] = {}
+        for r in rooms:
+            f, m = fits.get(r.name), meta.get(r.name)
+            state = vent_state(f, AIR_VENT_FIT_MIN_N, AIR_VENT_FIT_SE) if f else "læres"
+            if f is None or m is None or state == "læres":
+                out[r.name] = dict(base)
+                continue
+            nbs = [(k, x) for k, e in m["nb"] if e != ref_eid and (x := self._state_num(e)) is not None]
+            k0 = max(0.0, sum(k for k, e in m["nb"] if e == ref_eid) + f.get("l_brug", f["l"]))
+            kf = max(float(f["k"]), 0.0) if state in ("sikker", "usikker") else 0.0
+            hi = 20.0  # (uden kobling kan rummet ikke holdes fra enheden: et tal, loftet ved enheden altid er under)
+            lifts: list[float] = []
+            for h in hours:
+                lt = dt_util.as_local(dt_util.utc_from_timestamp(h.ts))
+                night = is_night(lt.hour * 60 + lt.minute, ns, ne)
+                fan = kf * tops[night] if helped is None or r.name in helped[night] else 0.0
+                loss = m["cool"] * (r.t_min - h.t_out) - m["free"] - sum(k * (x - r.t_min) for k, x in nbs)
+                lifts.append(round(min(hi, max(VENT_LIFT, max(loss, 0.0) / (k0 + fan) if k0 + fan > 0 else hi)), 2))
+            out[r.name] = {**base, "via_lift": lifts}
+        return out
+
     def air_assist(self, s: SourceState) -> bool | None:
         """Kører ventilationen, der fordeler varmen? None uden en valgt ventilation."""
         eid = s.conf.get(CONF_ASSIST)
@@ -451,6 +513,11 @@ class AirControl:
             for m in range(1, 1 << len(names)):
                 out.append(" + ".join(n for k, n in enumerate(names) if m >> k & 1))
             return sorted(out, key=lambda x: (-x.count("+"), x)) or ["–"]
+        if key == AIR_ROOMS:
+            # alle kombinationer af kildens rum i planen – flest rum først (alle = standard) – og »ingen«
+            names = self._air_room_names(s)[:AIR_ROOMS_MAX]
+            out = [" + ".join(n for k, n in enumerate(names) if m >> k & 1) for m in range(1, 1 << len(names))]
+            return [*sorted(out, key=lambda x: (-x.count(" + "), x)), AIR_ROOMS_NONE]
         if key == AIR_VENT_SPEED:
             return [AIR_VENT_SPEED_NEED, AIR_VENT_SPEED_MAX]
         if key in (AIR_VENT_DAY, AIR_VENT_NIGHT):
@@ -470,6 +537,14 @@ class AirControl:
     def air_setting(self, s: SourceState, key: str) -> Any:
         """En luft-luft-indstilling for kilden (gemt i Varmemodel), ellers standarden."""
         v = self.settings.get(f"{s.sid}.{key}")
+        if key == AIR_ROOMS:
+            # det gemte valg som en gyldig valgmulighed: rummene i opsætningens rækkefølge. Intet valgt endnu – eller ingen af
+            # de valgte rum findes længere (omdøbt) – er alle rum, som før
+            names = self._air_room_names(s)[:AIR_ROOMS_MAX]
+            if v == AIR_ROOMS_NONE or not names:
+                return AIR_ROOMS_NONE
+            picked = {x.strip() for x in str(v).split(" + ")} if v is not None else set(names)
+            return " + ".join([n for n in names if n in picked] or names)
         if key == AIR_SP_LOW:
             # brugerens valg – men aldrig under rummenes højeste gulv (hæves gulvene, følger det laveste setpunkt med)
             low = [x for x in (_num(v), self._air_floor_base(s)) if x is not None]
@@ -508,6 +583,24 @@ class AirControl:
         if key == "air_fan_night":
             return fans[-2] if len(fans) > 1 else fans[-1]
         return UNCHANGED
+
+    def _air_room_names(self, s: SourceState) -> list[str]:
+        """Kildens rum, der tæller med i planen (opsætningen), i opsætningens rækkefølge."""
+        return [r["name"] or r["key"] for r in self.rooms_cfg if self.room_source(r) is s and r["in_plan"]]
+
+    def air_heats(self, s: SourceState, name: str) -> bool:
+        """Skal kilden varme for rummet? (»Varmer for«, 0.78.0). Et rum, der er valgt fra, vises og læres som før – og
+        ventilationen betjener det stadig efter sit eget valg – men det kalder ikke på varmepumpen."""
+        names = self._air_room_names(s)
+        if name not in names[:AIR_ROOMS_MAX]:
+            return name in names
+        opt = self.air_setting(s, AIR_ROOMS)
+        return opt != AIR_ROOMS_NONE and name in str(opt).split(" + ")
+
+    def _air_floors(self, s: SourceState) -> dict[str, float]:
+        """Gulvet i hvert af kildens rum i planen – uanset om kilden varmer for rummet (til ventilationen)."""
+        return {(r["name"] or r["key"]): t for r in self.rooms_cfg
+                if self.room_source(r) is s and r["in_plan"] and (t := self.room_floor(r)) is not None}
 
     def _air_floor_base(self, s: SourceState) -> float | None:
         """Det højeste gulv blandt de rum, kilden betjener, som setpunkt (afrundet til klimaentitetens trin og inden for
@@ -822,9 +915,12 @@ class AirControl:
         # Er rummet koldere end det, er dets behov et krav til luften ved enheden (rummets krav + VENT_LIFT): stigen går efter
         # rummet ved enheden – dets temperatur, tendens og forudsigelse. At flytte varmen ind er ventilationens opgave
         t_of = {x.name: x.t_now for x in show}
-        # (margenen ved enheden: luften dér − VENT_LIFT − rummets krav)
-        via_m = {r.name: round(t_of[r.via] - VENT_LIFT - r.t_min - pre.get(r.name, 0.0), 2)
-                 for r in meas if r.via and r.via != r.name and r.via in t_of}
+        via_of = {x.name: str(x.via) for x in meas if x.via}
+        # (margenen ved enheden: luften dér − det, rummet kræver af den – rummets krav + det lærte løft, ellers VENT_LIFT;
+        # 0.78.0 – dog aldrig mere, end luften ved enheden kan blive)
+        via_req = {r.name: round(min(r.t_min + pre.get(r.name, 0.0) + via_lift_at(r, 0), r.via_cap if r.via_cap is not None else 99.0), 2)
+                   for r in meas if r.via and r.via != r.name and r.via in t_of}
+        via_m = {n_: round(t_of[via_of[n_]] - v_, 2) for n_, v_ in via_req.items()}
         at_unit = {r.name: str(r.via) for r in meas if r.name in via_m and via_m[r.name] > room_m[r.name]}  # tæller ved enheden nu
         seen_m = {**room_m, **{n_: via_m[n_] for n_ in at_unit}}  # rummenes margen, set fra varmepumpen
         margins: dict[str, float] = {}  # det, stigen går efter: pr. rum, varmepumpen selv skal varme
@@ -1046,8 +1142,10 @@ class AirControl:
             low_ = min(margins, key=lambda r: margins[r]) if margins else None
             if low_ is not None and m_room[low_] != low_ and margins[low_] < 0:
                 # det laveste er luften ved enheden, målt mod det, ventilationens rum skal have: sig det, som det er
+                lift_ = via_req[m_room[low_]] - next(r.t_min for r in meas if r.name == m_room[low_]) - pre_m.get(low_, 0.0)
                 what = (f"for kold til at forsyne {' og '.join(unit_for[low_])} ("
-                        + ("grænsen i røde timer" if shift else "gulv + forvarmning" if pre_m.get(low_) else "gulv") + f" + {VENT_LIFT:.0f} °C)")
+                        + ("grænsen i røde timer" if shift else "gulv + forvarmning" if pre_m.get(low_) else "gulv")
+                        + (f" + {lift_:.0f} °C)" if abs(lift_ - round(lift_)) < 0.05 else f" + {lift_:.1f} °C)"))
                 reason = reason.replace(" °C under gulvet", f" °C {what}").replace(f"{low_} er under gulvet", f"{low_} er {what}")
             if by_data and prev is not None and i is not None and i != prev:
                 # sig, hvad data valgte: blæser og temperatur, og hvad det giver de rum, der mangler varme
@@ -1176,7 +1274,9 @@ class AirControl:
                      # margen: rummenes egen (målt − gulv − forvarmning). ved_enheden: ventilationens rum, der måles ved
                      # enheden nu – luften dér minus (rummets krav + VENT_LIFT); det er den, stigen går efter for dem
                      "kører_nu": act, "blokering": blk, "forvarmning": pre or None, "margen": room_m or None,
-                     "ved_enheden": {n_: {"rum": at_unit[n_], "margen": seen_m[n_]} for n_ in sorted(at_unit)} or None,
+                     "ved_enheden": {n_: {"rum": at_unit[n_], "margen": seen_m[n_], "kræver": via_req[n_]} for n_ in sorted(at_unit)} or None,
+                     # (0.78.0) de rum, kilden varmer for (»Varmer for«) – de øvrige vises og læres, men kalder ikke på varme
+                     "varmer_for": sorted(r.name for r in show if r.t_min > -50),
                      "ude_bånd": b,
                      # føleren ved enheden, som trinenes temperaturer måles fra, og stigens grænser
                      "føler": ref_name if ref is not None else None, "føler_temp": None if ref is None else round(ref, 1),
@@ -1407,9 +1507,16 @@ class AirControl:
         # start og stop (slukket ↔ kører): tidspunkt og retning (+1 = start)
         flips = [(b0, 1.0 if v > 0 else -1.0) for (_p0, _p1, pv), (b0, _b1, v) in zip(segs, segs[1:])
                  if pv is not None and v is not None and (pv > 0) != (v > 0)]
+        # … og store hastighedsskift, mens den kører (0.78.0): tidspunkt → (Δtænd, Δhastighed) for alle springets hændelser
+        dv_min = max(2.0, AIR_VENT_SPRING_DV * max((v for _a, _b, v in segs if v), default=0.0))
+        moves = {b0: ((1.0 if v > 0 else -1.0) if (pv > 0) != (v > 0) else 0.0, v - pv)
+                 for (_p0, _p1, pv), (b0, _b1, v) in zip(segs, segs[1:])
+                 if pv is not None and v is not None and ((pv > 0) != (v > 0) or abs(v - pv) >= dv_min)}
+        marks = sorted(moves)
         samples: dict[str, list[tuple[float, float, float, float]]] = {m["navn"]: [] for m in rooms}  # (hastighed, forskel × tid, rest, start)
         jumps: dict[str, dict[float, list[tuple[float, float, float, float]]]] = {m["navn"]: {} for m in rooms}  # … pr. start/stop, med timer
-        stat = {"målinger": 0, "skift": len(segs) - 1, "udluftning": 0, "ignoreret": 0, "mangler": 0, "start_stop": len(flips)}
+        stat = {"målinger": 0, "skift": len(segs) - 1, "udluftning": 0, "ignoreret": 0, "mangler": 0, "start_stop": len(flips),
+                "hastighedsskift": len(moves) - len(flips)}
         for a0, a1, v in segs:
             span = a1 - a0 - AIR_VENT_FIT_SETTLE
             if v is None or span < AIR_VENT_FIT_WINDOW:
@@ -1425,8 +1532,9 @@ class AirControl:
                     stat["ignoreret"] += 1
                     continue
                 g, t_out = mean(ref_eid, t, t1), mean(out_eid, t, t1)
-                flip = next((x for x in reversed(flips) if x[0] <= t), None)
-                jump = flip is not None and t - flip[0] < AIR_VENT_SPRING_S  # den første time efter et start/stop
+                mi = bisect.bisect_right(marks, t) - 1
+                flip = (marks[mi],) if mi >= 0 else None
+                jump = flip is not None and t - flip[0] < AIR_VENT_SPRING_S  # den første time efter et start/stop eller et stort skift
                 for m in rooms:
                     a_, b_, mid = num(m["e"], t), num(m["e"], t1), mean(m["e"], t, t1)
                     if None in (a_, b_, mid, g, t_out):
@@ -1461,10 +1569,16 @@ class AirControl:
                     f["l_brug"] = f["l_nu"]
             # springet: det, føleren gjorde i den første time efter hvert start (og det modsatte efter hvert stop), ud over den
             # jævne virkning – kun start/stop, hvor mindst den halve time er målt
-            sp = vent_spring([way[ft] * sum(y - (f["l"] + f["k"] * v) * d for v, d, y, _h in js) for ft, js in jumps[n].items()
-                              if sum(h for _v, _d, _y, h in js) * 3600.0 >= AIR_VENT_SPRING_S / 2], AIR_VENT_SPRING_MIN)
+            got = {ft: sum(y - (f["l"] + f["k"] * v) * d for v, d, y, _h in js) for ft, js in jumps[n].items()
+                   if sum(h for _v, _d, _y, h in js) * 3600.0 >= AIR_VENT_SPRING_S / 2}
+            sp = vent_spring([way[ft] * j for ft, j in got.items() if ft in way], AIR_VENT_SPRING_MIN)
             if sp is not None:
                 f.update(sp)
+            # … og i to dele, når hændelserne kan skille dem ad (0.78.0): tænd/sluk for sig, hastighedstrin for sig – så tæller
+            # nattens og dagens hastighedsskift med, uden at trække et start/stop-spring mod nul
+            parts = vent_spring_parts([(moves[ft][0], moves[ft][1], j) for ft, j in got.items()])
+            if parts is not None:
+                f.update(parts)
             fits[n] = f
         return {"t": round(end), "fra": round(start), **stat, "rum": fits}
 
@@ -1486,7 +1600,10 @@ class AirControl:
                         # (lært over uger). Under det halve: lukket. Mindst som rummodellens: åben. Ellers på klem
                         "kobling_nu": round(now_k, 4), "kobling_normal": round(nb, 4), "dør_ændret": "l_brug" in f,
                         "dør": None if nb <= 0 else "lukket" if now_k < nb / 2 else "åben" if now_k >= nb else "på klem",
-                        "spring": f.get("spring"), "spring_antal": f.get("spring_n"), "spring_sikker": f.get("spring_sikker")}
+                        # springet ved en start på den højeste tilladte hastighed om dagen (0.78.0: tænd/sluk + pr. trin)
+                        "spring": (sp := spring_at(f, _num(self.air_setting(s, AIR_VENT_DAY)), AIR_VENT_SPRING_MIN))[0],
+                        "spring_antal": f.get("spring_n"), "spring_sikker": sp[1],
+                        "spring_tænd": f.get("spring_a"), "spring_pr_trin": f.get("spring_b")}
         return {"siden": _ts_local_iso(fit["fra"]) if fit.get("fra") else None, "beregnet": _ts_local_iso(fit["t"]) if fit.get("t") else None,
                 "ændret_i_kalenderen": _ts_local_iso(fit["ændret"]) if fit.get("ændret") else None, "rum": rooms or None,
                 "note": fit.get("note")}
@@ -1835,14 +1952,18 @@ class AirControl:
             if self.room_source(r) is not s:
                 continue
             t_min = self.room_floor(r)
-            pr = self._plan_room(r, s, t_min if (r["in_plan"] and t_min is not None) else -99.0)
+            # (0.78.0) kun de rum, kilden skal varme for (»Varmer for«), har et gulv i planen – de øvrige vises og læres
+            heats = r["in_plan"] and t_min is not None and self.air_heats(s, r["name"] or r["key"])
+            pr = self._plan_room(r, s, t_min if heats else -99.0)
             if pr is None:
                 skipped.append(r["name"] or r["key"])
                 continue
             show.append(pr)
-        # Ventilationens rum måles ved enheden (0.69.0): varmepumpen varmer kun for dem, til luften dér kan forsyne dem
+        # Ventilationens rum måles ved enheden (0.69.0): varmepumpen varmer kun for dem, til luften dér kan forsyne dem –
+        # og det, de kræver af luften dér, er lært af ventilationens virkning (0.78.0)
         if (vv := self._vent_via(s, [r.name for r in show])) is not None:
-            show = [replace(r, via=vv[0]) if r.name in vv[1] and r.t_min > -50 else r for r in show]
+            need_air = self._via_need(s, self.air.setdefault(s.sid, {}), show, vv, hours)
+            show = [replace(r, via=vv[0], **need_air.get(r.name, {})) if r.name in vv[1] and r.t_min > -50 else r for r in show]
         # Laveste og højeste el pr. time, når kilden kører (kvartil og 95 %-fraktil af de sidste timer)
         vals = sorted(v for h in s.last_hours if (v := self._source_input(s, h)) is not None and v > 0.08)
         if len(vals) >= 10:
@@ -1945,21 +2066,42 @@ class AirControl:
         # Pause i stedet for varmepumpens egne stop (se ``rest_at_top``): er der så varmt ved enheden, at den selv ville
         # stoppe på stigens højeste setpunkt, slukker styringen og starter først, når der er plads til en lang kørsel
         rest, rest_txt, rest_view = False, None, None
+        urgent = hold or self.air_boost_active(s)  # varme i rød og »jeg fryser« venter ikke på en pause
         if cst is not None and want and not blocked_now:
             ref, _rn, ref_eid = self._air_ref(s, cst.attributes)
             top = self._air_top(s, cst.attributes)
             depth, _n = self._air_depth(ast)
             pre_need, _blk = preload_per_room([{"blocked": h["blocked"]} for h in p.hours], p.rooms, self.setting(CONF_COMFORT_OFFSET))
-            need = hold or self.air_boost_active(s) or any(
+            need = urgent or any(
                 seen_now(r, show) < r.t_min + max(pre_need.get(r.name, 0.0), 0.0) for r in show if r.t_min > -50 and not r.held)
-            rest, limit, start_t = rest_at_top(prev_cmd.on, ref, top, depth, self._air_lift(ast, ref_eid), need)
+            # En pause, der er i gang, holder mindst AIR_REST_MIN_OFF, også når et rum begynder at mangle varme (0.78.0)
+            paused = (now - prev_cmd.since_onoff) if ast.get("rest_on") and not prev_cmd.on and not urgent else None
+            rest, limit, start_t = rest_at_top(prev_cmd.on, ref, top, depth, self._air_lift(ast, ref_eid), need, paused)
+            held_to = prev_cmd.since_onoff + AIR_REST_MIN_OFF if rest and need and paused is not None else None
             if limit is not None:
-                rest_view = {"aktiv": rest, "grænse": limit, "start_ved": start_t, "rum_mangler_varme": need}
-            if rest:
+                rest_view = {"aktiv": rest, "grænse": limit, "start_ved": start_t, "rum_mangler_varme": need,
+                             "holdes_til": _ts_local_iso(held_to) if held_to else None}
+            if held_to:
+                rest_txt = _dk_txt(f"pause: holdes til kl. {_clock_hm(held_to)} (mindst {AIR_REST_MIN_OFF // 60} min.) – en kortere pause "
+                                   f"giver kun en kort kørsel; starter før, hvis føleren ved enheden når {start_t:.1f} °C")
+            elif rest:
                 rest_txt = _dk_txt(f"pause: varmt nok ved enheden ({ref:.1f} °C) til højeste setpunkt ({top:.1f} °C) – "
                                    f"kan starte igen ved {start_t:.1f} °C")
-        cmd = step(prev_cmd, now, dt_util.now().date().isoformat(), (want and not rest) or hold, None, blocked_now,
+        want_on = (want and not rest) or hold
+        # En start lige før en blokering springes over (0.78.0): varmepumpen når ikke en rigtig kørsel, før den skal slukkes
+        # igen – starten slider, og varmen fra de få minutter er lille. Ikke for varme i rød og »jeg fryser«
+        skip_txt = None
+        if want_on and not prev_cmd.on and not urgent:
+            nb = block_too_close(now, [h["ts"] for h in p.hours if h["blocked"]] + [x for x, _y in self.red_spans])
+            if nb is not None:
+                want_on = False
+                skip_txt = _dk_txt(f"starter ikke: blokeringen kl. {_clock_hm(nb)} er under {AIR_PRE_BLOCK_MIN // 60} min. væk")
+        cmd = step(prev_cmd, now, dt_util.now().date().isoformat(), want_on, None, blocked_now,
                    min_on=AIR_REST_MIN_ON if rest else AIR_MIN_ON, min_off=AIR_MIN_OFF, min_gap=900)
+        if cmd.on:
+            ast.pop("rest_on", None)
+        elif rest:
+            ast["rest_on"] = True
         d = cmd.dump()
         d["red_hold"] = hold
         d["rest"] = rest_view
@@ -1967,6 +2109,8 @@ class AirControl:
             d["reason"] = _dk_txt(f"varmer i rød: et rum er mere end {self.setting(CONF_RED_ALLOWANCE):.1f} °C under gulvet")
         elif rest and not cmd.on:
             d["reason"] = rest_txt
+        elif skip_txt and not cmd.on:
+            d["reason"] = skip_txt
         # Setpunkt når styringen står på »tændt« – også når den holder sine 30 min., mens planens time er 0
         caps = [r.t_max for r in show if r.t_max is not None]
         sp = cur.get("setpoint") if cur and cur.get("setpoint") is not None else (min(caps) - 0.5 if caps else None)
@@ -2007,7 +2151,7 @@ class AirControl:
                         _LOGGER.debug("Rolig opstart: stigning kunne ikke læses", exc_info=True)
                 d.update(self._air_step(s, clim, p, show, cmd.on, blocked_now, now, p_w,
                                         shift=self.setting(CONF_RED_ALLOWANCE) if hold else 0.0,
-                                        pause=rest_txt if rest and not cmd.on else None))
+                                        pause=(rest_txt if rest else skip_txt) if not cmd.on else None))
                 if (v_ := (self.air.get(s.sid) or {}).get("view")) is not None:
                     v_["pause"] = rest_view
             except Exception:  # noqa: BLE001 – stigen må aldrig vælte planen

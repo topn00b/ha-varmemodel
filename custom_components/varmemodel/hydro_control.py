@@ -61,6 +61,8 @@ from .const import (
     APPR_EVAL_S,
     APPR_NEED,
     APPR_PLAN_KW,
+    APPR_SLEW_K,
+    APPR_SLEW_S,
     APPR_TRIM_MAX,
     APPR_TRIM_S,
     COLLECT_KEEP_DAYS,
@@ -505,7 +507,8 @@ class HydroControl:
                         and time.time() - (_num(hs.get("start_t")) or 0) <= START_PHASE_S + 300):
                     # Startens løft tæller med i loftet, så målet ikke falder, når opstarten er slut. Løftet efter en
                     # afrimning tæller ikke – ellers ville loftet krybe en grad op for hver afrimning
-                    appr["v"] = max(appr["v"], want)
+                    if want > appr["v"]:
+                        appr["v"], appr["v_t"] = want, round(time.time())
             if appr is not None and appr.get("aktiv"):
                 self._appr_later(s)  # returen stiger, mens gulvet varmes: følg den
         elif hs.get("low") is not None or hs.get("guard") or hs.get("appr") or hs.get("low_part") or hs.get("plan_kw"):
@@ -940,10 +943,17 @@ class HydroControl:
         return lift_levels(table, _num((a.get("min_power") or {}).get("value")), _num((a.get("max_power") or {}).get("value")))
 
     def _lift_cap(self, s: SourceState, hs: dict[str, Any], goal: float) -> float | None:
-        """Opvarmningens loft over det skrevne fremløb: returen + prioritetens løft – aldrig lavere end det loft, der allerede
-        er nået (returen dykker under en afrimning). None = intet loft: komfort, »jeg fryser«, eller løftet er ikke lært.
+        """Opvarmningens loft over det skrevne fremløb: returen + prioritetens løft. None = intet loft: komfort, »jeg fryser«,
+        eller løftet er ikke lært.
 
-        Tilstanden står i ``hs["appr"]``: ``v`` (loftet), ``løft``/``kw`` (trinnets), ``trim`` (ekstra grader, fordi den målte
+        Loftet følger returen (0.78.0): op med det samme, mens gulvet varmes – og ned igen, når returen falder, højst
+        ``APPR_SLEW_K`` °C pr. ``APPR_SLEW_S`` (et kort dyk flytter ikke målet; under og lige efter afrimning og varmt vand
+        læses returen slet ikke). Før stod loftet, hvor det var nået: efter et udsving, der selv havde varmet returen, lå målet
+        så 4–5 °C over returen, og varmepumpen gik op i effekt igen (7/12-2026). Løftet selv går højst ``APPR_SLEW_K`` °C op
+        pr. ``APPR_SLEW_S``, når planen lægger mere effekt i timen – ned følger det planen straks.
+
+        Tilstanden står i ``hs["appr"]``: ``v`` (loftet), ``løft``/``kw`` (trinnets), ``løft_nu`` (løftet, der gælder nu – på
+        vej op mod trinnets), ``trim`` (ekstra grader, fordi den målte
         effekt lå under varmepumpens laveste stabile – pumpen kan køre langsomt, så samme løft giver mindre), ``dækker``
         (trinnets effekt dækker husets behov nu med ``APPR_NEED`` i margen – ellers bestemmer rummene), ``plan`` (løftet
         følger planens effekt i timen, som er lavere end prioritetens) og ``aktiv``."""
@@ -982,6 +992,20 @@ class HydroControl:
                 a["ned"] = True
             else:
                 a.pop("ned", None)
+        # Løftet, der gælder nu: planen kan skifte mening om timens effekt fra runde til runde, og et spring på flere grader i
+        # målet får varmepumpen til selv at gå op i effekt og skyde over. Op går det derfor stille og roligt; ned følger det
+        # planen straks, og et nyt valg af prioritet (brugerens) gælder med det samme
+        eff_l = _num(a.get("løft_nu"))
+        if eff_l is None or a.get("trin") != prio or lv["løft"] < eff_l + 1e-9:
+            if eff_l is None or abs(lv["løft"] - eff_l) > 1e-9:
+                a["løft_t"] = round(now)
+            eff_l = lv["løft"]
+        else:
+            room = APPR_SLEW_K * min(max(now - (_num(a.get("løft_t")) or now), 0.0), APPR_SLEW_S) / APPR_SLEW_S
+            nxt = round(min(lv["løft"], eff_l + room), 2)
+            if nxt > eff_l:
+                eff_l, a["løft_t"] = nxt, round(now)
+        a["løft_nu"] = eff_l
         ret = self._state_num(s.eid(CONF_RETURN))
         comp = self.hass.states.get(s.eid(CONF_COMPRESSOR) or "")
         dhw = self.hass.states.get(s.eid(CONF_DHW) or "")
@@ -1015,10 +1039,19 @@ class HydroControl:
             # Før starten viser varmepumpens føler vandet, der har stået koldt i udedelen: regn fra gulvenes neutrale retur
             ret = self._ret_start(s, hs)
         if ret is not None and not busy and (running or v is None):
-            cand = ret + lv["løft"] + (0 if plan else a["trim"])
-            v = cand if v is None or a.pop("ned", None) else max(v, cand)
+            cand = ret + eff_l + (0 if plan else a["trim"])
+            vt = _num(a.get("v_t"))
+            if v is None or a.pop("ned", None) or cand >= v or vt is None:
+                v, a["v_t"] = cand, round(now)
+            else:
+                # Returen er faldet: loftet følger med ned, så løftet – og dermed effekten – bliver ved at være planens
+                nxt = round(max(cand, v - APPR_SLEW_K * min(max(now - vt, 0.0), APPR_SLEW_S) / APPR_SLEW_S), 2)
+                if nxt < v:
+                    v, a["v_t"] = nxt, round(now)
         need = _num(hs.get("need_kw"))
-        a.update(v=None if v is None else round(v, 1), løft=lv["løft"], kw=lv["kw"], trin=prio, mål=goal, retur=ret, t=round(now),
+        kw_nu = kw_at(table, eff_l) if eff_l < lv["løft"] - 1e-9 else None
+        a.update(v=None if v is None else round(v, 2), løft=lv["løft"], kw=lv["kw"], trin=prio, mål=goal, retur=ret, t=round(now),
+                 kw_nu=None if kw_nu is None else round(kw_nu, 2),
                  dækker=plan or need is None or lv["kw"] >= need * APPR_NEED, fuld=bool(full), plan=plan)
         hs["appr"] = a
         return v
@@ -1501,14 +1534,19 @@ class HydroControl:
         if ap_on and text.startswith("Holder "):
             # opvarmningen holder det skrevne mål lavere: »Holder 35 °C« passer ikke, mens varmepumpen kører 30 (gennemgang 1/12-2026)
             text = "Søgningens mål " + text[len("Holder "):]
+        # Løftet er på vej op mod trinnets (0.78.0: højst 1 °C pr. kvarter): vis det, der gælder nu – og hvor det er på vej hen
+        ln = _num(ap.get("løft_nu")) if ap_on else None
+        rising = ln is not None and ln < ap["løft"] - 0.05
+        l_now, kw_now = (ln, ap.get("kw_nu") or ap["kw"]) if rising else ((ap or {}).get("løft"), (ap or {}).get("kw"))
+        way = f" (på vej mod + {_k_txt(ap['løft'])} °C, højst {_k_txt(APPR_SLEW_K)} °C pr. kvarter)" if rising else ""
         if ap_on and ap.get("plan"):
             # planen har lagt mindre end prioritetens effekt i timen (0.73.0)
-            text = (f"Opvarmning (planens effekt i timen): retur + {_k_txt(ap['løft'])} °C ≈ {_k_txt(ap['kw'])} kW, "
+            text = (f"Opvarmning (planens effekt i timen): retur + {_k_txt(l_now)} °C{way} ≈ {_k_txt(kw_now)} kW, "
                     f"op mod {f(goal_full)} °C. Nu {f(ap['v'])} °C. ") + text
         elif ap_on:
             trim = f" (heraf +{ap['trim']} °C: effekten lå under den laveste stabile)" if ap.get("trim") else ""
-            text = (f"Opvarmning ({PRIORITY_NAMES.get(ap.get('trin'), ap.get('trin'))}): retur + {_k_txt(ap['løft'] + (ap.get('trim') or 0))} °C"
-                    f"{trim} ≈ {_k_txt(ap['kw'])} kW, op mod {f(goal_full)} °C. Nu {f(ap['v'])} °C. ") + text
+            text = (f"Opvarmning ({PRIORITY_NAMES.get(ap.get('trin'), ap.get('trin'))}): retur + {_k_txt(l_now + (ap.get('trim') or 0))} °C"
+                    f"{way}{trim} ≈ {_k_txt(kw_now)} kW, op mod {f(goal_full)} °C. Nu {f(ap['v'])} °C. ") + text
         if g and g.get("grund") == "opstart":
             text = f"Opstartsløft: {f(g['mål'])} °C (søgningens {f(low)} °C) – retur + {_k_txt(sk)} °C, til flowet er oppe efter starten. " + text
         elif g and g.get("grund") == "stopværn":
@@ -1570,6 +1608,8 @@ class HydroControl:
             "trin": self.priority(), "lært": _ts_local_iso(lift["t"]) if lift.get("t") else None, "tabel": lift["tabel"],
             "valg": {k: (lv or {}).get(k) for k in ("economy", "balance")}, "fuld": (lv or {}).get("fuld"),
             "aktiv": bool(ap and ap.get("aktiv")), "loft_nu": (ap or {}).get("v"), "løft": (ap or {}).get("løft"),
+            # løftet, der gælder nu: på vej op mod trinnets, højst APPR_SLEW_K °C pr. APPR_SLEW_S (0.78.0)
+            "løft_nu": (ap or {}).get("løft_nu"),
             "kw": (ap or {}).get("kw"), "trim": (ap or {}).get("trim") or 0, "kw_målt": (ap or {}).get("kw_målt"),
             "mål": goal, "rummene_bestemmer": bool(ap and ap.get("dækker") is False), "behov_kw": hs.get("need_kw"),
             # Økonomiens valg af effekt (0.70.0): rolig drift eller fuld effekt i de billigste timer – og om timen nu er en af dem

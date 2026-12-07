@@ -34,6 +34,8 @@ from .const import (
     AIR_LIFT_KEEP,
     AIR_LIFT_MAX,
     AIR_LIFT_MIN,
+    AIR_PRE_BLOCK_MIN,
+    AIR_REST_MIN_OFF,
     AIR_RUN_ROOM,
     AIR_STOP_KEEP,
     AIR_STOP_MARGIN,
@@ -528,6 +530,56 @@ def vent_spring(values: list[float], min_n: int) -> dict[str, Any] | None:
             "spring_sikker": len(values) >= min_n and abs(md) >= 2 * spread / len(values) ** 0.5}
 
 
+def vent_spring_parts(events: list[tuple[float, float, float]]) -> dict[str, Any] | None:
+    """Springet i to dele (0.78.0): det, føleren flytter sig, når ventilationen tænder eller slukker (``a``), og for hvert
+    hastighedstrin, den skifter (``b``) – spring = a · Δtænd + b · Δhastighed. ``events``: (Δtænd: +1 start, −1 stop, 0 et
+    hastighedsskift; Δhastighed: ny − gammel, slukket = 0; det målte spring i den første time).
+
+    Hvorfor to dele: omrøringen følger ikke hastigheden jævnt – målt flytter et skift mellem høj og lav hastighed næsten ikke
+    føleren, mens et start/stop flytter den omkring en grad. Talt ens ville hastighedsskiftene trække springet mod nul.
+    Mindste kvadrater med én robust runde (en hændelse mere end 3 spredninger fra de andre tages ud). None, når de to dele
+    ikke kan skilles ad: ingen start/stop, eller alle hændelser ligger på samme linje (fx kun start/stop på én hastighed) –
+    så gælder medianen af start/stop (``vent_spring``), som før."""
+    rows = [(float(o), float(v), float(j)) for o, v, j in events]
+
+    def fit(rs: list[tuple[float, float, float]]) -> tuple[float, float, float, float, float, float] | None:
+        soo, svv, sov = sum(o * o for o, _v, _j in rs), sum(v * v for _o, v, _j in rs), sum(o * v for o, v, _j in rs)
+        det = soo * svv - sov * sov
+        if len(rs) < 3 or det <= 1e-6 * max(soo * svv, 1e-9):
+            return None
+        soj, svj = sum(o * j for o, _v, j in rs), sum(v * j for _o, v, j in rs)
+        return (soj * svv - svj * sov) / det, (svj * soo - soj * sov) / det, soo, svv, sov, det
+
+    f = fit(rows)
+    if f is None:
+        return None
+    res = [j - f[0] * o - f[1] * v for o, v, j in rows]
+    scale = max(1.4826 * median([abs(x) for x in res]), VENT_SPRING_STEP)
+    keep = [r for r, e in zip(rows, res) if abs(e) <= 3 * scale]
+    if len(keep) < len(rows) and (f2 := fit(keep)) is not None:
+        rows, f = keep, f2
+        res = [j - f[0] * o - f[1] * v for o, v, j in rows]
+        scale = max(1.4826 * median([abs(x) for x in res]), VENT_SPRING_STEP)
+    a_, b_, soo, svv, sov, det = f
+    var = scale * scale
+    return {"spring_a": round(a_, 3), "spring_b": round(b_, 4), "spring_n": len(rows),
+            "spring_cov": [round(var * svv / det, 5), round(-var * sov / det, 6), round(var * soo / det, 7)]}
+
+
+def spring_at(fit: dict[str, Any] | None, top: float | None, min_n: int) -> tuple[float | None, bool]:
+    """Springet i rummets føler ved en start på hastigheden ``top`` – og om det er sikkert (målt ved mindst ``min_n``
+    hændelser og mindst 2 standardfejl fra nul). Er de to dele lært (``vent_spring_parts``), lægges de sammen for netop den
+    hastighed; ellers gælder det, der er målt ved start/stop (``vent_spring``)."""
+    if not fit:
+        return None, False
+    if fit.get("spring_a") is not None and top is not None:
+        caa, cab, cbb = fit["spring_cov"]
+        j = fit["spring_a"] + fit["spring_b"] * top
+        se = max(caa + 2 * top * cab + top * top * cbb, 0.0) ** 0.5
+        return round(j, 2), fit.get("spring_n", 0) >= min_n and abs(j) >= 2 * se
+    return fit.get("spring"), bool(fit.get("spring_sikker"))
+
+
 def vent_helps(k: float, top: float, diff: float, spring: float, hours: float) -> bool:
     """Gavner ventilationen rummet inden for ``hours`` timer (0.77.0)? Det, den højeste tilladte hastighed giver (``k`` pr.
     trin × forskellen til luften ved enheden × tiden), skal være mere end det, føleren springer ned ved start – ellers står
@@ -670,22 +722,37 @@ def jet_share(on: bool, since: float, now: float, settle: float) -> float:
 
 
 def rest_at_top(on: bool, ref: float | None, top: float, depth: float | None, lift: float,
-                need: bool) -> tuple[bool, float | None, float | None]:
+                need: bool, paused_s: float | None = None) -> tuple[bool, float | None, float | None]:
     """Pause i stedet for varmepumpens egne stop (0.72.0): (pause, grænsen ved føleren, temperaturen den må starte ved).
 
     Stigens højeste setpunkt er brugerens valg. Er føleren ved enheden nået ``depth`` over det, stopper varmepumpen selv –
     og starter igen efter få minutter, igen og igen. Så holder styringen en rigtig pause i stedet: den slukker lige før
     (``AIR_STOP_NEAR``) og starter først, når der er plads til en lang kørsel – føleren skal være faldet så meget, at den
     også efter varmepumpens eget løft (``lift``) ligger ``AIR_RUN_ROOM`` under grænsen.
-    Mangler et rum varme (``need``), holdes ingen pause: stigen går op, og de øverste trin kører videre. Uden lært dybde
-    eller føler ved enheden kendes grænsen ikke – så styres der som før."""
+    Mangler et rum varme (``need``), begynder ingen pause: stigen går op, og de øverste trin kører videre. Men en pause, der
+    er i gang (``paused_s``: sekunder siden den begyndte), holder mindst ``AIR_REST_MIN_OFF`` (0.78.0): et rum, der vipper
+    om sin grænse, ophævede ellers pausen et kvarter senere, og varmepumpen startede efter en halv time – til en kort
+    kørsel. Varmen er den samme (grænsen ved enheden bestemmer, hvor meget den kan aflevere); starterne bliver færre. Er
+    føleren faldet til startgrænsen, må den starte før. Uden lært dybde eller føler ved enheden kendes grænsen ikke – så
+    styres der som før."""
     if ref is None or depth is None:
         return False, None, None
     limit = round(top + depth - AIR_STOP_NEAR, 2)
     start = round(limit - lift - AIR_RUN_ROOM, 2)
-    if need:
+    if on:
+        return (not need and ref >= limit - 1e-9), limit, start
+    if ref <= start + 1e-9:
         return False, limit, start
-    return (ref >= limit - 1e-9) if on else (ref > start + 1e-9), limit, start
+    if need:
+        return (paused_s is not None and paused_s < AIR_REST_MIN_OFF), limit, start
+    return True, limit, start
+
+
+def block_too_close(now: float, starts: list[float], min_s: float = AIR_PRE_BLOCK_MIN) -> float | None:
+    """Den kommende blokering, når en start nu ikke når en rigtig kørsel, før varmepumpen skal slukkes igen (0.78.0: mindre
+    end ``min_s`` sekunder væk) – ellers None. ``starts``: tidspunkterne, hvor blokeringer begynder."""
+    nb = min((float(x) for x in starts if x > now), default=None)
+    return nb if nb is not None and nb - now < min_s else None
 
 
 def split_label(label: str) -> tuple[str, float, str, str | None] | None:

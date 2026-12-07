@@ -403,6 +403,12 @@
           "house": "som huset"
         }
       },
+      "air_rooms": {
+        "name": "Varmer for",
+        "state": {
+          "none": "ingen rum"
+        }
+      },
       "operating_mode": {
         "name": "Drift",
         "state": {

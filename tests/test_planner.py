@@ -548,6 +548,48 @@ def test_air_plan_measures_ventilation_rooms_at_the_unit() -> None:
     assert seen_now(replace(room, via="Gangen"), [room]) == 18.0  # rummet ved enheden er ikke med
 
 
+def test_air_plan_uses_the_learned_need_at_the_unit() -> None:
+    """0.78.0: et ventilationsrum, kilden skal varme for, kræver den luft ved enheden, der målt holder det på gulvet – time
+    for time (``via_lift``: om natten må ventilationen kun køre langsomt, så luften skal være varmere). Luften ved enheden
+    regnes, som føleren viser den: med kildens egen luft i de timer, den kører (``via_jet``). Og kan den ikke blive varmere
+    (``via_cap``), lægger planen ikke varme, der ikke kan afleveres – den siger det."""
+    from custom_components.varmemodel.planner import VIA_MET, make_air_plan, seen_now, via_lift_at, via_seen
+
+    hs = hours(n=12, price=lambda i: 1.0 + 0.01 * i, t_out=lambda i: 4.0)
+    unit = PlanRoom(name="Gangen", t_now=21.9, t_min=-99.0, heat_now=1.0, heat_delayed=0.0, cool_per_hk=0.01, margin=0.3)
+    room = PlanRoom(name="Værelse", t_now=18.0, t_min=19.5, heat_now=0.05, heat_delayed=0.0, cool_per_hk=0.01, margin=0.3, t_max=22.5,
+                    neighbours=[(0.05, 20.6, "Gangen", None)], via="Gangen")
+    fixed = make_air_plan(hs, [unit, room], e_min=0.2, e_max=0.8)  # det faste tal: gulv + 1 °C
+    # lært: 2,5 °C over gulvet de første 6 timer (dag), 4 °C derefter (nat, lav hastighed)
+    lifts = [2.5] * 6 + [4.0] * 6
+    learned = make_air_plan(hs, [unit, replace(room, via_lift=lifts)], e_min=0.2, e_max=0.8)
+    assert learned.el_kwh > fixed.el_kwh and not learned.problems
+    assert all(t >= 19.8 + 2.5 - 0.05 for t in learned.rooms["Gangen"][:6]) and all(t >= 19.8 + 4.0 - 0.05 for t in learned.rooms["Gangen"][6:])
+    assert via_lift_at(replace(room, via_lift=lifts), 0) == 2.5 and via_lift_at(replace(room, via_lift=lifts), 30) == 4.0 and via_lift_at(room, 3) == 1.0
+    # kildens egen luft løfter føleren ved enheden 1,5 °C, mens den kører: kravet er nået ved en lavere rumtemperatur
+    jet = make_air_plan(hs, [unit, replace(room, via_lift=lifts, via_jet=1.5)], e_min=0.2, e_max=0.8)
+    assert 0 < jet.el_kwh < learned.el_kwh and not jet.problems
+    assert all(x["el_kw"] > 0 for x in jet.hours)  # kravet er kun nået, mens den kører – så den kører roligt videre
+    assert max(jet.rooms["Gangen"]) < 22.6  # … og rummet ved enheden skal ikke være så varmt, som føleren skal vise
+    # luften ved enheden kan højst blive 22,0 °C: planen holder den dér – varmer ikke forgæves videre – og siger det
+    capd = make_air_plan(hs, [unit, replace(room, via_lift=lifts, via_cap=22.0)], e_min=0.2, e_max=0.8)
+    assert 0 < capd.el_kwh < 0.6 * learned.el_kwh and max(capd.rooms["Gangen"]) < 22.4 and min(capd.rooms["Gangen"]) >= 21.95 and not capd.problems
+    assert "Værelse forudsiges under gulvet: kræver op til 23,5 °C ved enheden, men luften dér kan højst blive 22,0 °C" in capd.reason.replace(".", ",")
+    assert "ventilationens opgave" not in capd.reason
+    # er der i forvejen varmere ved enheden end loftet, tæller varmen, som den er: der varmes ikke for værelset
+    warm = make_air_plan(hs[:2], [replace(unit, t_now=22.6), replace(room, via_lift=lifts, via_cap=22.0)], e_min=0.2, e_max=0.8)
+    assert warm.el_kwh == 0 and not warm.problems
+    # loftet gælder føleren med kildens egen luft (22,4 °C, hvoraf 1,6 °C er dens egen luft): rummet ved enheden holdes på
+    # ca. 20,8 °C med rolig drift – varmen lægges ikke tidligt for at blive »gemt« over loftet
+    sat = make_air_plan(hs, [replace(unit, t_now=20.6), replace(room, via_lift=lifts, via_jet=1.6, via_cap=22.4)], e_min=0.2, e_max=0.8)
+    assert 0 < sat.el_kwh < 0.75 * learned.el_kwh and max(sat.rooms["Gangen"]) < 21.3 and min(sat.rooms["Gangen"][2:]) >= 20.65 and not sat.problems
+    assert "luften dér kan højst blive 22,4 °C (højeste setpunkt)" in sat.reason.replace(".", ",")
+    # set fra varmepumpen nu: under kravet tæller luften minus kravet; på loftet mangler rummet intet
+    assert via_seen(18.0, 21.0, 2.5, None) == 18.5 and via_seen(19.9, 21.0, 2.5, None) == 19.9 and via_seen(18.0, 22.0, 2.5, 22.0) == VIA_MET
+    assert round(seen_now(replace(room, via_lift=lifts), [unit, room]), 2) == 19.4
+    assert seen_now(replace(room, via_lift=lifts, via_cap=20.5), [unit, room]) == VIA_MET
+
+
 def test_preload_window_shows_red_with_quarters() -> None:
     """Rød med kvarterer: planen regner i hele timer (blokeret 9–17), men vinduet viser den røde periodes præcise start
     og slut (08:30–17:15), når de røde perioder kendes."""

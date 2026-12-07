@@ -337,8 +337,14 @@ CONF_CLIMATE = "climate"
 CONF_EL_POWER = "el_power"  # luft-luft: eleffekt (W) – til forbrug pr. trin (energimålere er for grove pr. kvarter)
 CONF_ASSIST = "assist_fan"  # luft-luft: ventilation der fordeler varmen (til/fra-tilstand)
 CONF_ASSIST_SPEED = "assist_fan_speed"  # valgfri: dens hastighed (0 = står)
+# De rum, kilden skal varme for (0.78.0 – brugeren 7/12-2026: »en multiple choice dropdown hvor jeg vælger de rum [den] skal
+# varme nødvendigt op med de tilgængelige midler … jeg vil gerne kunne vælge til og fra«). Valget er en kombination af
+# kildens rum (som ventilationens rum); de øvrige vises og læres som før, men kalder ikke på varme. »none« = ingen rum
+AIR_ROOMS = "air_rooms"
+AIR_ROOMS_NONE = "none"
+AIR_ROOMS_MAX = 5  # så mange rum kan vælges til og fra (alle kombinationer er valgmuligheder); rum ud over dem er altid med
 AIR_SELECTS = ("air_priority", "air_fan_min", "air_fan_day", "air_fan_night", "air_swing_v", "air_swing_h", "air_ref", "air_sp_low", "air_sp_top",
-               "air_economy")
+               "air_economy", AIR_ROOMS)
 # Luft-luft-kildens eget tal for »økonomi: må gå under gulvet med« (0.45.0): »house« = som huset, ellers °C
 AIR_ECONOMY = "air_economy"
 AIR_ECONOMY_HOUSE = "house"
@@ -373,6 +379,10 @@ AIR_VENT_NOW_MIN_DD = 0.5  # … og så meget forskel × tid i alt (sum af kvadr
 # røres rundt (kold luft ved gulvet når føleren), eller den falder til ro igen. Den første time efter hvert start/stop måles
 # for sig og hører ikke med til den jævne virkning pr. hastighedstrin
 AIR_VENT_SPRING_S = 3600
+# Springet måles også ved store hastighedsskift (0.78.0): mindst så stor en del af den højeste hastighed, der er kørt (og
+# mindst 2 trin) – fx skiftet mellem dagens og nattens højeste hastighed. Den første time efter sådan et skift er springets,
+# ikke en måling af den jævne virkning; mindre skift (styringen efter behov flytter et par trin ad gangen) måles som før
+AIR_VENT_SPRING_DV = 0.5
 AIR_VENT_SPRING_MIN = 3  # springet bruges, når det er målt ved mindst så mange start/stop
 VENT_WORDS = ("ventilation", "ventilator")  # en begivenhed i tiltags-kalenderen med et af ordene: ventilationen er ændret
 AIR_VENT_HOLD = 300  # sekunder: ventilationen skifter højst så tit (ellers kører den til/fra, når et rum ligger på gulvet)
@@ -389,6 +399,11 @@ AIR_ANCHOR_HYST = 0.1  # ankeret flytter først, når føleren er så langt forb
 AIR_MIN_ON = 3600  # en start kører mindst så længe (før 30 min.)
 AIR_MIN_OFF = 1800  # et stop varer mindst så længe (før 15 min.)
 AIR_REST_MIN_ON = 1800  # … men er der varmt nok ved enheden (den ville stoppe selv), må pausen komme efter en halv time
+# En pause ved toppen holder mindst så længe, også når et rum begynder at mangle varme imens (0.78.0): et rum, der vipper om
+# sin grænse, gav ellers pauser på en halv time og korte kørsler. Er føleren faldet til startgrænsen, må den starte før
+AIR_REST_MIN_OFF = 3600
+# En start så tæt på en blokering springes over (0.78.0): varmepumpen når ikke en rigtig kørsel, før den skal slukkes igen
+AIR_PRE_BLOCK_MIN = 1800
 AIR_STOP_MIN_N = 3  # så mange af varmepumpens egne stop skal være set, før dybden regnes for lært
 AIR_STOP_KEEP = 12  # dybden regnes af de seneste så mange stop (det næstlaveste: ét skævt stop flytter den ikke)
 AIR_STOP_MIN_DEPTH = 0.5  # et stop med setpunktet mindre end så langt under føleren er ikke termostaten (afrimning, udfald)
@@ -453,6 +468,11 @@ APPR_TRIM_S = 840  # effekten måles over så lang tid, før løftet rettes (og 
 APPR_TRIM_MAX = 2  # højst så mange grader lægges på løftet, når den målte effekt ligger under varmepumpens laveste stabile
 APPR_NEED = 1.25  # trinnets effekt skal dække husets behov nu med så meget, før loftet også gælder rummenes egne hævninger
 APPR_PLAN_KW = 0.25  # planens effekt i timen skal ligge så meget under prioritetens, før løftet følger planen ned (en portion)
+# Stille og roligt (0.78.0): løftet over returen går højst APPR_SLEW_K °C op pr. APPR_SLEW_S, når planen lægger mere effekt i
+# timen (et spring på flere grader får varmepumpen til selv at gå op i effekt og skyde over målet) – og falder returen,
+# følger loftet med ned i samme takt (et kort dyk flytter ikke målet)
+APPR_SLEW_K = 1.0
+APPR_SLEW_S = 900
 # Oversigten »Varmemodel mod jævn drift«
 CMP_MIN_HOURS = 18  # så mange timer af et døgn skal have pris og måling (uden varmt vand), før døgnet regnes
 CMP_KEEP_DAYS = 62  # så mange døgn gemmes

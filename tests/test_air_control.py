@@ -446,6 +446,71 @@ def test_rest_at_top_replaces_the_units_own_stops() -> None:
     assert not rest_at_top(True, 22.6, 22.5, depth, lift, False)[0] and not rest_at_top(False, 22.0, 22.5, depth, lift, False)[0]
 
 
+def test_a_rest_at_top_holds_when_a_room_tips_over_its_limit() -> None:
+    """0.78.0: en pause, der er i gang, holder mindst AIR_REST_MIN_OFF, også når et rum begynder at mangle varme imens – et
+    rum, der vipper om sin grænse, gav ellers pauser på en halv time og korte kørsler (målt: 4 starter på 5 timer). Er føleren
+    faldet til startgrænsen, må den starte før; og uden en pause i gang gælder behovet straks, som før."""
+    from custom_components.varmemodel.air_control import rest_at_top
+    from custom_components.varmemodel.const import AIR_REST_MIN_OFF
+
+    top, depth, lift = 21.0, 1.5, 1.6
+    _r, _limit, start = rest_at_top(False, 21.5, top, depth, lift, False)
+    assert rest_at_top(False, 21.5, top, depth, lift, True, 900)[0]  # pausen har varet et kvarter: holder, selv om et rum mangler varme
+    assert rest_at_top(False, 21.5, top, depth, lift, True, AIR_REST_MIN_OFF - 60)[0]
+    assert not rest_at_top(False, 21.5, top, depth, lift, True, AIR_REST_MIN_OFF)[0]  # en time: nu må den starte
+    assert not rest_at_top(False, start, top, depth, lift, True, 900)[0]  # føleren er faldet til startgrænsen: start før
+    assert not rest_at_top(False, 21.5, top, depth, lift, True)[0]  # slukket af andre grunde (ingen pause i gang): behovet gælder straks
+    assert rest_at_top(False, 21.5, top, depth, lift, False, 2 * AIR_REST_MIN_OFF)[0]  # intet rum mangler varme: til startgrænsen
+    assert not rest_at_top(True, 23.0, top, depth, lift, True, 900)[0]  # kører den, begynder ingen pause, mens et rum mangler varme
+
+
+def test_the_sensor_jump_is_learned_in_two_parts() -> None:
+    """0.78.0: springet i rummets føler læres i to dele – det, selve starten flytter den, og det, hvert hastighedstrin flytter
+    den. Målt i drift flytter et skift mellem høj og lav hastighed næsten ikke føleren, mens et start/stop flytter den omkring
+    en grad: talt ens ville nattens og dagens skift trække springet mod nul. ``spring_at`` lægger de to dele sammen for den
+    hastighed, der spørges om; kan delene ikke skilles ad, gælder medianen af start/stop, som før."""
+    from custom_components.varmemodel.air_control import spring_at, vent_spring, vent_spring_parts
+
+    rnd = _noise(11)
+    # omrøringen: −1,0 °C ved start, næsten intet pr. trin (−0,01). Start på 7, nat 7 → 1, dag 1 → 7, stop fra 1, start på 7 …
+    ev = [(1.0, 7.0), (0.0, -6.0), (0.0, 6.0), (-1.0, -7.0), (1.0, 1.0), (0.0, 6.0), (0.0, -6.0), (-1.0, -1.0)]
+    events = [(o, v, -1.0 * o - 0.01 * v + 0.05 * rnd()) for o, v in ev]
+    p = vent_spring_parts(events)
+    assert p is not None and abs(p["spring_a"] + 1.0) < 0.1 and abs(p["spring_b"] + 0.01) < 0.02 and p["spring_n"] == 8
+    j7, sure7 = spring_at(p, 7.0, 3)
+    j1, sure1 = spring_at(p, 1.0, 3)
+    assert abs(j7 + 1.07) < 0.12 and sure7 and abs(j1 + 1.01) < 0.12 and sure1
+    # talt ens (alle hændelser som start/stop) ville hastighedsskiftene trække springet mod nul
+    naive = vent_spring([(1.0 if v > 0 else -1.0) * j for _o, v, j in events], 3)
+    assert abs(naive["spring"]) < 0.8 * abs(j7)
+    # en enkelt hændelse med udluftning (−3 °C) tages ud
+    q = vent_spring_parts([*events, (0.0, 6.0, -3.0)])
+    assert q["spring_n"] == 8 and abs(q["spring_a"] - p["spring_a"]) < 0.05
+    # kun start/stop på samme hastighed, kun hastighedsskift, eller for få hændelser: delene kan ikke skilles ad
+    assert vent_spring_parts([(1.0, 7.0, -1.0), (-1.0, -7.0, 1.0), (1.0, 7.0, -1.1)]) is None
+    assert vent_spring_parts([(0.0, 6.0, 0.1), (0.0, -6.0, 0.0), (0.0, 6.0, -0.1)]) is None
+    assert vent_spring_parts([(1.0, 7.0, -1.0), (0.0, -6.0, 0.0)]) is None and vent_spring_parts([]) is None
+    # … så gælder det, der er målt ved start/stop
+    old = {"spring": -1.05, "spring_n": 3, "spring_sikker": True}
+    assert spring_at(old, 7.0, 3) == (-1.05, True) and spring_at({"k": 0.01}, 7.0, 3) == (None, False) and spring_at(None, 7.0, 3) == (None, False)
+    # for få hændelser: tallet vises, men er ikke sikkert
+    few = vent_spring_parts(events[:3])
+    assert few is not None and not spring_at(few, 7.0, 4)[1]
+
+
+def test_no_start_right_before_a_block() -> None:
+    """0.78.0: en start under en halv time før en blokering springes over (målt: en start 13 min. før blokeringen kl. 17) –
+    varmepumpen når ikke en rigtig kørsel, før den skal slukkes igen. Blokeringer, der er begyndt, tæller ikke."""
+    from custom_components.varmemodel.air_control import block_too_close
+    from custom_components.varmemodel.const import AIR_PRE_BLOCK_MIN
+
+    now = 1_000_000.0
+    assert block_too_close(now, [now + 13 * 60, now + 5 * 3600]) == now + 13 * 60
+    assert block_too_close(now, [now + AIR_PRE_BLOCK_MIN - 1]) == now + AIR_PRE_BLOCK_MIN - 1
+    assert block_too_close(now, [now + AIR_PRE_BLOCK_MIN]) is None and block_too_close(now, [now + 3600]) is None
+    assert block_too_close(now, [now - 600, now + 3 * 3600]) is None and block_too_close(now, []) is None
+
+
 def _noise(seed: int = 7):
     """Jævnt fordelt støj i [−1, 1] – samme tal hver gang."""
     x = seed

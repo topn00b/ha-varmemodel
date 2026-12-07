@@ -643,7 +643,7 @@ async def test_air_rests_at_the_top_instead_of_the_units_own_stops(ha: HomeAssis
     c.air[air]["cyc"] = {"v": 1, "ref": None, "t": now, "stop": {"Mid": [[1, 1.6], [2, 1.5]], "High": [[3, 1.7]]}, "fald": {}}
     c.commands[air]["since_onoff"] = c.commands[air]["last_change"] = now - 7200  # har kørt længe: må stoppe
     d = await replan(23.0)
-    assert not d["on"] and d["rest"] == {"aktiv": True, "grænse": 22.5, "start_ved": 22.0, "rum_mangler_varme": False}
+    assert not d["on"] and d["rest"] == {"aktiv": True, "grænse": 22.5, "start_ved": 22.0, "rum_mangler_varme": False, "holdes_til": None}
     assert d["reason"].startswith("pause: varmt nok ved enheden (23,0 °C) til højeste setpunkt (21,0 °C) – kan starte igen ved 22,0")
     v = step().attributes
     assert v["grund"].startswith("pause: varmt nok ved enheden") and v["pause"]["aktiv"]
@@ -665,6 +665,24 @@ async def test_air_rests_at_the_top_instead_of_the_units_own_stops(ha: HomeAssis
     c.commands[air]["since_onoff"] = c.commands[air]["last_change"] = now - 2400  # 40 min. siden starten
     d = await replan(21.0, room=24.0)
     assert c.plans[air]["hours"][0]["heat_kw"] == 0 and d["on"] and "60 min" in d["reason"]
+    # 0.78.0: en pause, der er i gang, holder mindst en time – også når rummet begynder at mangle varme imens (et rum, der
+    # vipper om sin grænse, gav pauser på en halv time og korte kørsler)
+    c.commands[air]["since_onoff"] = c.commands[air]["last_change"] = now - 7200
+    d = await replan(23.0)
+    assert not d["on"] and d["rest"]["aktiv"] and c.air[air]["rest_on"]
+    c.commands[air]["since_onoff"] = c.commands[air]["last_change"] = time.time() - 2000  # pausen har varet godt en halv time
+    d = await replan(22.6, room=19.0)
+    assert not d["on"] and d["rest"]["aktiv"] and d["rest"]["rum_mangler_varme"] and d["rest"]["holdes_til"]
+    assert d["reason"].startswith("pause: holdes til kl. ") and "mindst 60 min." in d["reason"]
+    assert step().attributes["grund"].startswith("pause: holdes til kl. ")
+    # … men er føleren faldet til startgrænsen, må den starte før
+    assert (await replan(22.0, room=19.0))["on"] and "rest_on" not in c.air[air]
+    # og efter en time starter den, selv om der stadig er varmt ved enheden
+    c.commands[air]["since_onoff"] = c.commands[air]["last_change"] = time.time() - 7200
+    assert not (await replan(23.0))["on"]
+    c.commands[air]["since_onoff"] = c.commands[air]["last_change"] = time.time() - 3700
+    d = await replan(22.6, room=19.0)
+    assert d["on"] and not d["rest"]["aktiv"] and "rest_on" not in c.air[air]
 
 
 async def test_air_learns_own_stops_and_lift_from_history(ha: HomeAssistant, monkeypatch) -> None:
@@ -3565,9 +3583,9 @@ LIFT_TABLE = [[2.0, 3.18, 10], [3.0, 3.18, 55], [4.0, 3.59, 69], [5.0, 3.74, 138
 @pytest.mark.parametrize("expected_lingering_timers", [True])
 async def test_heat_up_follows_the_return_by_priority(ha: HomeAssistant) -> None:
     """Opvarmningen: på vej mod planens fremløb står målet prioritetens løft over returen og følger den op (økonomi: varmepumpens
-    rolige område, balance: midt imellem), komfort går direkte. Loftet falder ikke, når returen dykker; varmt vand flytter det
-    ikke; en målt effekt under den laveste stabile løfter 1 °C; dækker trinnets effekt ikke husets behov, bestemmer rummene; og
-    uden lært tabel er alt som før."""
+    rolige område, balance: midt imellem), komfort går direkte. Loftet falder ikke af et kort dyk i returen (det følger først
+    med ned over kvarterer – se prøven nedenfor); varmt vand flytter det ikke; en målt effekt under den laveste stabile løfter
+    1 °C; dækker trinnets effekt ikke husets behov, bestemmer rummene; og uden lært tabel er alt som før."""
     c, s = await _lv_entry(ha, {"boost_entity": "input_boolean.fryser"})
     s.conf.update(compressor="binary_sensor.komp", defrost="binary_sensor.afrim", dhw="binary_sensor.vv", flow_temp="sensor.frem")
     c.flow_mode = lambda _s: "lavest"  # økonomi/balance med rum at søge efter
@@ -3600,7 +3618,7 @@ async def test_heat_up_follows_the_return_by_priority(ha: HomeAssistant) -> None
     assert o["aktiv"] and o["trin"] == "economy" and o["valg"]["economy"] == {"løft": 4.0, "kw": 3.59} and o["valg"]["balance"] == {"løft": 6.0, "kw": 4.25}
     assert o["fuld"] == {"løft": 10.0, "kw": 7.6} and o["tabel"] == LIFT_TABLE and o["loft_nu"] == 26.0 and o["mål"] == 35.0
     assert f"appr:{s.sid}" in c._hydro_pending  # noqa: SLF001 – returen følges igen om lidt
-    # gulvet bliver varmere: loftet følger returen op – og falder ikke, når returen dykker (afrimning)
+    # gulvet bliver varmere: loftet følger returen op – og falder ikke af et kort dyk i returen
     ha.states.async_set("sensor.retur", "24.0")
     await c._flow_apply(s, plan, False)
     assert calls[-1] == 28.0
@@ -3671,7 +3689,8 @@ async def test_heat_up_follows_the_plans_power_below_the_priority(ha: HomeAssist
     """Planens effekt i timen (0.73.0): har planen lagt mindre end prioritetens effekt – fx varmepumpens laveste i en time
     mellem to kørsler – følger løftet planen ned (ikke under tabellens laveste grad). Loftet gælder da også rummenes egne
     hævninger (planen regner om på rummenes målte temperaturer), og løftet rettes ikke efter den målte effekt. Lægger planen
-    igen prioritetens effekt, følger løftet op – og ned igen, når planen går ned."""
+    igen prioritetens effekt, følger løftet op – højst 1 °C pr. kvarter (0.78.0) – og ned igen med det samme, når planen
+    går ned."""
     c, s = await _lv_entry(ha, {"boost_entity": "input_boolean.fryser"})
     s.conf.update(compressor="binary_sensor.komp", defrost="binary_sensor.afrim", dhw="binary_sensor.vv", flow_temp="sensor.frem")
     c.flow_mode = lambda _s: "lavest"
@@ -3704,10 +3723,17 @@ async def test_heat_up_follows_the_plans_power_below_the_priority(ha: HomeAssist
     hs["appr"]["q"] = [[time.time() - 900, 99.7]]
     await c._flow_apply(s, low, False)
     assert hs["appr"]["trim"] == 0 and hs["appr"]["kw_målt"] == 1.2 and calls[-1] == 25.0
-    # planen lægger en effekt mellem tabellens grader: løftet ligger imellem (3,4 kW ≈ 3,5 °C over returen)
+    # planen lægger en effekt mellem tabellens grader: løftet ligger imellem (3,4 kW ≈ 3,5 °C over returen) – men går
+    # højst 1 °C op pr. kvarter: straks efter er intet flyttet, et kvarter senere står det 1 °C højere
     await c._flow_apply(s, [{"flow": 35.0, "blocked": False, "heat_kw": 3.3, "effekt": 3.3}], False)
-    assert hs["appr"]["plan"] and 3.0 < hs["appr"]["løft"] < 4.0 and calls[-1] == 26.0
+    assert hs["appr"]["plan"] and 3.0 < hs["appr"]["løft"] < 4.0 and hs["appr"]["løft_nu"] == 2.0 and calls[-1] == 25.0
+    hs["appr"]["løft_t"] = time.time() - 900
+    await c._flow_apply(s, [{"flow": 35.0, "blocked": False, "heat_kw": 3.3, "effekt": 3.3}], False)
+    assert hs["appr"]["løft_nu"] == 3.0 and calls[-1] == 26.0
+    v = c.flow_search(s)
+    assert v["opvarmning"]["løft_nu"] == 3.0 and "retur + 3 °C (på vej mod + 3,3 °C, højst 1 °C pr. kvarter)" in v["tekst"]
     # planen lægger prioritetens effekt (inden for en portion): økonomiens løft – og behovet tæller igen
+    hs["appr"]["løft_t"] = time.time() - 900
     await c._flow_apply(s, [{"flow": 35.0, "blocked": False, "heat_kw": 3.5, "effekt": 3.5}], False)
     a = hs["appr"]
     # (den lave måling fra før hører til det gamle trin og retter ikke det nye)
@@ -3719,7 +3745,9 @@ async def test_heat_up_follows_the_plans_power_below_the_priority(ha: HomeAssist
     await c._flow_apply(s, low, False)
     assert calls[-1] == 25.0 and hs["appr"]["v"] == 25.0 and hs["appr"]["plan"] and "ned" not in hs["appr"]
     # under en afrimning kan returen ikke læses: loftet står, til den kan – og går så ned
-    await c._flow_apply(s, [{"flow": 35.0, "blocked": False, "heat_kw": 3.5, "effekt": 3.5}], False)
+    for _ in range(2):  # op igen: 1 °C pr. kvarter
+        hs["appr"]["løft_t"] = time.time() - 900
+        await c._flow_apply(s, [{"flow": 35.0, "blocked": False, "heat_kw": 3.5, "effekt": 3.5}], False)
     assert hs["appr"]["v"] == 27.0
     ha.states.async_set("binary_sensor.afrim", "on")
     await c._flow_apply(s, low, False)
@@ -3735,6 +3763,58 @@ async def test_heat_up_follows_the_plans_power_below_the_priority(ha: HomeAssist
     c.settings["priority"] = "comfort"
     await c._flow_apply(s, low, False)
     assert calls[-1] == 35.0 and "appr" not in hs
+
+
+@pytest.mark.parametrize("expected_lingering_timers", [True])
+async def test_heat_up_ceiling_follows_the_return_down(ha: HomeAssistant) -> None:
+    """0.78.0: et udsving, der selv varmer returen, må ikke efterlade loftet deroppe (set i drift: loftet blev stående 4,7 °C
+    over returen, og varmepumpen gik op i effekt igen). Falder returen, følger loftet med ned – højst 1 °C pr. kvarter, så et
+    kort dyk ikke flytter målet – og ender på returen + prioritetens løft, aldrig under. Op følger det returen med det samme."""
+    c, s = await _lv_entry(ha)
+    s.conf.update(compressor="binary_sensor.komp", defrost="binary_sensor.afrim", dhw="binary_sensor.vv", flow_temp="sensor.frem")
+    c.flow_mode = lambda _s: "lavest"
+    hs = c.air.setdefault(f"hydro:{s.sid}", {})
+    for e, v in (("binary_sensor.afrim", "off"), ("binary_sensor.vv", "off"), ("sensor.frem", "30.0"), ("binary_sensor.komp", "on")):
+        ha.states.async_set(e, v)
+    ha.states.async_set("sensor.vp_varme", "100.0", {"unit_of_measurement": "kWh"})
+    calls: list = []
+    ha.services.async_register("climate", "set_temperature", lambda call: calls.append(call.data["temperature"]))
+    c._low_rooms_sync = lambda _s: []  # noqa: SLF001
+    c._comp_stops_sync = lambda _s, _since: []  # noqa: SLF001
+    now = time.time()
+    hs.update(low=35.0, low_t=now, start_t=now - 6000, comp_on_t=now - 6000, low_loft=35.0, lift={"t": now, "tabel": LIFT_TABLE})
+    s.accepted["min_power"], s.accepted["max_power"] = {"value": 1.5}, {"value": 5.7}
+    c.settings["priority"] = "economy"
+    plan = [{"flow": 35.0, "blocked": False}]
+    ha.states.async_set("climate.vp_flow", "heat", {"temperature": 30, "min_temp": 20, "max_temp": 45})
+    ha.states.async_set("sensor.retur", "27.0")
+    await c._flow_apply(s, plan, False)  # noqa: SLF001
+    assert hs["appr"]["v"] == 31.0 and calls[-1] == 31.0  # retur + økonomiens 4 °C
+    # et udsving varmer returen: loftet følger med op med det samme
+    ha.states.async_set("sensor.retur", "30.5")
+    await c._flow_apply(s, plan, False)  # noqa: SLF001
+    assert hs["appr"]["v"] == 34.5
+    # returen falder igen. Straks efter står loftet (et kort dyk flytter det ikke) …
+    ha.states.async_set("sensor.retur", "29.3")
+    await c._flow_apply(s, plan, False)  # noqa: SLF001
+    assert hs["appr"]["v"] == 34.5
+    # … et halvt kvarter senere er det fulgt 0,5 °C med ned, og efter et kvarter mere står det på returen + løftet
+    hs["appr"]["v_t"] = time.time() - 450
+    await c._flow_apply(s, plan, False)  # noqa: SLF001
+    assert hs["appr"]["v"] == 34.0
+    hs["appr"]["v_t"] = time.time() - 900
+    await c._flow_apply(s, plan, False)  # noqa: SLF001
+    assert hs["appr"]["v"] == 33.3 and calls[-1] == 33.0
+    # … og aldrig under: løftet over returen er stadig prioritetens
+    hs["appr"]["v_t"] = time.time() - 3600
+    await c._flow_apply(s, plan, False)  # noqa: SLF001
+    assert hs["appr"]["v"] == 33.3 and hs["appr"]["løft_nu"] == 4.0
+    # under varmt vand siger returen intet om gulvet: loftet står (heller ikke ned)
+    ha.states.async_set("binary_sensor.vv", "on")
+    ha.states.async_set("sensor.retur", "25.0")
+    hs["appr"]["v_t"] = time.time() - 900
+    await c._flow_apply(s, plan, False)  # noqa: SLF001
+    assert hs["appr"]["v"] == 33.3
 
 
 async def test_economy_plans_with_the_heat_pumps_calm_power(ha: HomeAssistant) -> None:
@@ -3862,8 +3942,8 @@ async def test_economy_weighs_calm_against_full_power_with_the_floor_as_storage(
 @pytest.mark.parametrize("expected_lingering_timers", [True])
 async def test_control_follows_the_plan_in_hours_with_full_power(ha: HomeAssistant) -> None:
     """I en time, hvor planen på økonomi har valgt mere end den rolige effekt, gælder planens fremløb frem for søgningens mål,
-    løftet over returen følger planens effekt (lært tabel), og søgningen lærer ikke imens. Når tabellen ikke så højt, er der
-    intet loft. Timen efter gælder søgningens mål og økonomiens løft igen."""
+    løftet over returen følger planens effekt (lært tabel) – op højst 1 °C pr. kvarter (0.78.0) – og søgningen lærer ikke
+    imens. Når tabellen ikke så højt, er der intet loft. Timen efter gælder søgningens mål og økonomiens løft igen."""
     from custom_components.varmemodel.const import EXP_SETTLE_S
 
     c, s = await _lv_entry(ha)
@@ -3890,7 +3970,18 @@ async def test_control_follows_the_plan_in_hours_with_full_power(ha: HomeAssista
     ha.states.async_set("climate.vp_flow", "heat", {"temperature": 32, "min_temp": 20, "max_temp": 45})
     await c._flow_apply(s, full, False)  # noqa: SLF001
     a = hs["appr"]
-    assert hs["low_part"] == {"flow": 38.0, "fuld": 5.2} and a["løft"] == 7.0 and a["kw"] == 5.2 and a["fuld"] and a["v"] == 35.0
+    # … men ikke på én gang: løftet går 1 °C op pr. kvarter (et spring fra 32 til 35 °C får varmepumpen til selv at gå op)
+    assert hs["low_part"] == {"flow": 38.0, "fuld": 5.2} and a["løft"] == 7.0 and a["løft_nu"] == 4.0 and a["v"] == 32.0 and calls[-1] == 32.0
+    a["løft_t"] = time.time() - 900
+    await c._flow_apply(s, full, False)  # noqa: SLF001
+    assert hs["appr"]["løft_nu"] == 5.0 and hs["appr"]["v"] == 33.0 and calls[-1] == 33.0
+    assert c.flow_search(s)["tekst"].startswith("Opvarmning (økonomi): retur + 5 °C (på vej mod + 7 °C, højst 1 °C pr. kvarter) ≈ 3,7 kW, op mod 38 °C.")
+    for _ in range(2):
+        hs["appr"]["løft_t"] = time.time() - 900
+        ha.states.async_set("climate.vp_flow", "heat", {"temperature": calls[-1], "min_temp": 20, "max_temp": 45})
+        await c._flow_apply(s, full, False)  # noqa: SLF001
+    a = hs["appr"]
+    assert a["løft"] == 7.0 and a["løft_nu"] == 7.0 and a["kw"] == 5.2 and a["fuld"] and a["v"] == 35.0
     assert calls[-1] == 35.0 and a["aktiv"] and hs["low"] == 32.0
     v = c.flow_search(s)
     assert "Økonomi: planen har valgt 5,2 kW i timen, fordi det er billigere end rolig drift: højst 38 °C" in v["tekst"]
@@ -3982,8 +4073,9 @@ async def test_compare_with_even_operation_is_kept_per_day(ha: HomeAssistant) ->
     assert st is not None
 
 
-async def _air_ref_entry(ha: HomeAssistant) -> tuple:
-    """Et hus med en luft-luft-kilde, hvis klimaentitet melder sin egen temperatur, et rum med gulv og et rum ved enheden."""
+async def _air_ref_entry(ha: HomeAssistant, unit: dict | None = None, more: tuple = ()) -> tuple:
+    """Et hus med en luft-luft-kilde, hvis klimaentitet melder sin egen temperatur, et rum med gulv og et rum ved enheden.
+    ``unit``: ændringer til rummet ved enheden (fx med i planen); ``more``: flere rum (navn, føler) med gulv 20,0."""
     now = time.time()
     h0 = int(now // 3600 * 3600)
     loc = dt_util.get_default_time_zone()
@@ -4003,7 +4095,11 @@ async def _air_ref_entry(ha: HomeAssistant) -> tuple:
     ha.config_entries.async_add_subentry(e, ConfigSubentry(data={"name": "Loft", "temperature": "sensor.rum_2", "heat_source": air,
                                                                  "minimum": 19.5, "maximum": 22.5}, subentry_type="room", title="Loft", unique_id=None))
     ha.config_entries.async_add_subentry(e, ConfigSubentry(data={"name": "Reposen", "temperature": "sensor.rum_3", "heat_source": air,
-                                                                 "in_plan": False}, subentry_type="room", title="Reposen", unique_id=None))
+                                                                 "in_plan": False, **(unit or {})}, subentry_type="room", title="Reposen", unique_id=None))
+    for nm, eid in more:
+        ha.states.async_set(eid, "20.5", {"state_class": "measurement"})
+        ha.config_entries.async_add_subentry(e, ConfigSubentry(data={"name": nm, "temperature": eid, "heat_source": air, "minimum": 20.0,
+                                                                     "maximum": 22.5}, subentry_type="room", title=nm, unique_id=None))
     for svc in ("set_hvac_mode", "set_fan_mode", "set_temperature", "set_preset_mode"):
         ha.services.async_register("climate", svc, lambda call: None)
     assert await ha.config_entries.async_setup(e.entry_id)
@@ -4366,9 +4462,10 @@ async def test_ventilation_speed_follows_the_learned_effect(ha: HomeAssistant) -
     assert abs(f["k"] - 0.014) < 0.001 and abs(f["l"] - (0.024 - 0.08)) < 0.004
     # 6 timer på hastighed 1 = 12 målinger på en halv time, og de 12 timer med et skift i hvert kvarter giver en måling pr. kvarter
     # (47 – det sidste kvarter når ikke at blive færdigt). De to målinger i den første time efter starten hører til springet
-    # (0.77.0) og tæller ikke i den jævne virkning
-    assert fit["målinger"] == 13 + 12 + 47 and f["n_til"] >= 10 + 47 - 3 and fit["skift"] == 49 and fit["fra"] == round(t0)
-    assert fit["start_stop"] == 1 and abs(f.get("spring", 0.0)) < 0.1 and not f.get("spring_sikker")
+    # (0.77.0) og tæller ikke i den jævne virkning – heller ikke den første time efter det store skift fra hastighed 1 til 7
+    # (0.78.0); skiftene mellem 7 og 10 er små og måles som før
+    assert fit["målinger"] == 13 + 12 + 47 and f["n_til"] >= 10 + 47 - 7 and fit["skift"] == 49 and fit["fra"] == round(t0)
+    assert fit["start_stop"] == 1 and fit["hastighedsskift"] == 1 and abs(f.get("spring", 0.0)) < 0.1 and not f.get("spring_sikker")
     assert fit["udluftning"] == 1 and 2 <= fit["ignoreret"] <= 3 and f["udskud"] <= 2
 
     # … og læringen selv: kun efter den seneste ændring af ventilationen i kalenderen, og gemt til næste kvarter
@@ -4561,7 +4658,7 @@ async def test_ventilation_rooms_are_measured_at_the_unit(ha: HomeAssistant) -> 
     c.air[air].update(on=False, rung=None)
     c._air_step(s, "climate.ll", p, [replace(cold, via="Reposen"), unit], True, False, t)  # noqa: SLF001
     v = c.air[air]["view"]
-    assert v["margen"] == {"Loft": -0.5} and v["ved_enheden"] == {"Loft": {"rum": "Reposen", "margen": 0.7}}
+    assert v["margen"] == {"Loft": -0.5} and v["ved_enheden"] == {"Loft": {"rum": "Reposen", "margen": 0.7, "kræver": 20.5}}
     assert "højeste blæser" not in v["grund"] and "under gulvet" not in v["grund"]
     assert "Loft mangler varme, men der er varmt nok ved enheden (21,2 °C): ventilationens opgave" in v["grund"]
     # … men er luften ved enheden for kold til at forsyne det (under gulvet + 1 °C), er rummets behov et krav til luften dér:
@@ -4570,7 +4667,7 @@ async def test_ventilation_rooms_are_measured_at_the_unit(ha: HomeAssistant) -> 
     low = [replace(cold, via="Reposen"), replace(unit, t_now=20.2)]
     c._air_step(s, "climate.ll", p, low, True, False, t)  # noqa: SLF001
     v = c.air[air]["view"]
-    assert v["ved_enheden"] == {"Loft": {"rum": "Reposen", "margen": -0.3}} and "ventilationens opgave" not in v["grund"]
+    assert v["ved_enheden"] == {"Loft": {"rum": "Reposen", "margen": -0.3, "kræver": 20.5}} and "ventilationens opgave" not in v["grund"]
     assert "højeste blæser" in v["grund"]  # starten: alt, varmepumpen skal varme, mangler varme
     c._air_rise[air] = {"Loft": 0.5, "Reposen": -0.1}  # noqa: SLF001 – værelset stiger, men luften ved enheden gør ikke
     c._air_step(s, "climate.ll", p, low, True, False, t + 1900)  # noqa: SLF001
@@ -4593,6 +4690,90 @@ async def test_ventilation_rooms_are_measured_at_the_unit(ha: HomeAssistant) -> 
     c.settings[f"{air}.air_vent_control"] = False
     await c.async_replan()
     assert c.plans[air]["el_kwh"] > with_rule + 1.0 and "ventilationens opgave" not in c.plans[air]["reason"]
+
+
+async def test_air_heats_for_the_chosen_rooms(ha: HomeAssistant) -> None:
+    """0.78.0 (brugeren 7/12-2026: »en multiple choice dropdown hvor jeg vælger de rum [varmepumpen] skal varme nødvendigt op
+    med de tilgængelige midler … jeg vil gerne kunne vælge til og fra«): »Varmer for« er alle kombinationer af kildens rum –
+    alle som standard. Et rum, der er valgt fra, vises og læres som før, og ventilationen betjener det stadig efter sit eget
+    valg, men det kalder ikke på varmepumpen – hverken i planen eller på stigen. Et valgt ventilationsrum kræver den luft ved
+    enheden, der målt holder det på gulvet (time for time), højst det, luften dér kan blive."""
+    from custom_components.varmemodel.const import AIR_ROOMS, AIR_ROOMS_NONE
+
+    c, s, air = await _air_ref_entry(ha, unit={"in_plan": True, "minimum": 20.0, "maximum": 23.0}, more=(("Kvist", "sensor.rum_4"),))
+    for eid, now_ in (("sensor.rum_2", 0.05), ("sensor.rum_3", 1.0), ("sensor.rum_4", 0.6)):
+        c.rooms[eid] = {"value": 0.2, "extra": {"sources": {"Luft-luft": {"now": now_, "delayed": 0.0}}, "accuracy_6h_k": 0.3}}
+    opts = c.air_options(s, AIR_ROOMS)
+    assert opts[0] == "Loft + Reposen + Kvist" and opts[-1] == AIR_ROOMS_NONE and len(opts) == 8 and {"Kvist", "Loft + Kvist"} <= set(opts)
+    assert c.air_setting(s, AIR_ROOMS) == opts[0] and all(c.air_heats(s, n) for n in ("Loft", "Reposen", "Kvist"))
+    sel = next(x for x in ha.states.async_all("select") if x.entity_id.endswith("heats_rooms"))
+    assert sel.state == opts[0] and sel.attributes["options"] == opts
+    await c.async_replan()
+    assert c.plans[air]["rooms_planned"] == ["Loft", "Reposen", "Kvist"] and c.air[air]["view"]["varmer_for"] == ["Kvist", "Loft", "Reposen"]
+    all_kwh = c.plans[air]["el_kwh"]
+    # kun Kvist: de to andre vises stadig i planen, men har intet gulv dér – og stigen går kun efter Kvist
+    await ha.services.async_call("select", "select_option", {"entity_id": sel.entity_id, "option": "Kvist"}, blocking=True)
+    await ha.async_block_till_done()
+    assert c.air_setting(s, AIR_ROOMS) == "Kvist" and c.air_heats(s, "Kvist") and not c.air_heats(s, "Loft")
+    assert next(x for x in ha.states.async_all("select") if x.entity_id.endswith("heats_rooms")).state == "Kvist"
+    pl, view = c.plans[air], c.air[air]["view"]
+    assert pl["rooms_planned"] == ["Kvist"] and set(pl["rooms"]) == {"Loft", "Reposen", "Kvist"} and pl["el_kwh"] < all_kwh
+    assert view["varmer_for"] == ["Kvist"] and set(view["margen"]) == {"Kvist"} and not pl["problems"]
+    # ventilationen betjener stadig sit rum efter dets rigtige gulv, selv om varmepumpen ikke varmer for det
+    ha.states.async_set("select.vent_mode", "Off", {"options": ["Auto", "Off", "On"]})
+    s.conf["assist_fan"] = "select.vent_mode"
+    c.settings.update({f"{air}.air_vent_rooms": "Loft", f"{air}.air_vent_control": True, f"{air}.air_ref": "Reposen"})
+    await c.async_replan()
+    vs = c.air[air]["view"]["ventilation_styring"]
+    assert vs["til"] and vs["rum"] == ["Loft"] and vs["under"] == -0.5 and c.air[air]["view"]["ved_enheden"] is None
+    assert c.plans[air]["rooms_planned"] == ["Kvist"]
+    # et gemt valg med et rum, der ikke findes længere: de rum, der findes – findes ingen af dem, er det alle, som før
+    c.settings[f"{air}.{AIR_ROOMS}"] = "Kvist + Skuret"
+    assert c.air_setting(s, AIR_ROOMS) == "Kvist"
+    c.settings[f"{air}.{AIR_ROOMS}"] = "Skuret"
+    assert c.air_setting(s, AIR_ROOMS) == opts[0]
+    # ingen rum: planen varmer ikke
+    c.settings[f"{air}.{AIR_ROOMS}"] = AIR_ROOMS_NONE
+    await c.async_replan()
+    assert c.plans[air]["rooms_planned"] == [] and c.plans[air]["el_kwh"] == 0 and not any(c.air_heats(s, n) for n in ("Loft", "Reposen", "Kvist"))
+
+    # Et valgt ventilationsrum: det lærte krav til luften ved enheden i stedet for »gulv + 1 °C«. Loft taber 0,02 pr. time pr.
+    # °C mod ude (2 °C) og får 0,03 gennem døren + 0,01 pr. hastighedstrin fra luften ved enheden: ved hastighed 4 om dagen
+    # skal luften være 19,5 + 0,35 ÷ 0,07 = 24,5 °C, ved hastighed 1 om natten 19,5 + 0,35 ÷ 0,04 = 28,3 °C
+    c.settings[f"{air}.{AIR_ROOMS}"] = "Loft + Kvist"
+    ha.states.async_set("number.vent_speed", "4", {"min": 1, "max": 4})
+    s.conf["assist_fan_speed"] = "number.vent_speed"
+    c._air_rooms_meta = lambda src: [{"navn": "Loft", "e": "sensor.rum_2", "gulv": 19.5, "cool": 0.02, "free": 0.0, "nb": [(0.08, "sensor.rum_3")]}]  # noqa: SLF001
+    c.air[air]["vent_fit"] = {"t": time.time(), "rum": {"Loft": {"k": 0.01, "l": -0.05, "se_k": 0.002, "n_til": 40, "n": 80}}}
+    c.settings.update({f"{air}.air_night_start": "22:00:00", f"{air}.air_night_end": "06:00:00", f"{air}.air_vent_day": "4", f"{air}.air_vent_night": "1"})
+    unit = next(r for r in c.rooms_cfg if r["name"] == "Reposen")
+    show = [c._plan_room(r, s, 19.5 if r["name"] == "Loft" else -99.0) for r in c.rooms_cfg if c.room_source(r) is s]  # noqa: SLF001
+    hours = c.air_plan_inputs[air][0]
+    need = c._via_need(s, c.air[air], show, ("Reposen", {"Loft"}), hours)["Loft"]  # noqa: SLF001
+    local_h = [dt_util.as_local(dt_util.utc_from_timestamp(h.ts)).hour for h in hours]
+    want = [8.75 if (x >= 22 or x < 6) else 5.0 for x in local_h]  # natten kræver varmere luft: ventilationen må kun køre på 1
+    assert need["via_cap"] == 23.0 and need["via_jet"] == 0.0 and need["via_lift"] == want and set(want) == {5.0, 8.75}  # stop ikke lært: stigens top
+    # … og det, luften ved enheden højst kan blive: stigens højeste setpunkt (her 21,0 – dybden er ikke lært)
+    c.settings[f"{air}.air_sp_top"] = "21.0"
+    need = c._via_need(s, c.air[air], show, ("Reposen", {"Loft"}), hours)["Loft"]  # noqa: SLF001
+    assert need["via_cap"] == 21.0 and need["via_lift"] == want
+    # er virkningen ikke lært, gælder det faste tal (ingen liste)
+    c.air[air]["vent_fit"] = {"t": time.time(), "rum": {"Loft": {"k": 0.01, "l": -0.05, "se_k": 0.002, "n_til": 3, "n": 9}}}
+    assert "via_lift" not in c._via_need(s, c.air[air], show, ("Reposen", {"Loft"}), hours)["Loft"]  # noqa: SLF001
+    # planen og stigen bruger kravet: rummet ved enheden (21,2 °C) er på sit loft (21,0) – varmepumpen kan ikke gøre mere for
+    # Loft, så det kalder ikke på den, og planen siger hvorfor
+    c.air[air]["vent_fit"] = {"t": time.time(), "rum": {"Loft": {"k": 0.01, "l": -0.05, "se_k": 0.002, "n_til": 40, "n": 80}}}
+    ha.states.async_set("sensor.rum_2", "18.0", {"state_class": "measurement"})
+    await c.async_replan()
+    pl, view = c.plans[air], c.air[air]["view"]
+    assert pl["rooms_planned"] == ["Loft", "Kvist"] and "luften dér kan højst blive 21,0 °C (højeste setpunkt)" in pl["reason"].replace(".", ",")
+    assert view["ved_enheden"] == {"Loft": {"rum": "Reposen", "margen": 0.2, "kræver": 21.0}}
+    # køligere ved enheden (20,4 °C): nu mangler luften dér 0,6 °C til det, Loft kræver – stigen går efter rummet ved enheden
+    ha.states.async_set("sensor.rum_3", "20.4", {"state_class": "measurement"})
+    await c.async_replan()
+    view = c.air[air]["view"]
+    assert view["ved_enheden"] == {"Loft": {"rum": "Reposen", "margen": -0.6, "kræver": 21.0}} and c.plans[air]["el_kwh"] > 0
+    assert unit["in_plan"]
 
 
 async def test_air_start_with_all_rooms_below_the_floor_goes_straight_to_the_top_fan(ha: HomeAssistant) -> None:
@@ -5092,7 +5273,7 @@ async def test_air_ladder_by_data_with_ventilation_rooms(ha: HomeAssistant) -> N
     v = a["view"]
     assert v["efter_data"] is None and v["venter_på_data"] is None and len(v["trin_liste"]) == 12
     assert "Reposen er 0,3 °C for kold til at forsyne Loft (gulv + 1 °C)" in v["grund"] and "et trin op" in v["grund"]
-    assert v["margen"] == {"Loft": -0.5} and v["ved_enheden"] == {"Loft": {"rum": "Reposen", "margen": -0.3}}
+    assert v["margen"] == {"Loft": -0.5} and v["ved_enheden"] == {"Loft": {"rum": "Reposen", "margen": -0.3, "kræver": 20.5}}
     # et rum, varmepumpen selv når, mangler også varme: stigen efter data – rummet ved enheden vejer med (trinnets virkning)
     a.update(rung="High +-0.5", changed=t + 1900, on=True)
     d = c._air_step(s, "climate.ll", p, [vent, unit, direct], True, False, t + 3800)  # noqa: SLF001
