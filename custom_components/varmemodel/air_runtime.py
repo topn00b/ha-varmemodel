@@ -556,8 +556,9 @@ class AirControl:
             names = self._air_room_names(s)[:AIR_ROOMS_MAX]
             if v == AIR_ROOMS_NONE or not names:
                 return AIR_ROOMS_NONE
-            picked = {x.strip() for x in str(v).split(" + ")} if v is not None else set(names)
-            return " + ".join([n for n in names if n in picked] or names)
+            base = [n for n in names if n in self._air_room_default(s)] or names
+            picked = {x.strip() for x in str(v).split(" + ")} if v is not None else set(base)
+            return " + ".join([n for n in names if n in picked] or base)
         if key == AIR_SP_LOW:
             # brugerens valg – men aldrig under rummenes højeste gulv (hæves gulvene, følger det laveste setpunkt med)
             low = [x for x in (_num(v), self._air_floor_base(s)) if x is not None]
@@ -598,7 +599,13 @@ class AirControl:
         return UNCHANGED
 
     def _air_room_names(self, s: SourceState) -> list[str]:
-        """Kildens rum, der tæller med i planen (opsætningen), i opsætningens rækkefølge."""
+        """De rum, kilden kan varme for (»Varmer for«), i opsætningens rækkefølge: dem, der tæller med i planen, og (0.78.2)
+        dem, der har et gulv uden at tælle med – fx rummet ved enheden, der skal være varmt nok til at forsyne de andre."""
+        return [r["name"] or r["key"] for r in self.rooms_cfg
+                if self.room_source(r) is s and (r["in_plan"] or self.room_floor(r, vacation=False) is not None)]
+
+    def _air_room_default(self, s: SourceState) -> list[str]:
+        """Standarden for »Varmer for«: de rum, der tæller med i planen i opsætningen – som før valget fandtes."""
         return [r["name"] or r["key"] for r in self.rooms_cfg if self.room_source(r) is s and r["in_plan"]]
 
     def air_heats(self, s: SourceState, name: str) -> bool:
@@ -606,7 +613,7 @@ class AirControl:
         ventilationen betjener det stadig efter sit eget valg – men det kalder ikke på varmepumpen."""
         names = self._air_room_names(s)
         if name not in names[:AIR_ROOMS_MAX]:
-            return name in names
+            return name in self._air_room_default(s)
         opt = self.air_setting(s, AIR_ROOMS)
         return opt != AIR_ROOMS_NONE and name in str(opt).split(" + ")
 
@@ -623,7 +630,7 @@ class AirControl:
         lo, hi, stp = float(a.get("min_temp") or 16), float(a.get("max_temp") or 30), float(a.get("target_temp_step") or 0.5)
         floors = []
         for r in self.rooms_cfg:
-            if self.room_source(r) is s and r["in_plan"]:
+            if self.room_source(r) is s and (r["in_plan"] or self.air_heats(s, r["name"] or r["key"])):
                 t = self.room_floor(r)
                 if t is not None:
                     floors.append(t)
@@ -1966,7 +1973,7 @@ class AirControl:
                 continue
             t_min = self.room_floor(r)
             # (0.78.0) kun de rum, kilden skal varme for (»Varmer for«), har et gulv i planen – de øvrige vises og læres
-            heats = r["in_plan"] and t_min is not None and self.air_heats(s, r["name"] or r["key"])
+            heats = t_min is not None and self.air_heats(s, r["name"] or r["key"])
             pr = self._plan_room(r, s, t_min if heats else -99.0)
             if pr is None:
                 skipped.append(r["name"] or r["key"])

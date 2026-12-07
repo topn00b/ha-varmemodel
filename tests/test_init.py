@@ -4707,6 +4707,24 @@ async def test_ventilation_rooms_are_measured_at_the_unit(ha: HomeAssistant) -> 
     assert c.plans[air]["el_kwh"] > with_rule + 1.0 and "ventilationens opgave" not in c.plans[air]["reason"]
 
 
+async def test_a_room_outside_the_plan_can_be_chosen_to_heat_for(ha: HomeAssistant) -> None:
+    """0.78.2 (brugeren 7/12-2026: rummet ved enheden manglede i listen – det »skal jo stadig kunne have en høj nok temperatur
+    til at kunne varme« de andre): et rum med gulv, der ikke tæller med i planen, kan vælges til – men er ikke med som standard."""
+    from custom_components.varmemodel.const import AIR_ROOMS
+
+    c, s, air = await _air_ref_entry(ha, unit={"in_plan": False, "minimum": 20.0, "maximum": 23.0}, more=(("Kvist", "sensor.rum_4"),))
+    for eid, now_ in (("sensor.rum_2", 0.05), ("sensor.rum_3", 1.0), ("sensor.rum_4", 0.6)):
+        c.rooms[eid] = {"value": 0.2, "extra": {"sources": {"Luft-luft": {"now": now_, "delayed": 0.0}}, "accuracy_6h_k": 0.3}}
+    assert "Loft + Reposen + Kvist" in c.air_options(s, AIR_ROOMS) and c.air_setting(s, AIR_ROOMS) == "Loft + Kvist"
+    assert not c.air_heats(s, "Reposen")
+    await c.async_replan()
+    assert c.plans[air]["rooms_planned"] == ["Loft", "Kvist"]
+    c.settings[f"{air}.{AIR_ROOMS}"] = "Reposen + Kvist"
+    await c.async_replan()
+    assert c.air_heats(s, "Reposen") and c.plans[air]["rooms_planned"] == ["Reposen", "Kvist"]
+    assert c.air[air]["view"]["varmer_for"] == ["Kvist", "Reposen"]
+
+
 async def test_air_heats_for_the_chosen_rooms(ha: HomeAssistant) -> None:
     """0.78.0 (brugeren 7/12-2026: »en multiple choice dropdown hvor jeg vælger de rum [varmepumpen] skal varme nødvendigt op
     med de tilgængelige midler … jeg vil gerne kunne vælge til og fra«): »Varmer for« er alle kombinationer af kildens rum –
