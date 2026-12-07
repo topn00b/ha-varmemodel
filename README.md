@@ -196,6 +196,8 @@ Attributten `flow_search` viser `værn` (opstart/stopværn og målet), `startlø
 
 **Varmemodel mod jævn drift (0.30.0):** hvad havde den samme varme kostet, hvis varmepumpen bare havde kørt jævnt? For hvert afsluttet døgn med priser i planloggen gemmes én række: Varmemodels faktiske drift (målt el × timens pris), varmen lagt jævnt over døgnet, og jævnt med varmepumpen slukket kl. 17–21. De to jævne regnes med husets egen COP-model ved timens udetemperatur og det fremløb, effekten kræver – dog mindst varmepumpens laveste effekt (under den kører den i ryk) – og med rimens faktor. Kun rumvarme i timer uden varmt vand, ens for alle tre, og kun døgn med mindst 18 sådanne timer. Som kontrol står også, hvad samme model giver for Varmemodels egne timer. Attributten `sammenligning` på *Planens pris* har i går, de seneste 7 og 30 døgn og døgnene enkeltvis (62 døgn gemmes); anlæg-kortet viser det i boksen *Varmemodel mod jævn drift*. Jævn drift holder rummene varmere om dagen – oversigten sammenligner kun prisen for den samme varme. **0.71.0:** de to jævne regnes med planens egen formel (gulvet som lager) og justeres døgn for døgn, så samme model rammer den målte el på Varmemodels egne timer – se 0.71.0 herunder.
 
+**0.78.5:** prisstrimlen viser nuancer: inden for hver farve er den billigste time lysest og den dyreste mørkest (spændet står i fold-ud-teksten).
+
 **0.78.4:** ventilationens tilstand, luften ved enheden og luften ved ventilatoren står som egne rækker øverst i afsnittet.
 
 **0.78.3:** ventilationens rum vises som en tabel i kortet – en række pr. rum: temperatur og gulv, døren, hvilken hastighed der holder gulvet, hvad rummet kræver af luften ved enheden, og følerens spring ved start.

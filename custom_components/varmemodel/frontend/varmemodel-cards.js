@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.78.4';
+  const VERSION = '0.78.5';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -1408,6 +1408,16 @@
       // tilsammen), så en billig morgendag gjorde aftenens grønne timer gule. Uden husets zone: den gamle regel
       const ZN = zoneHours(h, this._c.zone || vm.e('price_zone'));
       const ZC = { g: [GR, 'grøn'], y: [YE, 'gul'], r: [RE, 'rød'] };
+      // Nuancer (0.78.5, brugeren 7/12-2026: »så jeg kan se hvor de er billigst og dyrest«): inden for hver farve er den
+      // billigste time lysest og den dyreste mørkest – regnet over de timer, strimlen viser
+      const grp = (k) => (P[k].blocked ? 'r' : ZN[k] || (P[k].price <= q1 ? 'g' : P[k].price <= q2 ? 'y' : 'r'));
+      const span = {};
+      for (const k of keys) { const x = P[k].price; if (x == null) continue; const g = grp(k); const s0 = span[g] || (span[g] = [x, x]); s0[0] = Math.min(s0[0], x); s0[1] = Math.max(s0[1], x); }
+      const shade = (c, g, x) => {
+        const s0 = span[g]; if (!s0 || x == null || s0[1] - s0[0] < 0.01) return c;
+        const f = (x - s0[0]) / (s0[1] - s0[0]);  // 0 = billigst i farven, 1 = dyrest
+        return f < 0.5 ? `color-mix(in srgb, ${c}, #fff ${Math.round((0.5 - f) * 80)}%)` : `color-mix(in srgb, ${c}, #000 ${Math.round((f - 0.5) * 70)}%)`;
+      };
       // Vandbårne kilder i kW varme; luft-luft-kilder i kW el (deres varme måles ikke)
       const HM = [...hyd, ...air].map((s) => {
         const a = at(h, s.plan); const m = {}; const isAir = s.kind !== 'hydronic';
@@ -1426,7 +1436,7 @@
         const lbl = dd === 0 ? 'I dag' : dd === 1 ? 'I morgen' : day.toLocaleDateString('da-DK', { weekday: 'long' });
         rows += `<div class="zl"><span>${lbl} · pris</span><div class="zr">${cells(day, (k, i, cl) => {
           const p = P[k]; const z = ZC[ZN[k]];
-          const col = !p ? 'var(--divider-color)' : p.blocked ? RE : z ? z[0] : p.price <= q1 ? GR : p.price <= q2 ? YE : OR;
+          const col = !p ? 'var(--divider-color)' : shade(p.blocked ? RE : z ? z[0] : p.price <= q1 ? GR : p.price <= q2 ? YE : OR, grp(k), p.price);
           return `<i class="${cl}" style="background:${col}" title="${hh(i)}:00 · ${p ? fmt(p.price, 2) + ' kr/kWh el' + (z ? ` · ${z[1]}` : '') + (p.blocked ? ' · blokeret' : '') : 'ingen pris'}"></i>`;
         })}</div></div>`;
         for (const x of HM) {
@@ -1446,7 +1456,8 @@
         + (hyd[0] ? `Behov ${fmt(pa.demand_kwh, 0)} kWh varme · plan ${fmt(pa.heat_kwh, 0)} kWh varme · ${fmt(pa.el_kwh, 0)} kWh el` : `Plan ${fmt(pa.el_kwh, 0)} kWh el`) + ` · ca. ${fmt(pa.cost_kr, 0)} kr over ${pa.horizon_h ?? '–'} timer<br>`
         + `Rum må svinge ${fmt(pa.comfort_offset)} °C over gulvet (forvarmes højst så meget før rød) · ${allowTxt(pa)}${pa.max_pause != null ? ` · maks. pause ${pa.max_pause} timer` : ''}<br>`
         + (() => { if (!hyd[0]) return ''; const ca = at(h, hyd[0].e('command')); return ca.reason !== undefined ? `Anbefalet styring: ${esc(ca.reason)} · i dag ${ca.written_today ?? ca.writes_today ?? 0} skrivninger til varmepumpen og ${ca.switches_today ?? 0} tænd/sluk (højst 8)<br>` : ''; })()
-        + `Frisk plan i dag: ${fmt(pa.fresh_pct_today, 0)} % af kvartererne<br><span class="mut">${esc(pc.how)}</span></div></details>`;
+        + `Frisk plan i dag: ${fmt(pa.fresh_pct_today, 0)} % af kvartererne<br>`
+        + `Nuancer: inden for hver farve er den billigste time lysest og den dyreste mørkest${['g', 'y', 'r'].filter((g) => span[g]).map((g) => ` · ${ZC[g][1]} ${fmt(span[g][0], 2)}–${fmt(span[g][1], 2)} kr`).join('')}<br><span class="mut">${esc(pc.how)}</span></div></details>`;
     }
     alerts(h, vm, D) {
       const w = []; const now = Date.now();
