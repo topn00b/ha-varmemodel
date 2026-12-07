@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.78.2';
+  const VERSION = '0.78.3';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -1935,38 +1935,42 @@
           if (!vv || !vv.rum) return vv && vv.note ? esc(vv.note) : 'Virkningen læres af de kommende døgns drift';
           const hold = (vs && vs.holder_gulvet_ved) || {};
           const no = (vs && vs['hjælper_ikke']) || {};
-          const rows = Object.keys(vv.rum).map((n) => {
-            const f = vv.rum[n];
-            // 0.77.0: »ingen« er et måleresultat (ventilationen varmer ikke rummet), ikke manglende viden – og et rum, hvor
-            // føleren springer ned ved start, kalder heller ikke på den
-            if (no[n]) return `${esc(n)}: ${esc(no[n])}`;
-            const state = f.tilstand || (f.sikker ? 'sikker' : 'læres');
-            if (state === 'ingen') return `${esc(n)}: målt: ingen virkning`;
-            if (state === 'læres') return `${esc(n)} læres endnu (${fmt(f['målinger_til'], 0)} målinger med ventilation)`;
-            const x = hold[n];
-            if (x === undefined) return `${esc(n)} lært`;
-            if (x === null) return `${esc(n)}: luften ved enheden er ikke varmere end gulvet`;
-            const need = Math.max(1, Math.ceil(x - 1e-9));
-            return vmax && need > vmax ? `${esc(n)} kræver varmere luft (mere end hastighed ${fmt(vmax, 0)})` : `${esc(n)} hastighed ${need}`;
-          });
           const sd = vv.siden ? new Date(vv.siden) : null;
           const since = sd && !Number.isNaN(sd.getTime()) ? ` siden ${sd.getDate()}/${sd.getMonth() + 1}` : '';
-          // Døren, som modellen har udledt den af de seneste timer, og springet i føleren, når ventilationen starter (0.77.0)
-          const doors = Object.keys(vv.rum).filter((n) => vv.rum[n]['dør']).map((n) => `<span title="Koblingen til luften ved enheden uden ventilation de seneste timer: ${fmt(vv.rum[n].kobling_nu, 3)} pr. time pr. °C – rummodellens normale er ${fmt(vv.rum[n].kobling_normal, 3)}. Under det halve: lukket.">${esc(n)} ${esc(vv.rum[n]['dør'])}</span>`);
-          const jumps = Object.keys(vv.rum).filter((n) => num(vv.rum[n].spring) !== null && Math.abs(vv.rum[n].spring) >= 0.3)
-            .map((n) => `${num(vv.rum[n]['spring_tænd']) !== null ? `<span title="Selve starten ${sgn(vv.rum[n]['spring_tænd'], 1)} °C, og ${sgn(vv.rum[n].spring_pr_trin, 2)} °C for hvert hastighedstrin">` : '<span>'}${esc(n)} ${sgn(vv.rum[n].spring, 1)} °C${vv.rum[n].spring_sikker ? '' : ` (${fmt(vv.rum[n].spring_antal, 0)} gang${vv.rum[n].spring_antal === 1 ? '' : 'e'} – læres)`}</span>`);
           // Den luft ved enheden, der holder hvert rum på dets gulv ved den højeste tilladte hastighed (0.77.1) – kun når den
           // skal være varmere, end den er nu
           const airNeed = (vs && vs['kræver_luft']) || {};
           const airNow = vs ? num(vs.luft_nu) : null;
           const part = (x, label) => (x === undefined ? '' : x === null ? `kan ikke holdes ${label}` : `${fmt(x, 1)} °C ${label}`);
-          const airRows = airNow === null ? [] : Object.keys(airNeed)
-            .filter((n) => ['dag', 'nat'].some((k) => airNeed[n][k] === null || num(airNeed[n][k]) > airNow + 0.05))
-            .map((n) => `${esc(n)} ${[part(airNeed[n].dag, 'dag'), part(airNeed[n].nat, 'nat')].filter(Boolean).join(' · ')}`);
-          return `Holder gulvet med luften nu (målt${since}): ${rows.join(' · ')}`
-            + (airRows.length ? `<br><span title="Den temperatur ved enheden, der holder rummet på dets gulv ved den højeste tilladte hastighed (dag ${esc(vs.maks_dag)}, nat ${esc(vs.maks_nat)}), med vejret som nu. Det højeste setpunkt og de to grænser kan vælges efter det.">Kræver ved enheden (nu ${fmt(airNow, 1)} °C): ${airRows.join(' · ')}</span>` : '')
-            + (doors.length ? `<br>Dør (udledt af målingerne): ${doors.join(' · ')}` : '')
-            + (jumps.length ? `<br><span title="Det, rummets føler flytter sig i den første time efter, at ventilationen starter (og det modsatte, når den stopper) – luften i rummet røres rundt. Måles for sig ved start, stop og store hastighedsskift – i to dele: selve starten og hvert hastighedstrin – og tæller ikke som udluftning. Tallet gælder den højeste hastighed om dagen.">Føleren ved start: ${jumps.join(' · ')}</span>` : '');
+          // (0.78.3, brugeren 7/12-2026: »præsentation af data er vigtigt«) én række pr. rum i stedet for løbende tekst
+          const nowR = (vs && vs.rum_nu) || {};
+          const names = Object.keys(vv.rum);
+          const cell = (n) => {
+            const f = vv.rum[n]; const rn = nowR[n];
+            const state = f.tilstand || (f.sikker ? 'sikker' : 'læres');
+            const x = hold[n];
+            const fan = no[n] ? `<span title="${esc(no[n])}">hjælper ikke</span>`
+              : state === 'ingen' ? 'ingen virkning målt'
+                : state === 'læres' ? `<span title="${fmt(f['målinger_til'], 0)} målinger med ventilation">læres endnu</span>`
+                  : x === undefined ? 'lært'
+                    : x === null ? 'luften er for kold'
+                      : vmax && Math.ceil(x - 1e-9) > vmax ? 'kræver varmere luft' : `hastighed ${Math.max(1, Math.ceil(x - 1e-9))}`;
+            const an = airNeed[n];
+            const air = an ? [part(an.dag, 'dag'), part(an.nat, 'nat')].filter(Boolean).join(' · ') : '–';
+            const jump = num(f.spring) === null ? '–'
+              : `<span title="${num(f['spring_tænd']) !== null ? `Selve starten ${sgn(f['spring_tænd'], 1)} °C, og ${sgn(f.spring_pr_trin, 2)} °C for hvert hastighedstrin. ` : ''}Målt ${fmt(f.spring_antal, 0)} gang${f.spring_antal === 1 ? '' : 'e'}.">${sgn(f.spring, 1)} °C${f.spring_sikker ? '' : ' (læres)'}</span>`;
+            const under = rn && num(rn.t) !== null && num(rn.gulv) !== null && rn.t < rn.gulv - 0.05;
+            return `<tr><td><b>${esc(n)}</b></td>`
+              + `<td class="n">${rn && num(rn.t) !== null ? `${under ? '<b>' : ''}${fmt(rn.t, 1)} °C${under ? '</b>' : ''} <span class="mut sm">gulv ${fmt(rn.gulv, 1)}</span>` : '–'}</td>`
+              + `<td><span title="Koblingen til luften ved enheden uden ventilation de seneste timer: ${fmt(f.kobling_nu, 3)} pr. time pr. °C – rummodellens normale er ${fmt(f.kobling_normal, 3)}. Under det halve: lukket.">${f['dør'] ? `<b>${esc(f['dør'])}</b>` : '–'}</span></td>`
+              + `<td>${fan}</td><td>${air}</td><td class="n">${jump}</td></tr>`;
+          };
+          return `<div class="wrap"><table><tr><th>rum</th><th class="n">nu</th>`
+            + `<th title="Udledt af målingerne de seneste 6 timer – opdateres hver time">dør</th>`
+            + `<th title="Den hastighed, der holder rummet på dets gulv med luften ved enheden, som den er nu (målt${since})">holder gulvet ved</th>`
+            + `<th title="Den temperatur ved enheden, der holder rummet på dets gulv ved den højeste tilladte hastighed (dag ${esc(vs ? vs.maks_dag : '')}, nat ${esc(vs ? vs.maks_nat : '')}), med vejret som nu">kræver ved enheden${airNow !== null ? ` (nu ${fmt(airNow, 1)} °C)` : ''}</th>`
+            + `<th class="n" title="Det, rummets føler flytter sig i den første time efter, at ventilationen starter (og det modsatte, når den stopper) – luften i rummet røres rundt. Tallet gælder den højeste hastighed om dagen.">føler ved start</th></tr>`
+            + `${names.map(cell).join('')}</table></div>`;
         })();
         L += `<div class="b"><div class="pvh">Ventilation<span class="mut sm"> · fordeler varmen</span></div>${vNow}`
           + sel('air_vent_control', 'Varmemodel styrer ventilationen')
@@ -1985,7 +1989,7 @@
               })()
             : `<div class="sr"><span>Tilstand</span><span>${ctl(va.ventilation_entitet)}</span></div>`
               + (va.ventilation_hastighed_entitet ? `<div class="sr"><span>Hastighed</span><span>${ctl(va.ventilation_hastighed_entitet)}</span></div>` : ''))
-          + `<div class="sm mut" style="margin-top:4px">${vFit}</div>`
+          + `<div style="margin-top:6px">${vFit}</div>`
           + (c.assist_automation && !vctl ? `<div class="sm mut">Styres af <span class="v" data-e="${esc(c.assist_automation)}">${esc(at(h, c.assist_automation).friendly_name || c.assist_automation)}</span> (${(st(h, c.assist_automation) || {}).state === 'on' ? 'on' : 'off'})</div>` : '') + '</div>';
       }
       // kWh el over tid: sidste 24 timer (farvet efter pris) og planen de næste 12 timer, dagene under

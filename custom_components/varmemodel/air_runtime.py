@@ -235,7 +235,9 @@ class AirControl:
         vs = a.setdefault("vent", {})
         res: dict[str, Any] = {"styrer": bool(self.air_setting(s, AIR_VENT_SWITCH)), "rum": names, "nat": night, "maks": maks,
                                "maks_dag": self.air_setting(s, AIR_VENT_DAY), "maks_nat": self.air_setting(s, AIR_VENT_NIGHT), "kører": running,
-                               "rød": red, "valg": self.air_setting(s, AIR_VENT_SPEED)}
+                               "rød": red, "valg": self.air_setting(s, AIR_VENT_SPEED),
+                               # (0.78.3) rummene, som de står nu, til kortets tabel
+                               "rum_nu": {r.name: {"t": round(r.t_now, 1), "gulv": r.t_min} for r in rooms}}
         if not rooms or g is None:
             res.update(til=False, grund="ingen rum eller føler ved enheden")
             return res
