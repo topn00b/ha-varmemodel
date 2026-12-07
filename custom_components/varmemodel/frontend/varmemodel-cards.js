@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.78.3';
+  const VERSION = '0.78.4';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -1925,9 +1925,12 @@
         const vMode = vst && !['on', 'off'].includes(String(vst).toLowerCase()) && !vOff ? ` (${esc(String(vst).toLowerCase())})` : '';
         const vdev = ve && h.entities && h.entities[ve] ? h.entities[ve].device_id : null;
         const vtE = vdev ? Object.keys(h.entities).find((x) => x.startsWith('sensor.') && h.entities[x].device_id === vdev && at(h, x).device_class === 'temperature') : null;
-        const vNow = ve ? `<div class="sm" style="margin:2px 0 6px"><b>Nu:</b> <span class="v${vOff ? '' : ' green'}" data-e="${esc(ve)}">${vOff ? 'off' : 'on'}${vMode}</span>`
-          + `${vsp !== null && !vOff ? ` · <span class="v" data-e="${esc(vse)}">hastighed ${fmt(vsp, 0)}${vmax ? ` af ${fmt(vmax, 0)}` : ''}</span>` : ''}`
-          + `${vtE ? ` · ${M(h, vtE, 1, '°C')} ved ventilatoren` : ''}</div>` : '';
+        // (0.78.4, brugeren 7/12-2026: lige så tydeligt som rummenes tabel) tilstand og temperaturer som rækker, ikke småtekst
+        const vAir = va.ventilation_styring ? num(va.ventilation_styring.luft_nu) : null;
+        const vNow = ve ? `<div class="sr"><span>Nu</span><span><b class="v${vOff ? '' : ' green'}" data-e="${esc(ve)}">${vOff ? 'off' : 'on'}${vMode}</b>`
+          + `${vsp !== null && !vOff ? ` · <span class="v" data-e="${esc(vse)}">hastighed ${fmt(vsp, 0)}${vmax ? ` af ${fmt(vmax, 0)}` : ''}</span>` : ''}</span></div>`
+          + (vAir !== null ? `<div class="sr"><span title="Føleren ved enheden – den luft, ventilationen henter">Luft ved enheden</span><span><b>${fmt(vAir, 1)} °C</b></span></div>` : '')
+          + (vtE ? `<div class="sr"><span title="Ventilatorens egen føler (grov – kun til visning)">Luft ved ventilatoren</span><span><b>${M(h, vtE, 1, '°C')}</b></span></div>` : '') : '';
         // Den lærte virkning (0.74.0): hvilken hastighed, der holder hvert rum på dets gulv med luften ved enheden, som den er nu
         // – det tal, »Maks. hastighed« for dag og nat kan vælges efter – eller hvor langt læringen er
         const vv = va.ventilation_virkning;
