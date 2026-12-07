@@ -354,7 +354,7 @@ AIR_VENT_SELECTS = (AIR_VENT_ROOMS, AIR_VENT_SPEED, AIR_VENT_DAY, AIR_VENT_NIGHT
 # Ventilationens virkning (0.74.0) læres af husets egne kvarterer: hvor meget mere et rum følger luften ved enheden for hvert
 # hastighedstrin. Kun historik efter den seneste ændring af ventilationen i tiltags-kalenderen (``VENT_WORDS``)
 AIR_VENT_FIT_DAYS = 10  # … højst så mange døgn tilbage
-AIR_VENT_FIT_EVERY = 3 * 3600  # … og regnet om så tit (sekunder)
+AIR_VENT_FIT_EVERY = 3600  # … og regnet om så tit (sekunder; hver time fra 0.77.0, så en dør, der åbnes eller lukkes, ses samme aften)
 AIR_VENT_FIT_MIN_N = 16  # så mange målinger med ventilationen kørende, før tallet bruges
 AIR_VENT_FIT_WINDOW = 780  # sekunder: en måling er mindst så lang en periode med uændret hastighed – kortere end styringens
 # kvarter, så et skift i hvert kvarter stadig giver en måling pr. kvarter
@@ -363,6 +363,17 @@ AIR_VENT_FIT_SETTLE = 60  # sekunder efter et skift, før en måling begynder (v
 AIR_VENT_FIT_SE = 2.0  # … og virkningen pr. hastighedstrin skal være mindst så mange standardfejl over nul
 AIR_VENT_RECOVER_H = 1.0  # et rum under sit gulv skal være oppe igen på så mange timer (samme horisont som stigens »om en time«)
 AIR_VENT_SPEED_HYST = 0.5  # hastigheden sættes først ned, når behovet er et halvt trin under det næste trin ned (ellers skifter den frem og tilbage)
+# Døren (0.77.0): koblingen til luften ved enheden uden ventilation, som den har været de seneste timer – et rum med åben dør
+# følger gangen, et med lukket dør gør næsten ikke. Vinduet er et valg mellem hurtigt og sikkert: på kortere tid drukner
+# koblingen i følerens trin (0,1 °C). De seneste timers tal bruges kun, når det sikkert afviger fra hele periodens
+AIR_VENT_NOW_S = 6 * 3600
+AIR_VENT_NOW_MIN_N = 5  # … mindst så mange målinger i vinduet
+AIR_VENT_NOW_MIN_DD = 0.5  # … og så meget forskel × tid i alt (sum af kvadrater, (°C·t)²): uden forskel kan koblingen ikke ses
+# Springet (0.77.0): når ventilationen starter eller stopper, kan rummets føler flytte sig med det samme – luften i rummet
+# røres rundt (kold luft ved gulvet når føleren), eller den falder til ro igen. Den første time efter hvert start/stop måles
+# for sig og hører ikke med til den jævne virkning pr. hastighedstrin
+AIR_VENT_SPRING_S = 3600
+AIR_VENT_SPRING_MIN = 3  # springet bruges, når det er målt ved mindst så mange start/stop
 VENT_WORDS = ("ventilation", "ventilator")  # en begivenhed i tiltags-kalenderen med et af ordene: ventilationen er ændret
 AIR_VENT_HOLD = 300  # sekunder: ventilationen skifter højst så tit (ellers kører den til/fra, når et rum ligger på gulvet)
 AIR_REF = "air_ref"  # føleren ved enheden, som stigens temperaturer måles fra: enhedens egen eller et af kildens rum

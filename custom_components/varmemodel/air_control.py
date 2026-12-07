@@ -487,6 +487,54 @@ def vent_fit_ok(fit: dict[str, float] | None, min_n: int, min_se: float) -> bool
     return bool(fit and fit.get("n_til", 0) >= min_n and fit.get("k", 0.0) > 0 and fit["k"] >= min_se * fit.get("se_k", 1e9))
 
 
+def vent_state(fit: dict[str, Any] | None, min_n: int, min_se: float) -> str:
+    """Hvor langt er læringen for et rum (0.77.0)? »læres«: for få målinger med ventilationen kørende – virkningen kendes
+    ikke. »sikker«: virkningen pr. hastighedstrin er sikkert over nul. »usikker«: nok målinger, virkningen er over nul, men
+    ikke sikkert – så bruges tallet, som det er. »ingen«: nok målinger, og ventilationen har ikke varmet rummet (virkningen
+    er nul eller under) – det er også et måleresultat, ikke manglende viden."""
+    if not fit or fit.get("n_til", 0) < min_n:
+        return "læres"
+    if vent_fit_ok(fit, min_n, min_se):
+        return "sikker"
+    return "usikker" if fit.get("k", 0.0) > 0 else "ingen"
+
+
+def vent_now(samples: list[tuple[float, float, float]], k: float, min_n: int, min_dd: float) -> tuple[float, float, int] | None:
+    """Døren, som den står nu (0.77.0): rettelsen til rummodellens nabo-led (``l`` i ``vent_fit``) for de seneste målinger
+    alene, med virkningen pr. hastighedstrin (``k``) holdt fast på det, alle målingerne har lært. Giver (l, standardfejl,
+    antal) – None, når vinduet har for få målinger eller for lidt forskel til, at koblingen kan ses."""
+    rows = [(float(d), float(y) - k * float(v) * float(d)) for v, d, y in samples]
+    sdd = sum(d * d for d, _ in rows)
+    if len(rows) < max(min_n, 2) or sdd < min_dd:
+        return None
+    lam = sum(d * y for d, y in rows) / sdd
+    var = sum((y - lam * d) ** 2 for d, y in rows) / (len(rows) - 1)
+    return lam, (var / sdd) ** 0.5, len(rows)
+
+
+VENT_SPRING_STEP = 0.1  # °C: følerens trin – spredningen på et målt spring regnes aldrig mindre end det
+
+
+def vent_spring(values: list[float], min_n: int) -> dict[str, Any] | None:
+    """Springet i rummets føler, når ventilationen starter (0.77.0): medianen af det, føleren flyttede sig i den første time
+    efter hvert start (og det modsatte af, hvad den gjorde efter hvert stop), ud over den jævne virkning. Negativt: føleren
+    falder, når ventilationen går i gang – den rører luften rundt, og kold luft ved gulvet eller vinduet når føleren.
+    »spring_sikker«: målt ved mindst ``min_n`` start/stop og mindst 2 standardfejl fra nul. None uden målinger."""
+    if not values:
+        return None
+    md = median(values)
+    spread = max(1.4826 * median([abs(x - md) for x in values]), VENT_SPRING_STEP)
+    return {"spring": round(md, 2), "spring_n": len(values),
+            "spring_sikker": len(values) >= min_n and abs(md) >= 2 * spread / len(values) ** 0.5}
+
+
+def vent_helps(k: float, top: float, diff: float, spring: float, hours: float) -> bool:
+    """Gavner ventilationen rummet inden for ``hours`` timer (0.77.0)? Det, den højeste tilladte hastighed giver (``k`` pr.
+    trin × forskellen til luften ved enheden × tiden), skal være mere end det, føleren springer ned ved start – ellers står
+    rummet koldere med ventilationen end uden. Spørgsmålet er det samme, mens den kører: stopper den, kommer springet tilbage."""
+    return spring + max(k, 0.0) * top * max(diff, 0.0) * hours > 0
+
+
 def vent_speed_need(loss: float, rise: float, diff: float, k0: float, k: float) -> float | None:
     """Den hastighed, ventilationen skal køre med: rummet taber ``loss`` °C/t af sig selv (uden luften ved enheden) og skal stige
     ``rise`` °C/t; luften ved enheden er ``diff`` °C varmere end rummet. Koblingen, der skal til, er (loss + rise) / diff pr.

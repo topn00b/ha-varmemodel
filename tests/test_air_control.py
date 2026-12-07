@@ -506,3 +506,37 @@ def test_ventilation_speed_follows_the_need() -> None:
     assert vent_speed_pick(3.6, 5, 7, 0.5) == 5 and vent_speed_pick(3.4, 5, 7, 0.5) == 4
     assert vent_speed_pick(12.3, 5, 7, 0.5) == 7 and vent_speed_pick(-2.0, 5, 7, 0.5) == 1 and vent_speed_pick(0.2, None, 1, 0.5) == 1
     assert vent_speed_pick(6.2, 9, 4, 0.5) == 4 and vent_speed_pick(2.0, 9, 4, 0.5) == 3  # natten begynder: aldrig over den højeste tilladte
+
+
+def test_ventilation_learning_state_door_and_jump() -> None:
+    """0.77.0 (brugeren 7/12-2026: »modellen må kunne gennemskue om rummene er med åben eller lukket dør … den pustes trods alt
+    ind nede ved gulvet, så det kan jo nemt cirkulere kold luft«). Tre ting læses af målingerne:
+
+    - Tilstanden: »ingen virkning« er et måleresultat (nok målinger, ventilationen varmer ikke rummet) – ikke det samme som,
+      at virkningen endnu læres.
+    - Døren nu: koblingen uden ventilation for de seneste målinger alene, med virkningen pr. hastighedstrin holdt fast.
+    - Springet: det, føleren flytter sig i den første time efter et start (og det modsatte efter et stop) – brugt, når det
+      er målt nok gange; og ventilationen gavner kun rummet, når den giver mere på en time, end føleren springer ned."""
+    from custom_components.varmemodel.air_control import vent_helps, vent_now, vent_spring, vent_state
+
+    ok = {"k": 0.014, "se_k": 0.003, "n_til": 40}
+    assert vent_state(ok, 16, 2.0) == "sikker" and vent_state({**ok, "n_til": 10}, 16, 2.0) == "læres" and vent_state(None, 16, 2.0) == "læres"
+    assert vent_state({**ok, "k": 0.004}, 16, 2.0) == "usikker"  # over nul, men ikke sikkert: tallet bruges, som det er
+    assert vent_state({**ok, "k": -0.002}, 16, 2.0) == "ingen" and vent_state({**ok, "k": 0.0}, 16, 2.0) == "ingen"
+
+    # døren: rummet får 0,20 pr. time pr. °C fra gangen (åben dør), rummodellen regner med 0,08, ventilationen lægger 0,014 pr. trin
+    rows = [(v, d, (0.20 - 0.08 + 0.014 * v) * d) for v in (0, 5) for d in (0.6, 0.9, 1.2, 1.5)]
+    lam, se, n = vent_now(rows, 0.014, 5, 0.5)
+    assert abs(lam - 0.12) < 1e-9 and se < 1e-9 and n == 8
+    assert vent_now(rows[:3], 0.014, 5, 0.5) is None  # for få målinger
+    assert vent_now([(0, 0.05, 0.01)] * 8, 0.014, 5, 0.5) is None  # ingen forskel til luften ved enheden: koblingen kan ikke ses
+
+    # springet: føleren falder ca. 1 °C ved hvert start (og kommer tilbage ved hvert stop – regnet med modsat fortegn)
+    sp = vent_spring([-1.0, -0.9, -1.1, -1.2], 3)
+    assert sp == {"spring": -1.05, "spring_n": 4, "spring_sikker": True}
+    assert vent_spring([-1.0, -0.9], 3)["spring_sikker"] is False  # målt for få gange
+    assert vent_spring([0.1, -0.1, 0.0, 0.05], 3)["spring_sikker"] is False  # intet spring
+    assert vent_spring([], 3) is None
+    # gavner den? 0,014 pr. trin × hastighed 7 × 3 °C varmere luft = 0,29 °C på en time: mere end et spring på 0,2, mindre end et på 1,0
+    assert vent_helps(0.014, 7, 3.0, -0.2, 1.0) and not vent_helps(0.014, 7, 3.0, -1.0, 1.0)
+    assert not vent_helps(0.0, 7, 3.0, -0.2, 1.0) and not vent_helps(0.014, 7, -1.0, -0.2, 1.0)

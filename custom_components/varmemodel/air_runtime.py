@@ -67,8 +67,12 @@ from .air_control import (
     useful_target,
     vent_fit,
     vent_fit_ok,
+    vent_helps,
+    vent_now,
     vent_speed_need,
     vent_speed_pick,
+    vent_spring,
+    vent_state,
     w_count,
     w_key,
     w_own,
@@ -121,6 +125,9 @@ from .const import (
     AIR_VENT_FIT_WINDOW_MAX,
     AIR_VENT_HOLD,
     AIR_VENT_NIGHT,
+    AIR_VENT_NOW_MIN_DD,
+    AIR_VENT_NOW_MIN_N,
+    AIR_VENT_NOW_S,
     AIR_VENT_RECOVER_H,
     AIR_VENT_RED,
     AIR_VENT_ROOMS,
@@ -128,6 +135,8 @@ from .const import (
     AIR_VENT_SPEED_HYST,
     AIR_VENT_SPEED_MAX,
     AIR_VENT_SPEED_NEED,
+    AIR_VENT_SPRING_MIN,
+    AIR_VENT_SPRING_S,
     AIR_VENT_SWITCH,
     CONF_ASSIST,
     CONF_ASSIST_SPEED,
@@ -215,6 +224,19 @@ class AirControl:
         if not rooms or g is None:
             res.update(til=False, grund="ingen rum eller føler ved enheden")
             return res
+        # Kun de rum, ventilationen kan hjælpe, kalder på den (0.77.0): et rum, hvor den målt ikke varmer – eller hvor føleren
+        # springer mere ned ved start, end ventilationen når at give – står ikke varmere af, at den kører
+        rooms, nohelp = self._vent_helped(a, rooms, g, _num(maks))
+        if nohelp:
+            res["hjælper_ikke"] = nohelp
+        if not rooms:
+            why = "ventilationen hjælper ikke " + ", ".join(f"{n} ({w})" for n, w in nohelp.items())
+            if running and now - float(vs.get("t", 0.0)) < AIR_VENT_HOLD and not blocked:
+                res.update(til=True, grund=f"{why} – venter (skifter højst hvert {AIR_VENT_HOLD // 60}. minut)")
+            else:
+                res.update(til=False, grund=why)
+            res.update(self._vent_speed(s, a, [], pre, g, t_out, _num(maks), running, boost))
+            return res
         under = min(r.t_now - r.t_min - pre.get(r.name, 0.0) for r in rooms)
         forvarm = any(pre.get(r.name, 0.0) > 0 for r in rooms)
         coldest = min(r.t_now for r in rooms)
@@ -238,6 +260,46 @@ class AirControl:
             want, why = running, f"{why} – venter (skifter højst hvert {AIR_VENT_HOLD // 60}. minut)"
         res.update(til=want, grund=why, under=round(under, 2), **self._vent_speed(s, a, rooms, pre, g, t_out, _num(maks), running, boost))
         return res
+
+    @staticmethod
+    def _vent_helped(a: dict[str, Any], rooms: list[Any], g: float, top: float | None) -> tuple[list[Any], dict[str, str]]:
+        """De rum, ventilationen kan hjælpe (0.77.0) – og hvorfor ikke de øvrige (til status og kort). Et rum tæller ikke, når
+        der er målinger nok, og ventilationen ikke har varmet det (``vent_state`` = »ingen«), eller når føleren sikkert
+        springer mere ned ved start, end den højeste tilladte hastighed når at give på ``AIR_VENT_RECOVER_H`` (``vent_helps``).
+        Et rum, hvor virkningen endnu læres, tæller med som før."""
+        fits = (a.get("vent_fit") or {}).get("rum") or {}
+        out: list[Any] = []
+        why: dict[str, str] = {}
+        for r in rooms:
+            f = fits.get(r.name)
+            state = vent_state(f, AIR_VENT_FIT_MIN_N, AIR_VENT_FIT_SE)
+            if state == "ingen":
+                why[r.name] = "målt: ingen virkning"
+            elif (f and state != "læres" and top is not None and f.get("spring_sikker") and f.get("spring", 0.0) < 0
+                  and not vent_helps(f["k"], max(1.0, top), g - r.t_now, f["spring"], AIR_VENT_RECOVER_H)):
+                why[r.name] = (f"føleren falder {abs(f['spring']):.1f} °C, når ventilationen starter – mere, end den giver på "
+                               f"{AIR_VENT_RECOVER_H:.0f} time").replace(".", ",")
+            else:
+                out.append(r)
+        return out, why
+
+    def vent_coupling(self, s: SourceState, name: str) -> tuple[str, float, float] | None:
+        """Et ventilationsrums kobling til luften ved enheden, som den er nu (0.77.0) – til rummets forudsigelse: (føleren ved
+        enheden, rettelsen til rummodellens nabo-led – døren, som den har stået de seneste timer – og det, ventilationen
+        lægger til med den hastighed, den kører med nu; begge pr. time pr. °C). None for andre rum, og før noget er lært."""
+        if not s.conf.get(CONF_ASSIST):
+            return None
+        names = {x.strip() for x in str(self.air_setting(s, AIR_VENT_ROOMS) or "").split("+") if x.strip()}
+        f = (((self.air.get(s.sid) or {}).get("vent_fit") or {}).get("rum") or {}).get(name)
+        ref = self._air_ref(s)[2]
+        if name not in names or not f or not ref:
+            return None
+        v = 0.0
+        if self.air_assist(s):
+            sp = s.conf.get(CONF_ASSIST_SPEED)
+            v = (self._state_num(sp) or 0.0) if sp else 1.0
+        fan = max(0.0, float(f["k"])) * v if vent_state(f, AIR_VENT_FIT_MIN_N, AIR_VENT_FIT_SE) in ("sikker", "usikker") else 0.0
+        return ref, float(f.get("l_brug", f["l"])), fan
 
     def _vent_speed(self, s: SourceState, a: dict[str, Any], rooms: list[Any], pre: dict[str, float], g: float, t_out: float | None,
                     top: float | None, running: bool, boost: bool) -> dict[str, Any]:
@@ -266,7 +328,9 @@ class AirControl:
             margin = r.t_now - r.t_min - pre.get(r.name, 0.0)
             drives = margin < (0.5 if pre.get(r.name, 0.0) > 0 else 0.3)
             f, m = fits.get(r.name), meta.get(r.name)
-            if t_out is None or m is None or not vent_fit_ok(f, AIR_VENT_FIT_MIN_N, AIR_VENT_FIT_SE):
+            # »læres«: virkningen kendes ikke – den højeste tilladte, som før. Ellers bruges tallet, som det er målt (0.77.0:
+            # også når det endnu er usikkert)
+            if t_out is None or m is None or f is None or vent_state(f, AIR_VENT_FIT_MIN_N, AIR_VENT_FIT_SE) not in ("sikker", "usikker"):
                 unknown = unknown or drives
                 continue
             diff = g - r.t_now
@@ -276,7 +340,8 @@ class AirControl:
                 """Rummets eget tab (°C/t) ved temperaturen t – uden luften ved enheden."""
                 return m["cool"] * (t - t_out) - m["free"] - sum(k * (x - t) for k, x in nbs)
 
-            k0 = max(0.0, sum(k for k, e in m["nb"] if e == ref_eid) + f["l"])
+            # koblingen uden ventilation: rummodellens nabo-led rettet med døren, som den har stået de seneste timer (0.77.0)
+            k0 = max(0.0, sum(k for k, e in m["nb"] if e == ref_eid) + f.get("l_brug", f["l"]))
             hold = vent_speed_need(loss_at(r.t_now), 0.0, diff, k0, f["k"])
             holds[r.name] = None if hold is None else round(max(hold, 0.0), 1)
             at_floor = vent_speed_need(loss_at(r.t_min), 0.0, g - r.t_min, k0, f["k"])
@@ -1275,6 +1340,10 @@ class AirControl:
         ville hvert skift koste en måling – og et skift i hvert kvarter dem alle. Temperaturerne er tidsvægtede snit over
         målingen (luften ved enheden svinger med varmepumpens drift), rummets ændring er forskellen mellem dens ender.
         Uden udluftning (rummet falder > AIR_EFF_AIRING_DROP på et kvarter) og uden for perioder med »ignorer«.
+
+        0.77.0: den første time efter, at ventilationen er startet eller stoppet, måles for sig (``vent_spring``): dér kan
+        rummets føler springe, fordi luften i rummet røres rundt – det er hverken udluftning eller den jævne virkning. Og
+        døren: de seneste ``AIR_VENT_NOW_S`` sekunders målinger giver koblingen uden ventilation, som den er nu (``vent_now``).
         Giver {t, fra, rum: {navn: fit}, målinger, skift …}."""
         import bisect
 
@@ -1326,8 +1395,12 @@ class AirControl:
                 segs.append((t0, t, v0))
                 t0, v0 = t, v
         segs.append((t0, end, v0))
-        samples: dict[str, list[tuple[float, float, float]]] = {m["navn"]: [] for m in rooms}
-        stat = {"målinger": 0, "skift": len(segs) - 1, "udluftning": 0, "ignoreret": 0, "mangler": 0}
+        # start og stop (slukket ↔ kører): tidspunkt og retning (+1 = start)
+        flips = [(b0, 1.0 if v > 0 else -1.0) for (_p0, _p1, pv), (b0, _b1, v) in zip(segs, segs[1:])
+                 if pv is not None and v is not None and (pv > 0) != (v > 0)]
+        samples: dict[str, list[tuple[float, float, float, float]]] = {m["navn"]: [] for m in rooms}  # (hastighed, forskel × tid, rest, start)
+        jumps: dict[str, dict[float, list[tuple[float, float, float, float]]]] = {m["navn"]: {} for m in rooms}  # … pr. start/stop, med timer
+        stat = {"målinger": 0, "skift": len(segs) - 1, "udluftning": 0, "ignoreret": 0, "mangler": 0, "start_stop": len(flips)}
         for a0, a1, v in segs:
             span = a1 - a0 - AIR_VENT_FIT_SETTLE
             if v is None or span < AIR_VENT_FIT_WINDOW:
@@ -1343,22 +1416,48 @@ class AirControl:
                     stat["ignoreret"] += 1
                     continue
                 g, t_out = mean(ref_eid, t, t1), mean(out_eid, t, t1)
+                flip = next((x for x in reversed(flips) if x[0] <= t), None)
+                jump = flip is not None and t - flip[0] < AIR_VENT_SPRING_S  # den første time efter et start/stop
                 for m in rooms:
                     a_, b_, mid = num(m["e"], t), num(m["e"], t1), mean(m["e"], t, t1)
                     if None in (a_, b_, mid, g, t_out):
                         stat["mangler"] += 1
                         continue
-                    u = t
-                    while u < t1 - 1 and (num(m["e"], u + sub) or 0.0) - (num(m["e"], u) or 0.0) >= -AIR_EFF_AIRING_DROP:
-                        u += sub
-                    if u < t1 - 1:
-                        stat["udluftning"] += 1
-                        continue
+                    if not jump:  # et fald lige efter et start er ventilationens eget værk, ikke udluftning
+                        u = t
+                        while u < t1 - 1 and (num(m["e"], u + sub) or 0.0) - (num(m["e"], u) or 0.0) >= -AIR_EFF_AIRING_DROP:
+                            u += sub
+                        if u < t1 - 1:
+                            stat["udluftning"] += 1
+                            continue
                     nb = [(kk, g if e == ref_eid else x) for kk, e in m["nb"] if (x := mean(e, t, t1)) is not None]
-                    samples[m["navn"]].append((v, (g - mid) * w / 3600.0,
-                                               room_gain(mid, mid + (b_ - a_), w / 3600.0, t_out, m["cool"], m["free"], nb)))
-        return {"t": round(end), "fra": round(start), **stat,
-                "rum": {n: f for n, v in samples.items() if (f := vent_fit(v)) is not None}}
+                    y = room_gain(mid, mid + (b_ - a_), w / 3600.0, t_out, m["cool"], m["free"], nb)
+                    if jump and flip is not None:
+                        jumps[m["navn"]].setdefault(flip[0], []).append((v, (g - mid) * w / 3600.0, y, w / 3600.0))
+                    else:
+                        samples[m["navn"]].append((v, (g - mid) * w / 3600.0, y, t))
+        fits: dict[str, dict[str, Any]] = {}
+        way = dict(flips)
+        for n, rows in samples.items():
+            f = vent_fit([(v, d, y) for v, d, y, _t in rows])
+            if f is None:
+                continue
+            # døren nu: de seneste timers målinger alene
+            nu = vent_now([(v, d, y) for v, d, y, t in rows if t >= end - AIR_VENT_NOW_S], f["k"], AIR_VENT_NOW_MIN_N, AIR_VENT_NOW_MIN_DD)
+            if nu is not None:
+                f.update(l_nu=round(nu[0], 4), se_l_nu=round(nu[1], 4), n_nu=nu[2])
+                # … og den bruges, når de seneste timer sikkert afviger fra hele periodens (mindst 2 standardfejl): døren er
+                # åbnet eller lukket siden. Ellers gælder hele periodens tal – det er målt på flere målinger og er mere præcist
+                if abs(nu[0] - f["l"]) >= 2 * (nu[1] ** 2 + f["se_l"] ** 2) ** 0.5:
+                    f["l_brug"] = f["l_nu"]
+            # springet: det, føleren gjorde i den første time efter hvert start (og det modsatte efter hvert stop), ud over den
+            # jævne virkning – kun start/stop, hvor mindst den halve time er målt
+            sp = vent_spring([way[ft] * sum(y - (f["l"] + f["k"] * v) * d for v, d, y, _h in js) for ft, js in jumps[n].items()
+                              if sum(h for _v, _d, _y, h in js) * 3600.0 >= AIR_VENT_SPRING_S / 2], AIR_VENT_SPRING_MIN)
+            if sp is not None:
+                f.update(sp)
+            fits[n] = f
+        return {"t": round(end), "fra": round(start), **stat, "rum": fits}
 
     def _vent_fit_view(self, s: SourceState, fit: dict[str, Any] | None) -> dict[str, Any] | None:
         """Den lærte virkning til kortet: pr. rum koblingen til luften ved enheden uden ventilation og pr. hastighedstrin (pr. time
@@ -1370,8 +1469,15 @@ class AirControl:
         rooms = {}
         for n, f in (fit.get("rum") or {}).items():
             nb = sum(k for k, e in (meta.get(n) or {}).get("nb", []) if e == ref_eid)
+            now_k = max(0.0, nb + f.get("l_brug", f["l"]))
             rooms[n] = {"pr_trin": f["k"], "usikkerhed": round(2 * f["se_k"], 5), "uden_ventilation": round(max(0.0, nb + f["l"]), 4),
-                        "målinger": f["n"], "målinger_til": f["n_til"], "sikker": vent_fit_ok(f, AIR_VENT_FIT_MIN_N, AIR_VENT_FIT_SE)}
+                        "målinger": f["n"], "målinger_til": f["n_til"], "sikker": vent_fit_ok(f, AIR_VENT_FIT_MIN_N, AIR_VENT_FIT_SE),
+                        "tilstand": vent_state(f, AIR_VENT_FIT_MIN_N, AIR_VENT_FIT_SE),
+                        # Døren (0.77.0): koblingen til luften ved enheden uden ventilation de seneste timer, mod rummodellens
+                        # (lært over uger). Under det halve: lukket. Mindst som rummodellens: åben. Ellers på klem
+                        "kobling_nu": round(now_k, 4), "kobling_normal": round(nb, 4), "dør_ændret": "l_brug" in f,
+                        "dør": None if nb <= 0 else "lukket" if now_k < nb / 2 else "åben" if now_k >= nb else "på klem",
+                        "spring": f.get("spring"), "spring_antal": f.get("spring_n"), "spring_sikker": f.get("spring_sikker")}
         return {"siden": _ts_local_iso(fit["fra"]) if fit.get("fra") else None, "beregnet": _ts_local_iso(fit["t"]) if fit.get("t") else None,
                 "ændret_i_kalenderen": _ts_local_iso(fit["ændret"]) if fit.get("ændret") else None, "rum": rooms or None,
                 "note": fit.get("note")}

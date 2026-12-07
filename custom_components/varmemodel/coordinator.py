@@ -815,13 +815,19 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
         if t_room is None or not src or fitd.get("value") is None:
             return None
         nbs = []
+        # Et ventilationsrum (0.77.0): koblingen til luften ved enheden er ikke rummodellens gennemsnit over uger, men døren,
+        # som den har stået de seneste timer, plus det, ventilationen lægger til med den hastighed, den kører med nu
+        vent = self.vent_coupling(s, r["name"] or r["key"]) if s.kind != SOURCE_HYDRONIC else None
         for nb_name, nb in (ex.get("neighbours") or {}).items():
             nb_eid = next((n for n in r.get("neighbours") or [] if self._label(n) == nb_name), None)
             if (tn := self._nb_value(nb_eid)) is not None:
                 # Er naboen selv et rum, følger dens temperatur med i forudsigelsen: i samme simulering via navnet, ellers
                 # via dens seneste forudsigelse (en anden varmekildes plan). En anden føler (fx et uopvarmet rum uden model) står fast
                 is_room = any(rc["key"] == nb_eid for rc in self.rooms_cfg)
-                nbs.append((float(nb.get("per_h_k") or 0.0), tn, nb_name if is_room else None, self._nb_series(nb_name) if is_room else None))
+                per = float(nb.get("per_h_k") or 0.0)
+                if vent is not None and nb_eid == vent[0]:
+                    per = max(0.0, per + vent[1]) + vent[2]
+                nbs.append((per, tn, nb_name if is_room else None, self._nb_series(nb_name) if is_room else None))
         acc = max(float(ex.get("accuracy_6h_k") or 0.3), float(ex.get("validated_6h_k") or 0.0))
         # Usikkerhed = rummodellens afprøvede præcision over 6 timer (data som de er; mindst 0,1 °C for følerens opløsning)
         margin = max(0.1, acc)

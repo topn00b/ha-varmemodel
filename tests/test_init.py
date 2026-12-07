@@ -2548,13 +2548,15 @@ async def test_take_over_helpers_thermostats_and_circulation(ha: HomeAssistant, 
     sw = next(n for n in names if n.endswith("_controls_the_thermostats"))
     await ha.services.async_call("switch", "turn_on", {"entity_id": sw}, blocking=True)
     await ha.async_block_till_done(wait_background_tasks=True)
-    assert sorted(calls) == [("climate.a", 23.0), ("climate.b", 21.5)]  # B stod på 19 + 1 + 1 = 21 (før 0.61.0)
+    # (som mængde: et tik, der er sat i gang af en tilstandsændring, kan nå at skrive det samme en gang til, fordi prøvens
+    # termostater ikke selv flytter sig, når de får et nyt mål – sådan fejlede prøven af og til i CI)
+    assert sorted(set(calls)) == [("climate.a", 23.0), ("climate.b", 21.5)]  # B stod på 19 + 1 + 1 = 21 (før 0.61.0)
     # ferie: gulvene 5 °C lavere
     calls.clear()
     vac = next(n for n in names if n.endswith("_vacation"))
     await ha.services.async_call("switch", "turn_on", {"entity_id": vac}, blocking=True)
     await ha.async_block_till_done(wait_background_tasks=True)
-    assert sorted(calls) == [("climate.a", 18.0), ("climate.b", 16.5)] and c.room_floor(rb) == 14.0
+    assert sorted(set(calls)) == [("climate.a", 18.0), ("climate.b", 16.5)] and c.room_floor(rb) == 14.0
     await ha.services.async_call("switch", "turn_off", {"entity_id": vac}, blocking=True)
     await ha.async_block_till_done(wait_background_tasks=True)
     # varmepumpen slukker: termostaterne åbnes (gulv + 5), så gulvkredsen kan cirkulere
@@ -2565,7 +2567,7 @@ async def test_take_over_helpers_thermostats_and_circulation(ha: HomeAssistant, 
     await ha.async_block_till_done()
     await c._house_tick()
     await ha.async_block_till_done(wait_background_tasks=True)
-    assert sorted(calls) == [("climate.a", 25.5), ("climate.b", 24.0)]
+    assert sorted(set(calls)) == [("climate.a", 25.5), ("climate.b", 24.0)]
     # gulvet giver ikke mere (ind − retur under 0,3 i 20 min., slukket i over 30 min.): cirkulationen er slut – pumpen stopper,
     # men termostaterne bliver stående (0.61.0: aldrig under gulvet; før gik de til termostatens laveste)
     for eid, v in (("climate.a", 25.5), ("climate.b", 24.0)):
@@ -4363,8 +4365,10 @@ async def test_ventilation_speed_follows_the_learned_effect(ha: HomeAssistant) -
     f = fit["rum"]["Loft"]
     assert abs(f["k"] - 0.014) < 0.001 and abs(f["l"] - (0.024 - 0.08)) < 0.004
     # 6 timer på hastighed 1 = 12 målinger på en halv time, og de 12 timer med et skift i hvert kvarter giver en måling pr. kvarter
-    # (47 – det sidste kvarter når ikke at blive færdigt)
-    assert fit["målinger"] == 13 + 12 + 47 and f["n_til"] >= 12 + 47 - 3 and fit["skift"] == 49 and fit["fra"] == round(t0)
+    # (47 – det sidste kvarter når ikke at blive færdigt). De to målinger i den første time efter starten hører til springet
+    # (0.77.0) og tæller ikke i den jævne virkning
+    assert fit["målinger"] == 13 + 12 + 47 and f["n_til"] >= 10 + 47 - 3 and fit["skift"] == 49 and fit["fra"] == round(t0)
+    assert fit["start_stop"] == 1 and abs(f.get("spring", 0.0)) < 0.1 and not f.get("spring_sikker")
     assert fit["udluftning"] == 1 and 2 <= fit["ignoreret"] <= 3 and f["udskud"] <= 2
 
     # … og læringen selv: kun efter den seneste ændring af ventilationen i kalenderen, og gemt til næste kvarter
@@ -4413,6 +4417,98 @@ async def test_ventilation_speed_follows_the_learned_effect(ha: HomeAssistant) -
     view = c._vent_fit_view(s, a["vent_fit"])  # noqa: SLF001
     assert view["rum"]["Loft"]["sikker"] and abs(view["rum"]["Loft"]["uden_ventilation"] - 0.024) < 0.004
     assert view["rum"]["Loft"]["pr_trin"] == f["k"] and view["ændret_i_kalenderen"]
+
+
+async def test_ventilation_sees_the_door_and_the_jump_at_start(ha: HomeAssistant) -> None:
+    """0.77.0 (brugeren 7/12-2026: »modellen må kunne gennemskue om rummene er med åben eller lukket dør … den pustes trods alt
+    ind nede ved gulvet, så det kan jo nemt cirkulere kold luft imens den varme luft pustes ind«).
+
+    To rum bag ventilationen. I det ene åbnes døren de sidste timer: koblingen til luften ved enheden »nu« læses af de
+    seneste målinger, bruges i hastigheden og i rummets forudsigelse, og kortet får »åben«. I det andet varmer ventilationen
+    ikke, men føleren falder 1 °C, hver gang den starter (og kommer tilbage, når den stopper): det måles som et spring – ikke
+    som udluftning – og rummet kalder ikke på ventilationen, for den hjælper det ikke."""
+    import math
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from custom_components.varmemodel import air_runtime as co
+
+    c, s, air = await _air_ref_entry(ha)
+    ha.states.async_set("select.vent_mode", "Off", {"options": ["Auto", "Off", "On"]})
+    ha.states.async_set("number.vent_speed", "5", {"min": 0, "max": 10})
+    s.conf["assist_fan"], s.conf["assist_fan_speed"] = "select.vent_mode", "number.vent_speed"
+    c.settings.update({f"{air}.air_ref": "Reposen", f"{air}.air_vent_rooms": "Loft + Kvist", f"{air}.air_vent_day": "10"})
+    meta = [{"navn": "Loft", "e": "sensor.rum_2", "gulv": 19.5, "cool": 0.02, "free": 0.0, "nb": [(0.08, "sensor.rum_3")]},
+            {"navn": "Kvist", "e": "sensor.rum_9", "gulv": 19.5, "cool": 0.02, "free": 0.0, "nb": [(0.08, "sensor.rum_3")]}]
+    c._air_rooms_meta = lambda src: meta  # noqa: SLF001
+    now = time.time()
+    t0 = float(int(now // 900 * 900) - 49 * 3600)
+    utc = dt_util.utc_from_timestamp
+    row = lambda ts, state: SimpleNamespace(last_updated=utc(ts), state=str(state), attributes={})  # noqa: E731
+    # 48 timer i runder på 8: slukket 3 t, hastighed 5 i 3 t, hastighed 9 i 2 t → 6 starter og 5 stop
+    plan = []
+    for k in range(6):
+        plan += [(k * 8 * 3600, "Off", 5), (k * 8 * 3600 + 3 * 3600, "On", 5), (k * 8 * 3600 + 6 * 3600, "On", 9)]
+    mode = [row(t0 + sec, m) for sec, m, _ in plan if _ == 5]
+    spd = [row(t0 + sec, v_) for sec, _, v_ in plan]
+    loft, kvist, mix, loft_rows, kvist_rows = 19.0, 19.0, 0.0, [], []
+    for i in range(48 * 60 + 1):  # følerne melder hvert minut
+        speed = next(v_ if m == "On" else 0 for sec, m, v_ in reversed(plan) if i * 60 >= sec)
+        loft_rows.append(row(t0 + i * 60, round(loft, 4)))
+        kvist_rows.append(row(t0 + i * 60, round(kvist - 1.0 * mix, 4)))  # føleren ser 1 °C koldere luft, mens der røres rundt
+        door = 0.20 if i >= 40 * 60 else 0.024  # Loft: døren åbnes efter 40 timer
+        loft += (-0.02 * (loft - 4.0) + (door + 0.014 * speed) * (22.0 - loft)) / 60
+        kvist += (-0.02 * (kvist - 4.0) + 0.024 * (22.0 - kvist)) / 60  # Kvist: ventilationen varmer ikke rummet
+        mix += ((1.0 if speed else 0.0) - mix) * (1 - math.exp(-1 / 10))  # luften er rørt rundt på ca. 10 min.
+    hist = {"sensor.rum_2": loft_rows, "sensor.rum_9": kvist_rows, "sensor.rum_3": [row(t0 - 60, 22.0)], "sensor.ude": [row(t0 - 60, 4.0)],
+            "select.vent_mode": mode, "number.vent_speed": spd}
+    with patch.object(co.history, "get_significant_states", return_value=hist):
+        fit = c._vent_fit_sync(meta, "sensor.rum_3", "sensor.ude", "select.vent_mode", "number.vent_speed", t0, t0 + 48 * 3600, [])  # noqa: SLF001
+    assert fit["start_stop"] == 11 and fit["udluftning"] == 0  # faldet ved start er ikke udluftning
+    lo, kv = fit["rum"]["Loft"], fit["rum"]["Kvist"]
+    # Loft: de seneste 6 timer (døren åben: 0,20 mod rummodellens 0,08) afviger sikkert fra hele perioden – og bruges
+    assert abs(lo["l_nu"] - 0.12) < 0.03 and lo["l_brug"] == lo["l_nu"] and lo["l"] < lo["l_nu"] - 0.05
+    assert not lo.get("spring_sikker") or abs(lo["spring"]) < 0.2
+    # Kvist: ingen virkning pr. trin, døren uændret (ingen l_brug), og et sikkert spring på ca. −1 °C målt ved start og stop
+    assert abs(kv["k"]) < 0.002 and "l_brug" not in kv and abs(kv["l"] - (0.024 - 0.08)) < 0.01
+    assert -1.05 < kv["spring"] < -0.8 and kv["spring_n"] >= 9 and kv["spring_sikker"]
+
+    a = c.air.setdefault(air, {})
+    a["vent_fit"] = fit
+    rooms = lambda tl, tk: [SimpleNamespace(name="Loft", t_now=tl, t_min=19.5), SimpleNamespace(name="Kvist", t_now=tk, t_min=19.5)]  # noqa: E731
+    # kun Kvist mangler varme: ventilationen hjælper den ikke – den starter ikke, og grunden står der
+    v = c._vent_decide(s, a, rooms(20.5, 18.5), {}, False, False, False, 22.5, now, 4.0)  # noqa: SLF001
+    assert not v["til"] and "Kvist" in v["hjælper_ikke"] and "Loft" not in v["hjælper_ikke"] and "rummene har varme nok" in v["grund"]
+    # begge mangler: den kører for Loft – og med døren åben skal der kun lidt til (koblingen uden ventilation er 0,20, ikke 0,024)
+    v = c._vent_decide(s, a, rooms(19.45, 18.5), {}, False, False, False, 22.5, now, 4.0)  # noqa: SLF001
+    assert v["til"] and v["hastighed_efter"] == "behov" and v["hastighed"] <= 2 and v["holder_ved"] == {"Loft": 0.0}
+    closed = {**fit, "rum": {**fit["rum"], "Loft": {k: x for k, x in lo.items() if k != "l_brug"}}}
+    v2 = c._vent_decide(s, {**a, "vent_fit": closed}, rooms(19.45, 18.5), {}, False, False, False, 22.5, now, 4.0)  # noqa: SLF001
+    assert v2["hastighed"] > v["hastighed"]
+    # er Loft det eneste rum, og hjælper ventilationen heller ikke det, står den stille
+    none = {**fit, "rum": {"Loft": {**lo, "k": -0.001}, "Kvist": kv}}
+    v3 = c._vent_decide(s, {**a, "vent_fit": none}, rooms(19.0, 18.5), {}, False, False, False, 22.5, now, 4.0)  # noqa: SLF001
+    assert not v3["til"] and "hjælper ikke" in v3["grund"] and set(v3["hjælper_ikke"]) == {"Loft", "Kvist"}
+
+    # kortets tal: tilstanden, døren og springet
+    view = c._vent_fit_view(s, fit)["rum"]  # noqa: SLF001
+    assert view["Loft"]["dør"] == "åben" and view["Loft"]["dør_ændret"] and view["Loft"]["tilstand"] == "sikker"
+    assert view["Kvist"]["dør"] == "lukket" and view["Kvist"]["tilstand"] == "ingen" and view["Kvist"]["spring_sikker"]
+    # rummets forudsigelse: koblingen til luften ved enheden er døren nu plus det, ventilationen lægger til, mens den kører
+    ref, door, fan = c.vent_coupling(s, "Loft")
+    assert ref == "sensor.rum_3" and door == lo["l_nu"] and fan == 0.0  # slukket
+    ha.states.async_set("select.vent_mode", "On", {"options": ["Auto", "Off", "On"]})
+    assert abs(c.vent_coupling(s, "Loft")[2] - 5 * lo["k"]) < 1e-9 and c.vent_coupling(s, "Kvist")[2] == 0.0
+    assert c.vent_coupling(s, "Reposen") is None
+    # … og den når frem til planens rum: rummodellens nabo-led (0,08, lært over uger) er rettet til døren nu og ventilationen
+    r = next(x for x in c.rooms_cfg if x["key"] == "sensor.rum_2")
+    r["neighbours"] = ["sensor.rum_3"]
+    c.rooms["sensor.rum_2"] = {"value": 0.4, "extra": {"sources": {s.name: {"now": 0.5, "delayed": 0.0}},
+                                                       "neighbours": {c._label("sensor.rum_3"): {"per_h_k": 0.08}}}}  # noqa: SLF001
+    pr = c._plan_room(r, s, 19.5)  # noqa: SLF001
+    assert abs(pr.neighbours[0][0] - (0.08 + lo["l_nu"] + 5 * lo["k"])) < 1e-9
+    a["vent_fit"] = {**fit, "rum": {}}
+    assert c._plan_room(r, s, 19.5).neighbours[0][0] == 0.08  # noqa: SLF001 – intet lært: rummodellens tal, som før
 
 
 async def test_ventilation_rooms_are_measured_at_the_unit(ha: HomeAssistant) -> None:

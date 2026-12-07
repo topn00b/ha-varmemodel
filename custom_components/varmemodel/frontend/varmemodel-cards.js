@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.76.0';
+  const VERSION = '0.77.0';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -1914,9 +1914,15 @@
         const vFit = (() => {
           if (!vv || !vv.rum) return vv && vv.note ? esc(vv.note) : 'Virkningen læres af de kommende døgns drift';
           const hold = (vs && vs.holder_gulvet_ved) || {};
+          const no = (vs && vs['hjælper_ikke']) || {};
           const rows = Object.keys(vv.rum).map((n) => {
             const f = vv.rum[n];
-            if (!f.sikker) return `${esc(n)} læres endnu (${fmt(f['målinger_til'], 0)} målinger med ventilation)`;
+            // 0.77.0: »ingen« er et måleresultat (ventilationen varmer ikke rummet), ikke manglende viden – og et rum, hvor
+            // føleren springer ned ved start, kalder heller ikke på den
+            if (no[n]) return `${esc(n)}: ${esc(no[n])}`;
+            const state = f.tilstand || (f.sikker ? 'sikker' : 'læres');
+            if (state === 'ingen') return `${esc(n)}: målt: ingen virkning`;
+            if (state === 'læres') return `${esc(n)} læres endnu (${fmt(f['målinger_til'], 0)} målinger med ventilation)`;
             const x = hold[n];
             if (x === undefined) return `${esc(n)} lært`;
             if (x === null) return `${esc(n)}: luften ved enheden er ikke varmere end gulvet`;
@@ -1925,7 +1931,13 @@
           });
           const sd = vv.siden ? new Date(vv.siden) : null;
           const since = sd && !Number.isNaN(sd.getTime()) ? ` siden ${sd.getDate()}/${sd.getMonth() + 1}` : '';
-          return `Holder gulvet med luften nu (målt${since}): ${rows.join(' · ')}`;
+          // Døren, som modellen har udledt den af de seneste timer, og springet i føleren, når ventilationen starter (0.77.0)
+          const doors = Object.keys(vv.rum).filter((n) => vv.rum[n]['dør']).map((n) => `<span title="Koblingen til luften ved enheden uden ventilation de seneste timer: ${fmt(vv.rum[n].kobling_nu, 3)} pr. time pr. °C – rummodellens normale er ${fmt(vv.rum[n].kobling_normal, 3)}. Under det halve: lukket.">${esc(n)} ${esc(vv.rum[n]['dør'])}</span>`);
+          const jumps = Object.keys(vv.rum).filter((n) => num(vv.rum[n].spring) !== null && Math.abs(vv.rum[n].spring) >= 0.3)
+            .map((n) => `${esc(n)} ${sgn(vv.rum[n].spring, 1)} °C${vv.rum[n].spring_sikker ? '' : ` (${fmt(vv.rum[n].spring_antal, 0)} gang${vv.rum[n].spring_antal === 1 ? '' : 'e'} – læres)`}`);
+          return `Holder gulvet med luften nu (målt${since}): ${rows.join(' · ')}`
+            + (doors.length ? `<br>Dør (udledt af målingerne): ${doors.join(' · ')}` : '')
+            + (jumps.length ? `<br><span title="Det, rummets føler flytter sig i den første time efter, at ventilationen starter (og det modsatte, når den stopper) – luften i rummet røres rundt. Måles for sig og tæller ikke som udluftning.">Føleren ved start: ${jumps.join(' · ')}</span>` : '');
         })();
         L += `<div class="b"><div class="pvh">Ventilation<span class="mut sm"> · fordeler varmen</span></div>${vNow}`
           + sel('air_vent_control', 'Varmemodel styrer ventilationen')
