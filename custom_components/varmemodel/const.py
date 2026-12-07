@@ -354,6 +354,28 @@ AIR_SP_TOP = "air_sp_top"  # stigens højeste setpunkt (°C) – standard: rumme
 AIR_SP_LOW = "air_sp_low"  # stigens laveste setpunkt (°C) – aldrig under rummenes højeste gulv: der skal mindst være så varmt ved enheden, som de rum, den betjener, skal holde
 AIR_ANCHOR_BELOW = 1.5  # stigens laveste trin ligger så langt under føleren ved enheden: varmepumpen kører på sin laveste effekt (længere nede stopper og starter den selv)
 AIR_ANCHOR_HYST = 0.1  # ankeret flytter først, når føleren er så langt forbi afrundingens grænse (ellers skifter setpunktet frem og tilbage)
+# Jævn drift (0.72.0 – brugeren 7/12-2026: varmepumpen »tænder og slukker hele tiden, det er dårligt for den – stigen skal
+# finde et fornuftigt leje at holde den nødvendige temperatur«). Tre ting læres af husets egne målinger i stedet for faste tal:
+# hvor langt under føleren setpunktet kan stå, før varmepumpen selv stopper (»dybden«), hvor meget dens egen luft løfter
+# følerne, mens den kører (»løftet«), og hvad den trækker på laveste trin (planens mindste el pr. time).
+AIR_MIN_ON = 3600  # en start kører mindst så længe (før 30 min.)
+AIR_MIN_OFF = 1800  # et stop varer mindst så længe (før 15 min.)
+AIR_REST_MIN_ON = 1800  # … men er der varmt nok ved enheden (den ville stoppe selv), må pausen komme efter en halv time
+AIR_STOP_MIN_N = 3  # så mange af varmepumpens egne stop skal være set, før dybden regnes for lært
+AIR_STOP_KEEP = 12  # dybden regnes af de seneste så mange stop (det næstlaveste: ét skævt stop flytter den ikke)
+AIR_STOP_MIN_DEPTH = 0.5  # et stop med setpunktet mindre end så langt under føleren er ikke termostaten (afrimning, udfald)
+AIR_STOP_MARGIN = 0.4  # stigens laveste trin holdes mindst så langt fra dybden (rundet ned til halve grader)
+AIR_STOP_GUARD = 0.15  # … og laveste trin flyttes et setpunkt op, når føleren er nået så tæt på dybden
+AIR_STOP_NEAR = 0.1  # på stigens højeste setpunkt: pause, når føleren er så tæt på dybden (i stedet for at den stopper selv)
+AIR_RUN_ROOM = 0.5  # en start kræver så meget plads under den grænse, efter at varmepumpens egen luft har løftet føleren
+AIR_LIFT_AFTER = 900  # løftet: følerens fald så længe efter et stop
+AIR_LIFT_MIN_RUN = 1200  # … efter mindst så lang en kørsel
+AIR_LIFT_KEEP = 3  # løftet er medianen af de seneste så mange stop – få, så en flyttet føler slår hurtigt igennem
+AIR_LIFT_MIN = 0.3  # et mindre fald end det er almindelig afkøling, ikke varmepumpens luft
+AIR_LIFT_MAX = 2.0
+AIR_CYC_VERSION = 1  # historikken læses forfra, når metoden ændres
+AIR_CYC_BF_DAYS = 5  # første gang: så mange døgn af historikken
+AIR_CYC_HOURS = 6  # derefter: de seneste så mange timer, hvert kvarter
 # Stigen med få niveauer (0.48.0): temperaturerne i hele grader – halve grader gav næsten samme effekt (29/11-2026: forbruget
 # pr. trin lå mellem 322 og 1160 W uden orden, og kun powerful gav mærkbart mere) – og kun laveste og højeste blæser (+ powerful)
 AIR_LADDER_SP_STEP = 1.0

@@ -388,3 +388,59 @@ def test_ladder_by_data_prefers_the_fan_that_reaches_the_cold_room() -> None:
     assert lad[steepest_up(kw, kh, cur)] == ("powerful", 20.0, 649)
     assert lad[useful_target(kw, kh, 470)][0] == "powerful" and lad[best_ratio(kw, kh)] == ("powerful", 20.0, 649)
     assert useful_target(kw, kh, 0) == 0 and useful_target(kw, kh, None) is None
+
+
+def test_self_stops_are_the_units_own_stops_not_the_controls() -> None:
+    """Jævn drift (0.72.0): varmepumpens egne stop læses af el-effekten – et fald til slukket midt i driften, som
+    styringen ikke har bedt om. Et dyk, der ikke når ned, et stop fra styringen og et stop lige efter et skift tæller ikke."""
+    from custom_components.varmemodel.air_control import self_stops
+
+    def series(vals: list[float], t0: float = 0.0) -> list[tuple[float, float]]:
+        return [(t0 + 60 * i + 30, float(v)) for i, v in enumerate(vals)]  # én måling pr. minut
+
+    pts = series([330] * 10 + [8, 7, 8] + [330] * 12 + [300, 258, 216, 192, 191, 305] + [330] * 6 + [9, 7, 7] + [330] * 5)
+    on = [(0.0, 10_000.0)]
+    assert self_stops(pts, 150, 30, on, []) == [(600.0, 780.0), (2220.0, 2400.0)]  # i gang igen efter tre minutter
+    assert self_stops(pts, 150, 30, [(0.0, 650.0)], []) == []  # klimaentiteten gik fra varme ved stoppet: styringens stop
+    assert self_stops(pts, 150, 30, on, [590.0]) == [(2220.0, 2400.0)]  # lige efter et skift af setpunkt/blæser
+    # et stop sidst i målingerne, som ikke er kommet i gang igen – og minutter uden målinger holder den sidste værdi
+    tail = series([330] * 10) + [(630.0, 6.0), (1230.0, 6.0)]
+    assert self_stops(tail, 150, 30, on, []) == [(600.0, None)]
+    assert self_stops([], 150, 30, on, []) == [] and self_stops(series([6] * 30), 150, 30, on, []) == []
+
+
+def test_depth_lift_and_lowest_step_are_learned_from_the_house() -> None:
+    """Dybden (så langt under føleren stopper varmepumpen selv), stigens laveste trin ud fra den, og løftet (varmepumpens
+    egen luft på en føler) – robuste over for én skæv måling og hurtige til at følge en flyttet føler."""
+    from custom_components.varmemodel.air_control import jet_lift, jet_share, ladder_below, stop_depth
+
+    assert stop_depth([1.6, 1.5]) is None and stop_depth([]) is None  # for få stop: ikke lært
+    assert stop_depth([1.6, 1.5, 1.7]) == 1.6 and stop_depth([1.6, 0.6, 1.5, 1.7, 1.6]) == 1.5  # det næstlaveste
+    assert stop_depth([0.6] * 12 + [1.8] * 12) == 1.8  # kun de seneste 12 tæller
+    # laveste trin: en margen fra dybden, i halve grader, og aldrig længere nede end det aftalte tal
+    assert [ladder_below(d, 1.5) for d in (None, 2.4, 1.9, 1.6, 1.5, 1.4, 0.9, 0.3)] == [1.5, 1.5, 1.5, 1.0, 1.0, 1.0, 0.5, 0.0]
+    # løftet: medianen af de seneste tre stop – en flyttet føler slår igennem efter to stop; små fald er afkøling
+    assert jet_lift([0.2, 0.3, 0.4, 0.2]) == 0.3 and jet_lift([0.2, 0.3, 0.4, 0.2, 1.0, 0.8]) == 0.8
+    assert jet_lift([0.1, 0.2, 0.1]) == 0.0 and jet_lift([]) == 0.0 and jet_lift([3.0, 2.5, 2.8]) == 2.0
+    # … og føleren har det hele et kvarter efter en start, intet et kvarter efter et stop
+    assert jet_share(True, 0, 450, 900) == 0.5 and jet_share(True, 0, 5000, 900) == 1.0
+    assert jet_share(False, 0, 450, 900) == 0.5 and jet_share(False, 0, 5000, 900) == 0.0 and jet_share(False, -1e12, 0, 900) == 0.0
+
+
+def test_rest_at_top_replaces_the_units_own_stops() -> None:
+    """Pause på stigens højeste setpunkt: er føleren ved enheden nået dybden over toppen, ville varmepumpen stoppe selv –
+    så slukker styringen lige før og starter først, når der er plads til en lang kørsel (løftet + AIR_RUN_ROOM)."""
+    from custom_components.varmemodel.air_control import rest_at_top
+    from custom_components.varmemodel.const import AIR_RUN_ROOM, AIR_STOP_NEAR
+
+    top, depth, lift = 21.0, 1.5, 0.8
+    limit, start = top + depth - AIR_STOP_NEAR, round(top + depth - AIR_STOP_NEAR - lift - AIR_RUN_ROOM, 2)
+    assert rest_at_top(True, 22.3, top, depth, lift, False) == (False, limit, start)  # kører, under grænsen
+    assert rest_at_top(True, 22.4, top, depth, lift, False)[0]  # ved grænsen: pause
+    assert rest_at_top(False, 21.6, top, depth, lift, False)[0]  # slukket, men ikke plads til en lang kørsel endnu
+    assert not rest_at_top(False, start, top, depth, lift, False)[0]  # faldet nok: må starte
+    assert not rest_at_top(True, 23.0, top, depth, lift, True)[0]  # et rum mangler varme: ingen pause, stigen går op
+    assert rest_at_top(True, 23.0, top, None, lift, False) == (False, None, None)  # dybden er ikke lært: som før
+    assert rest_at_top(True, None, top, depth, lift, False) == (False, None, None)  # ingen føler ved enheden
+    # en højere top giver plads: samme temperatur, ingen pause
+    assert not rest_at_top(True, 22.6, 22.5, depth, lift, False)[0] and not rest_at_top(False, 22.0, 22.5, depth, lift, False)[0]

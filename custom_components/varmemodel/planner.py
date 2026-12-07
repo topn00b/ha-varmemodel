@@ -1405,14 +1405,20 @@ def eff_heat(curve: list[tuple[float, float]] | None, e_min: float, e_max: float
 # simuleringer må valget af timer koste; derefter lægges resten efter prisen.
 AIR_NEAR_GAIN_KR, AIR_NEAR_GAIN_SHARE = 0.5, 0.03
 AIR_NEAR_SIM_BUDGET = 3000
+# Et stop og en ny start i samme frie periode regnes til så mange kr (slid og opstartstab, 0.72.0): kører varmepumpen, og
+# skal den i gang igen før næste blokering, kører den videre på laveste effekt, når det højst koster så meget mere
+AIR_START_KR = 1.0
 
 
 def make_air_plan(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 0.3, e_max: float = 1.0,
                   past_q: list[float] | None = None, label: Callable[[int], str] | None = None,
                   preload: float = 0.0, comfort: float = 0.0, red_allowance: float = 0.0, economy: float = 0.0,
                   eff_curve: list[tuple[float, float]] | None = None, red_spans: list[tuple[int, int]] | None = None,
-                  hold_hours: set[int] | None = None, near_prev: bool = False) -> Plan:
+                  hold_hours: set[int] | None = None, near_prev: bool = False, running: bool = False) -> Plan:
     """Plan for en luft-luft-varmepumpe: regnet på to måder, og den billigste, der holder rummene, bruges (0.71.0).
+
+    ``running`` (0.72.0): varmepumpen kører nu. Huller mellem to kørsler i samme frie periode – også fra »kører nu« til
+    planens næste kørsel – fyldes med laveste effekt, når det er billigere end at stoppe og starte igen (``_air_join_runs``).
 
     »Billigste timer først« lægger hver portion i den billigste frie time før behovet – også når den ligger mange timer før.
     Det er rigtigt, når varmen skal gemmes hen over en blokering, men varme lagt længe før behovet er delvist væk, når den
@@ -1446,15 +1452,101 @@ def make_air_plan(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 0
     if pick is b:
         head, _, rest = pick.reason.partition(" – ")
         pick.reason = f"{head} – {grund}" + (f" – {rest}" if rest else "")
-    return pick
+    return _air_join_runs(pick, hours, rooms, e_min, e_max, pick is b, grund if pick is b else None, kw, running)
+
+
+def air_starts(q: list[float], hours: list[PlanHour], running: bool = False) -> int:
+    """Antal starter i en plan (el pr. time): en time med varme efter en time uden – eller efter en blokering. Kører
+    varmepumpen nu (``running``), er varme i den første time ingen start."""
+    n, on = 0, running
+    for j, x in enumerate(q):
+        if hours[j].blocked:
+            on = False
+            continue
+        if x > 0 and not on:
+            n += 1
+        on = x > 0
+    return n
+
+
+def _air_gap(q: list[float], hours: list[PlanHour], running: bool) -> tuple[int, int] | None:
+    """Det første hul i driften: frie timer uden varme mellem to kørsler (eller mellem »kører nu« og den næste kørsel)
+    uden en blokering imellem – (første time, første time med varme efter hullet)."""
+    on, j, n = running, 0, len(q)
+    while j < n:
+        if hours[j].blocked or q[j] > 0:
+            on = not hours[j].blocked
+            j += 1
+            continue
+        k = j
+        while k < n and not hours[k].blocked and q[k] <= 0:
+            k += 1
+        if on and k < n and not hours[k].blocked:
+            return j, k
+        on, j = False, k
+    return None
+
+
+def _air_join_runs(pick: Plan, hours: list[PlanHour], rooms: list[PlanRoom], e_min: float, e_max: float, near: bool,
+                   grund: str | None, kw: dict[str, Any], running: bool) -> Plan:
+    """Sammenhængende drift (0.72.0 – brugeren 7/12-2026: varmepumpen »tænder og slukker hele tiden, det er dårligt for
+    den – stigen skal finde et fornuftigt leje at holde den nødvendige temperatur, særligt hvis strømmen er billig«).
+
+    Har planen et hul mellem to kørsler i samme frie periode – eller kører varmepumpen nu, og planen vil stoppe den og
+    starte den igen før næste blokering – regnes planen også med varmepumpen på laveste effekt gennem hullet. Varmen er ikke
+    spildt (rummene er varmere, så der skal mindre til bagefter), og hvert stop med ny start koster slid og opstartstab
+    (``AIR_START_KR``). Koster det højst så meget mere pr. sparet start, og holder rummene mindst lige så godt uden at
+    komme over deres loft, bruges den plan. Et hul, der er dyrere at fylde end det, er en rigtig pause – så står
+    varmepumpen stille i timer, ikke i minutter. ``Plan.method["fortsat"]`` viser, hvad der blev fyldt."""
+    q0 = [float(h["heat_kw"]) for h in pick.hours]
+    if not q0 or _air_gap(q0, hours, running) is None:
+        return pick
+    short = lambda p: sum(float(x.get("under") or 0.0) for x in p.problems)  # noqa: E731
+    s0, n0 = short(pick), air_starts(q0, hours, running)
+    seed: dict[int, float] = {}
+    best: tuple[Plan, float, int, dict[int, float]] | None = None
+    cur = q0
+    for _ in range(len(q0)):
+        gap = _air_gap(cur, hours, running)
+        if gap is None:
+            break
+        seed = {**seed, **{j: e_min for j in range(gap[0], gap[1])}}
+        alt = _air_plan_once(hours, rooms, e_min, e_max, near=near, seed=seed, **kw)
+        cur = [float(h["heat_kw"]) for h in alt.hours]
+        extra = round(alt.cost_kr - pick.cost_kr, 1)
+        if extra > AIR_START_KR * n0 + 1e-9:
+            break  # dyrere end alle planens starter tilsammen: flere fyldte huller kan ikke betale sig
+        over = any(t > r.t_max + 1e-6 and t > b_ + 1e-6 for r in rooms if r.t_max is not None
+                   for t, b_ in zip(alt.rooms.get(r.name) or [], pick.rooms.get(r.name) or []))
+        saved = n0 - air_starts(cur, hours, running)
+        if saved > 0 and not over and short(alt) <= s0 + 0.05 and extra <= AIR_START_KR * saved + 1e-9:
+            best = (alt, extra, saved, dict(seed))
+    if best is None:
+        return pick
+    alt, extra, saved, used = best
+    lab = kw.get("label") or (lambda ts: f"om {(ts - hours[0].ts) // 3600} t")
+    clk = lambda ts: lab(ts).split("kl. ")[-1]  # noqa: E731
+    a_, b_ = min(used), max(used) + 1
+    alt.method = {**(pick.method or {}), "fortsat": {"fra_ts": hours[a_].ts, "til_ts": hours[a_].ts + (b_ - a_) * 3600,
+                                                     "timer": len(used), "ekstra_kr": extra, "sparede_starter": saved,
+                                                     "start_kr": AIR_START_KR}}
+    why = (f"kører uden stop {lab(hours[a_].ts)}–{clk(hours[a_].ts + (b_ - a_) * 3600)} på laveste effekt: "
+           + (f"{saved} stop med ny start ville kun spare {extra:.1f} kr" if extra > 0
+              else "det koster ikke mere end at stoppe og starte igen"))
+    head, _, rest = alt.reason.partition(" – ")
+    alt.reason = head + (f" – {grund}" if grund else "") + f" – {why}" + (f" – {rest}" if rest else "")
+    return alt
 
 
 def _air_plan_once(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 0.3, e_max: float = 1.0,
                    past_q: list[float] | None = None, label: Callable[[int], str] | None = None,
                    preload: float = 0.0, comfort: float = 0.0, red_allowance: float = 0.0, economy: float = 0.0,
                    eff_curve: list[tuple[float, float]] | None = None, red_spans: list[tuple[int, int]] | None = None,
-                   hold_hours: set[int] | None = None, near: bool = False) -> Plan:
+                   hold_hours: set[int] | None = None, near: bool = False, seed: dict[int, float] | None = None) -> Plan:
     """Plan for en luft-luft-varmepumpe i kWh el pr. time (rummodellerne lærer grader pr. kWh el).
+
+    ``seed`` (0.72.0): el, der ligger fast i bestemte timer, før planen lægger resten (time → kWh el; blokerede timer springes
+    over) – bruges til at regne planen med varmepumpen kørende videre på laveste effekt (``_air_join_runs``).
 
     ``near`` (0.71.0): portionen lægges ikke i den billigste time før behovet, men i den time, hvor den dækker mest af det,
     rummene mangler (i alle planens timer), pr. krone – se ``make_air_plan``.
@@ -1500,6 +1592,9 @@ def _air_plan_once(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 
         run = run + 1 if h.blocked else 0
         pre.append(min(PRELOAD_MAX, max(preload, 0.0) * run / 6))
     q = [0.0] * n
+    for j, v in (seed or {}).items():
+        if 0 <= j < n and not hours[j].blocked:
+            q[j] = min(max(float(v), 0.0), e_max)
     free = [i for i, h in enumerate(hours) if not h.blocked]
     planned = [r for r in rooms if r.t_min > -50]
     capped = [r for r in rooms if r.t_max is not None]

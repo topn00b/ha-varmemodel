@@ -1516,3 +1516,33 @@ def test_long_pause_is_broken_in_the_hour_the_plan_prices_cheapest() -> None:
     # uden rim er timen med den laveste elpris billigst
     q = make_plan(hs, M, [], 20.5, max_pause=4)
     assert q.hours[2]["heat_kw"] > 0 and q.hours[3]["heat_kw"] == 0
+
+
+def test_air_plan_joins_runs_when_a_gap_is_cheaper_than_a_restart() -> None:
+    """Sammenhængende drift (0.72.0): kører varmepumpen nu, og vil planen stoppe den og starte den igen før næste blokering,
+    kører den videre på laveste effekt, når det højst koster AIR_START_KR mere pr. sparet start. Et dyrt hul er en rigtig
+    pause, og en varmepumpe, der står, startes ikke tidligere for det."""
+    from custom_components.varmemodel.planner import AIR_START_KR, air_starts, make_air_plan
+
+    blocked = lambda i: 6 <= i <= 9  # noqa: E731
+    flat = hours(12, price=lambda i: 2.5, t_out=lambda i: 2.0, blocked=blocked)
+    room = _air_room(t_now=20.3)
+    off = make_air_plan(flat, [room], e_min=0.3, e_max=1.0)
+    q_off = [x["heat_kw"] for x in off.hours]
+    assert q_off[0] == 0 and q_off[1] == 0 and q_off[2] > 0 and "fortsat" not in off.method  # står: ingen grund til at starte før
+    on = make_air_plan(flat, [room], e_min=0.3, e_max=1.0, running=True)
+    q_on = [x["heat_kw"] for x in on.hours]
+    assert all(x >= 0.3 - 1e-9 for x in q_on[:6]) and all(x == 0 for x in q_on[6:10])  # i gang hele vejen til blokeringen
+    f = on.method["fortsat"]
+    assert f["sparede_starter"] == 1 and f["fra_ts"] == 0 and 0 <= f["ekstra_kr"] <= AIR_START_KR
+    assert on.cost_kr - off.cost_kr <= AIR_START_KR + 1e-9 and "kører uden stop" in on.reason
+    assert air_starts(q_off, flat, True) == 2 and air_starts(q_on, flat, True) == 1 and air_starts(q_on, flat) == 2
+    assert len(on.problems) <= len(off.problems)
+    # dyre timer nu: hullet er en rigtig pause – planen er den samme, som når varmepumpen står
+    dear = hours(12, price=lambda i: 9.0 if i < 2 else 2.5, t_out=lambda i: 2.0, blocked=blocked)
+    a, b = make_air_plan(dear, [room], e_min=0.3, e_max=1.0), make_air_plan(dear, [room], e_min=0.3, e_max=1.0, running=True)
+    assert [x["heat_kw"] for x in a.hours] == [x["heat_kw"] for x in b.hours] and "fortsat" not in b.method
+    # et rum med loft: der fyldes ikke, når rummet så kommer over loftet
+    capped = _air_room(t_now=20.3, t_max=20.4)
+    c = make_air_plan(flat, [capped], e_min=0.3, e_max=1.0, running=True)
+    assert "fortsat" not in (c.method or {})

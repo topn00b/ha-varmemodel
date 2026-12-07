@@ -26,7 +26,20 @@ op til 300 W forskelligt ved samme temperatur, så et lånt tal ville være et g
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
+from statistics import median
 from typing import Any
+
+from .const import (
+    AIR_LIFT_KEEP,
+    AIR_LIFT_MAX,
+    AIR_LIFT_MIN,
+    AIR_RUN_ROOM,
+    AIR_STOP_KEEP,
+    AIR_STOP_MARGIN,
+    AIR_STOP_MIN_N,
+    AIR_STOP_NEAR,
+)
 
 UP_EVERY = 900  # højst ét trin op pr. kvarter
 DOWN_HOLD = 1800  # alle rum over ned-margenen så længe, før et trin ned
@@ -463,6 +476,98 @@ def power_defrosts(points: list[tuple[float, float]], run_w: float, off_w: float
         i = max(j, i + 1)
     stop = None if off_w is None else off_w + 15.0  # så tæt på slukket-effekten er varmepumpen slukket, ikke i afrimning
     return [(a * 60.0, (b + 1) * 60.0, lo) for a, b, lo in dips if stop is None or lo > stop]
+
+
+def self_stops(points: list[tuple[float, float]], run_w: float, idle_w: float,
+               on_spans: list[tuple[float, float]], changes: list[float]) -> list[tuple[float, float | None]]:
+    """Kompressorens egne stop midt i driften, læst af el-effekten: (stop, i gang igen – eller None).
+
+    Varmepumpen kører (mindst ``run_w`` i fire af de seks minutter før), effekten falder til det, den bruger uden
+    kompressor (højst ``idle_w``) i mindst et helt minut, og styringen har ikke bedt om det: klimaentiteten stod på varme
+    fra ti minutter før til to minutter efter (``on_spans``), og hverken setpunkt, blæser eller tilstand blev ændret de
+    sidste fem minutter (``changes``). Det er varmepumpens egen termostat: der er varmt nok ved dens føler til det
+    setpunkt, den har fået – og så starter og stopper den selv, indtil setpunktet hæves eller den bliver slukket.
+    ``points``: (tidspunkt, W) i tidsrækkefølge; minutter uden målinger holder den sidste værdi."""
+    if not points:
+        return []
+    mins: dict[int, list[float]] = {}
+    for t, w in points:
+        mins.setdefault(int(t // 60), []).append(w)
+    k0, k1 = min(mins), max(mins)
+    mean: dict[int, float] = {}
+    last = points[0][1]
+    for k in range(k0, k1 + 1):
+        if k in mins:
+            mean[k] = sum(mins[k]) / len(mins[k])
+            last = mins[k][-1]
+        else:
+            mean[k] = last
+    out: list[tuple[float, float | None]] = []
+    k = k0 + 6
+    while k <= k1:
+        if mean[k] > idle_w or mean[k - 1] <= idle_w or sum(1 for x in range(k - 6, k) if mean[x] >= run_w) < 4:
+            k += 1
+            continue
+        t = k * 60.0
+        j = k
+        while j <= k1 and mean[j] < run_w:
+            j += 1
+        if (any(a <= t - 600 and b >= t + 120 for a, b in on_spans)
+                and not any(t - 300 <= c <= t + 60 for c in changes)):
+            out.append((t, j * 60.0 if j <= k1 else None))
+        k = max(j, k + 1)
+    return out
+
+
+def stop_depth(samples: list[float], keep: int = AIR_STOP_KEEP, min_n: int = AIR_STOP_MIN_N) -> float | None:
+    """Dybden: så langt under føleren ved enheden stod setpunktet, da varmepumpen selv stoppede – det næstlaveste af de
+    seneste stop (ét skævt stop flytter den ikke). None, til der er set nok."""
+    v = sorted(samples[-keep:])
+    return round(v[1], 2) if len(v) >= max(2, min_n) else None
+
+
+def ladder_below(depth: float | None, default: float) -> float:
+    """Stigens laveste trin under føleren ved enheden: dybden minus en margen, rundet ned til halve grader – og aldrig
+    længere nede end ``default`` (det aftalte tal, til dybden er lært)."""
+    if depth is None:
+        return default
+    return max(0.0, min(default, math.floor((depth - AIR_STOP_MARGIN) * 2 + 1e-9) / 2))
+
+
+def jet_lift(drops: list[float], keep: int = AIR_LIFT_KEEP) -> float:
+    """Løftet: så meget varmere måler en føler, mens varmepumpen kører, fordi dens egen luft rammer den – medianen af
+    følerens fald det første kvarter efter de seneste stop. Under ``AIR_LIFT_MIN`` er det almindelig afkøling: 0."""
+    v = drops[-keep:]
+    if not v:
+        return 0.0
+    m = float(median(v))
+    return round(min(m, AIR_LIFT_MAX), 2) if m >= AIR_LIFT_MIN else 0.0
+
+
+def jet_share(on: bool, since: float, now: float, settle: float) -> float:
+    """Hvor meget af løftet føleren har nu (0–1): det bygges op det første kvarter efter en start og forsvinder det første
+    kvarter efter et stop. ``since``: tidspunktet for den seneste start eller det seneste stop."""
+    x = min(1.0, max(0.0, (now - since) / settle)) if settle > 0 else 1.0
+    return x if on else 1.0 - x
+
+
+def rest_at_top(on: bool, ref: float | None, top: float, depth: float | None, lift: float,
+                need: bool) -> tuple[bool, float | None, float | None]:
+    """Pause i stedet for varmepumpens egne stop (0.72.0): (pause, grænsen ved føleren, temperaturen den må starte ved).
+
+    Stigens højeste setpunkt er brugerens valg. Er føleren ved enheden nået ``depth`` over det, stopper varmepumpen selv –
+    og starter igen efter få minutter, igen og igen. Så holder styringen en rigtig pause i stedet: den slukker lige før
+    (``AIR_STOP_NEAR``) og starter først, når der er plads til en lang kørsel – føleren skal være faldet så meget, at den
+    også efter varmepumpens eget løft (``lift``) ligger ``AIR_RUN_ROOM`` under grænsen.
+    Mangler et rum varme (``need``), holdes ingen pause: stigen går op, og de øverste trin kører videre. Uden lært dybde
+    eller føler ved enheden kendes grænsen ikke – så styres der som før."""
+    if ref is None or depth is None:
+        return False, None, None
+    limit = round(top + depth - AIR_STOP_NEAR, 2)
+    start = round(limit - lift - AIR_RUN_ROOM, 2)
+    if need:
+        return False, limit, start
+    return (ref >= limit - 1e-9) if on else (ref > start + 1e-9), limit, start
 
 
 def split_label(label: str) -> tuple[str, float, str, str | None] | None:

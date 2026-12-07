@@ -596,6 +596,165 @@ async def test_air_source_gets_plan_and_command(ha: HomeAssistant) -> None:
     assert plan_now.state == "heat" and plan_now.attributes["kind"] == "air_air"
 
 
+async def test_air_rests_at_the_top_instead_of_the_units_own_stops(ha: HomeAssistant) -> None:
+    """Jævn drift (0.72.0): er der så varmt ved enheden, at varmepumpen selv ville stoppe på stigens højeste setpunkt (lært
+    af dens egne stop), holder styringen pause og starter først, når der er plads til en lang kørsel. Mangler et rum varme,
+    holdes ingen pause. Og en start og et stop varer nu mindst 60 og 30 min."""
+    now = time.time()
+    h0 = int(now // 3600 * 3600)
+    loc = dt_util.get_default_time_zone()
+    from datetime import datetime as _dt
+
+    items = [{"t": _dt.fromtimestamp(h0 + k * 3600, loc).strftime("%Y-%m-%dT%H"), "el": 1.0} for k in range(24)]
+    ha.states.async_set("sensor.pris", "1.0", {"timer": items})
+    ha.states.async_set("sensor.ude", "2.0", {"state_class": "measurement"})
+    ha.states.async_set("sensor.rum_2", "19.5", {"state_class": "measurement"})  # på gulvet: planen varmer, men rummet mangler ikke varme
+    clim = {"fan_modes": ["Auto", "Low", "Mid", "High"], "preset_modes": ["none", "quiet"], "swing_modes": ["Auto", "Up"],
+            "temperature": 20, "fan_mode": "Low"}
+    ha.states.async_set("climate.ll", "off", {**clim, "current_temperature": 23.0})
+    e = MockConfigEntry(domain=DOMAIN, title="Hus", version=2, data={**HOUSE, "price_entity": "sensor.pris"},
+                        subentries_data=[_sub(HYD, "source"), _sub({**AIR, "climate": "climate.ll"}, "source")])
+    e.add_to_hass(ha)
+    air = next(sid for sid, x in e.subentries.items() if x.data.get("source_type") == "air_air")
+    from homeassistant.config_entries import ConfigSubentry
+    ha.config_entries.async_add_subentry(e, ConfigSubentry(data={"name": "Loft", "temperature": "sensor.rum_2", "heat_source": air,
+                                                                 "minimum": 19.5, "maximum": 22.5}, subentry_type="room", title="Loft", unique_id=None))
+    assert await ha.config_entries.async_setup(e.entry_id)
+    await ha.async_block_till_done()
+    c = e.runtime_data
+    c.rooms["sensor.rum_2"] = {"value": 0.4, "r2": 0.6, "extra": {"sources": {"Luft-luft": {"now": 0.7, "delayed": 0.0}}, "accuracy_6h_k": 0.3}}
+    c._recent_sync = lambda s, a, b: ({}, {})
+    c.settings[f"{air}.air_sp_top"] = "21.0"
+    c.settings[f"{air}.air_fan_day"] = c.settings[f"{air}.air_fan_night"] = "High"
+    step = lambda: next(x for x in ha.states.async_all("sensor") if x.entity_id.endswith("ladder_step") or x.entity_id.endswith("air_step"))  # noqa: E731
+
+    async def replan(ref: float, room: float = 19.5) -> dict:
+        ha.states.async_set("climate.ll", ha.states.get("climate.ll").state, {**clim, "current_temperature": ref})
+        ha.states.async_set("sensor.rum_2", str(room), {"state_class": "measurement"})
+        await c.async_replan()
+        await ha.async_block_till_done()
+        return c.commands[air]
+
+    # dybden er ikke lært: der styres som før – planen varmer, og styringen står på tændt
+    d = await replan(23.0)
+    assert c.plans[air]["hours"][0]["heat_kw"] > 0 and d["on"] and d["rest"] is None
+    assert step().attributes["laveste_under_føleren"] == 1.5 and step().attributes["stopper_selv_under_føleren"] is None
+    # tre af varmepumpens egne stop med setpunktet ca. 1,5 °C under føleren: dybden er lært, laveste trin flytter op
+    c.air[air]["cyc"] = {"v": 1, "ref": None, "t": now, "stop": {"Mid": [[1, 1.6], [2, 1.5]], "High": [[3, 1.7]]}, "fald": {}}
+    c.commands[air]["since_onoff"] = c.commands[air]["last_change"] = now - 7200  # har kørt længe: må stoppe
+    d = await replan(23.0)
+    assert not d["on"] and d["rest"] == {"aktiv": True, "grænse": 22.5, "start_ved": 22.0, "rum_mangler_varme": False}
+    assert d["reason"].startswith("pause: varmt nok ved enheden (23,0 °C) til højeste setpunkt (21,0 °C) – kan starte igen ved 22,0")
+    v = step().attributes
+    assert v["grund"].startswith("pause: varmt nok ved enheden") and v["pause"]["aktiv"]
+    assert v["laveste_under_føleren"] == 1.0 and v["stopper_selv_under_føleren"] == 1.6 and v["stop_målt"] == 3
+    # stadig for varmt til en lang kørsel (over 22,0): pausen fortsætter, også når de 30 min. er gået
+    c.commands[air]["since_onoff"] = c.commands[air]["last_change"] = now - 7200
+    assert not (await replan(22.3))["on"]
+    # faldet til 22,0: der er plads – varmepumpen starter igen
+    d = await replan(22.0)
+    assert d["on"] and not d["rest"]["aktiv"]
+    # lige startet, og der bliver for varmt igen: en start kører mindst en halv time, før pausen må komme
+    d = await replan(22.6)
+    assert d["on"] and d["rest"]["aktiv"] and "30 min" in d["reason"]
+    # et rum under gulvet: ingen pause – stigen går op i stedet
+    c.commands[air]["since_onoff"] = c.commands[air]["last_change"] = now - 7200
+    d = await replan(23.0, room=19.0)
+    assert d["on"] and not d["rest"]["aktiv"] and d["rest"]["rum_mangler_varme"]
+    # planen stopper selv: en start holdes nu mindst 60 min. (før 30)
+    c.commands[air]["since_onoff"] = c.commands[air]["last_change"] = now - 2400  # 40 min. siden starten
+    d = await replan(21.0, room=24.0)
+    assert c.plans[air]["hours"][0]["heat_kw"] == 0 and d["on"] and "60 min" in d["reason"]
+
+
+async def test_air_learns_own_stops_and_lift_from_history(ha: HomeAssistant, monkeypatch) -> None:
+    """Jævn drift (0.72.0): varmepumpens egne stop (dybden) og følernes fald efter et stop (løftet) læses af historikken.
+    Styringens egne stop tæller ikke som varmepumpens. Planen regner fra temperaturen uden løftet, mens varmepumpen kører,
+    og dens mindste el pr. time er det, stigens laveste trin er målt til."""
+    from homeassistant.core import State
+
+    from custom_components.varmemodel import air_runtime
+
+    c, s, air = await _air_ref_entry(ha)
+    c.sources[air].conf = {**c.sources[air].conf, "el_power": "sensor.ll_effekt"}
+    c.settings[f"{air}.air_ref"] = "Loft"  # føleren ved enheden er rummets egen
+    now = float(int(time.time() // 60) * 60)
+    t0 = now - 6 * 3600
+    utc = dt_util.utc_from_timestamp
+    heat = {**LL_ATTRS, "temperature": 20.0, "fan_mode": "Mid", "current_temperature": 23.0}
+    # tændt i 3 timer, slukket af styringen i 1 time, tændt igen
+    rows = {"climate.ll": [State("climate.ll", "heat", heat, last_updated=utc(t0)),
+                           State("climate.ll", "off", heat, last_updated=utc(t0 + 3 * 3600)),
+                           State("climate.ll", "heat", heat, last_updated=utc(t0 + 4 * 3600))]}
+    own = (60, 90, 300)  # minutter efter t0, hvor varmepumpen selv stopper i tre minutter
+
+    def watts(k: int) -> float:
+        return 7.0 if any(m <= k < m + 3 for m in own) else 6.0 if 180 <= k < 240 else 330.0
+
+    def temp(k: int) -> float:  # føleren ved enheden: 21,6 mens den kører; falder 0,8 det første kvarter efter stoppet
+        return 21.6 if not 180 <= k < 250 else max(20.8, 21.6 - 0.8 * (k - 180) / 12)
+
+    rows["sensor.ll_effekt"] = [State("sensor.ll_effekt", str(watts(k)), last_updated=utc(t0 + 60 * k + 30)) for k in range(360)]
+    rows["sensor.rum_2"] = [State("sensor.rum_2", f"{temp(k):.2f}", last_updated=utc(t0 + 60 * k)) for k in range(360)]
+    rows["sensor.rum_3"] = [State("sensor.rum_3", "21.2", last_updated=utc(t0))]
+    asked: list[tuple[float, float]] = []
+
+    def fake(_hass, start, end, entity_ids, **_kw):
+        asked.append((start.timestamp(), end.timestamp()))
+        out = {}
+        for e in entity_ids:
+            before = [z for z in rows.get(e, []) if z.last_updated < start]
+            out[e] = before[-1:] + [z for z in rows.get(e, []) if start <= z.last_updated <= end]
+        return out
+
+    monkeypatch.setattr(air_runtime.history, "get_significant_states", fake)
+    await c._air_cycle_learn(s, "climate.ll", now)  # noqa: SLF001
+    cyc = c.air[air]["cyc"]
+    # første gang: de seneste døgn. Tre egne stop med setpunktet 1,6 °C under føleren – styringens stop kl. +3 t er ikke med
+    assert asked[0][1] - asked[0][0] > 4 * 86400
+    assert cyc["stop"] == {"Mid": [[t0 + 60 * m, 1.6] for m in own]} and cyc["ref"] == "sensor.rum_2"
+    # faldet efter styringens stop: 0,8 °C ved føleren ved enheden, intet i det andet rum
+    assert cyc["fald"] == {"sensor.rum_2": [[t0 + 3 * 3600, 0.8]], "sensor.rum_3": [[t0 + 3 * 3600, 0.0]]}
+    assert c._air_depth(c.air[air]) == (1.6, 3) and c._air_lift(c.air[air], "sensor.rum_2") == 0.8  # noqa: SLF001
+    # samme historik igen: inden for 10 min. læses der ikke, og senere lægges de samme hændelser ikke til én gang til
+    n = len(asked)
+    await c._air_cycle_learn(s, "climate.ll", now + 60)  # noqa: SLF001
+    assert len(asked) == n
+    await c._air_cycle_learn(s, "climate.ll", now + 900)  # noqa: SLF001
+    assert len(asked) > n and asked[-1][1] - asked[-1][0] < 86400 and c.air[air]["cyc"]["stop"] == cyc["stop"]
+    assert c.air[air]["cyc"]["fald"] == cyc["fald"]
+    # en ny føler ved enheden: det lærte hører til den gamle – der læres forfra
+    c.settings[f"{air}.air_ref"] = "Reposen"
+    await c._air_cycle_learn(s, "climate.ll", now + 1000)  # noqa: SLF001
+    assert c.air[air]["cyc"]["ref"] == "sensor.rum_3"
+    assert c.air[air]["cyc"]["stop"] == {"Mid": [[t0 + 60 * m, 1.2] for m in own]}  # målt fra den nye føler: 21,2 − 20,0
+    c.settings[f"{air}.air_ref"] = "Loft"
+    await c._air_cycle_learn(s, "climate.ll", now + 2000)  # noqa: SLF001
+    assert c.air[air]["cyc"]["stop"] == cyc["stop"]
+    # Planen: mens varmepumpen kører, regnes rummet fra målingen uden løftet – og ikke, når den har stået længe
+    c.rooms["sensor.rum_2"] = {"value": 0.4, "r2": 0.6, "extra": {"sources": {"Luft-luft": {"now": 0.7, "delayed": 0.0}}, "accuracy_6h_k": 0.3}}
+    ha.states.async_set("sensor.rum_2", "21.6", {"state_class": "measurement"})
+    ha.states.async_set("climate.ll", "heat", heat)
+    c.commands[air] = {"on": True, "since_onoff": now - 7200, "last_change": now - 7200}
+    await c.async_replan()
+    await ha.async_block_till_done()
+    assert c.plans[air]["løft"] == {"Loft": 0.8} and c.air_plan_inputs[air][1][0].t_now == 20.8
+    assert c.air_plan_inputs[air][4]["running"] is True
+    ha.states.async_set("climate.ll", "off", heat)
+    c.commands[air] = {"on": False, "since_onoff": now - 7200, "last_change": now - 7200}
+    await c.async_replan()
+    await ha.async_block_till_done()
+    assert c.plans[air]["løft"] is None and c.air_plan_inputs[air][1][0].t_now == 21.6 and not c.air_plan_inputs[air][4]["running"]
+    # Planens mindste el pr. time: det, stigens laveste trin er målt til (før: kvartilen af de seneste timers forbrug,
+    # som også tæller timer, hvor varmepumpen kun kørte en del af tiden)
+    assert c.air[air]["low_w"] is None and c.plans[air]["e_min"] == 0.3  # intet målt endnu: standarden
+    c.air[air]["wsp"], c.air[air]["wsp_n"] = {"Mid|20.5": 410, "High|20.5": 450, "Mid|21.5": 520}, {"Mid|20.5": 5, "High|20.5": 5, "Mid|21.5": 5}
+    await c.async_replan()  # stigen regner sit laveste trin …
+    await c.async_replan()  # … og næste plan bruger det
+    await ha.async_block_till_done()
+    assert c.air[air]["low_w"] == 410 and c.plans[air]["e_min"] == 0.41 and c.plans[air]["e_max"] >= 0.61
+
+
 async def test_air_ladder_shadow_and_control(ha: HomeAssistant) -> None:
     """Luft-luft med klimaentitet: stigen regnes i skygge (ingen skrivning); med »Varmemodel styrer« skrives trinnet."""
     now = time.time()
@@ -4170,6 +4329,13 @@ async def test_economy_keeps_trying_a_lower_step(ha: HomeAssistant) -> None:
         p.hours[0]["el_kw"] = 5.0  # planens el-mål: stigens top – i økonomi ingen bund, når rummene er over målet
         t = time.time()
         first = c._air_step(s, "climate.ll", p, ok, True, False, t)["step"]  # noqa: SLF001
+        if prio == "economy":
+            # (0.72.0) en start, mens rummene har overskud, begynder på laveste trin: der skal holdes, ikke hentes ind
+            assert first == 0 and "laveste trin" in c.air[air]["view"]["grund"]
+            # … og står varmepumpen på et højere trin (fx efter »jeg fryser«), går økonomi ned derfra
+            rows = c.air[air]["view"]["trin_liste"]
+            first = len(rows) - 1
+            c.air[air]["rung"] = f"{rows[first]['blæser']} +{rows[first]['niveau']:.1f}"
         c.air[air]["changed"] = t - DOWN_GAP - 10
         c._air_step(s, "climate.ll", p, ok, True, False, t + 1)  # noqa: SLF001
         d = c._air_step(s, "climate.ll", p, ok, True, False, t + DOWN_HOLD + 5)  # noqa: SLF001
