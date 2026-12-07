@@ -896,6 +896,104 @@ def fit_cop_loss(steady: Fit, five: dict[int, dict[str, float | None]], comp: li
                 "value_is": "% ekstra el mod målt stabil drift for samme varme (opstart, afrimning og standby)"})
 
 
+# Hvad en start koster (0.75.0). En kørsel er kompressorens perioder med højst ``START_PAUSE`` sekunder imellem – en
+# afrimning deler den ikke. Opstarten er de første ``START_WAIT`` sekunder (som i ``steady_slots``), efterløbet de
+# ``START_AFTER`` sekunder efter stoppet, hvor pumpen flytter rørenes varme ind i huset. Tallet bruges efter
+# ``START_MIN_N`` målte starter, og en kørsel tæller først, når den har ``START_MIN_STEADY`` kWh el i stabil drift at
+# måle sin egen COP på.
+START_PAUSE = 1200
+START_WAIT = 600
+START_AFTER = 900
+START_MIN_N = 5
+START_MIN_STEADY = 0.3
+START_KEEP_DAYS = 30  # så længe gemmes en målt start: tallet følger med, når rør og pumper bygges om
+START_COP_RANGE = (1.0, 10.0)  # en kørsel med en COP uden for det er en målefejl, ikke en start
+
+
+def start_runs(q5: dict[int, float | None], e5: dict[int, float | None], comp: list[tuple[float, float]],
+               defrost: list[tuple[float, float]], dhw: list[tuple[float, float]], end: float,
+               pause: int = START_PAUSE, wait: int = START_WAIT, after: int = START_AFTER) -> dict[int, list[float]]:
+    """Husets starter, målt én for én: {kørslens start: [ekstra el i alt, i opstarten, i efterløbet, kørslens COP]}.
+
+    For hver kørsel med mindst ``pause`` sekunders stilstand før og efter: el og varme fra 2 minutter før start til
+    ``wait`` efter (opstarten) og fra stoppet til ``after`` efter (efterløbet), sat mod hvad den samme varme havde kostet
+    ved kørslens egen COP i stabil drift (rumvarme, uden afrimninger og varmt vand): ekstra el = el − varme ÷ COP (kWh
+    el). Efterløbet er som regel negativt: varmen i rørene kommer huset til gode uden kompressor. En kørsel, der
+    begynder eller slutter med varmt vand, tæller ikke.
+
+    ``q5``/``e5``: varme og el (kWh) pr. 5 minutter – varmen i planens enhed (rørfølernes, når kilden har dem)."""
+    def tot(d: dict[int, float | None], a: int, b: int) -> float | None:
+        s = 0.0
+        for t in range(a, b, 300):
+            v = d.get(t)
+            if v is None:
+                return None
+            s += v
+        return s
+
+    def hit(a: float, b: float, ivs: list[tuple[float, float]]) -> bool:
+        return any(x < b and y > a for x, y in ivs)
+
+    runs: list[list[tuple[float, float]]] = []
+    for a, b in sorted(comp):
+        if runs and a - runs[-1][-1][1] < pause:
+            runs[-1].append((a, b))
+        else:
+            runs.append([(a, b)])
+    known = [t for t, v in e5.items() if v is not None]
+    out: dict[int, list[float]] = {}
+    if not known:
+        return out
+    first = min(known)
+    for run in runs:
+        a, b = run[0][0], run[-1][1]
+        s0, s1 = int((a - 120) // 300 * 300), int(-(-(a + wait) // 300) * 300)
+        t0, t1 = int(b // 300 * 300), int(-(-(b + after) // 300) * 300)
+        # stilstanden før og efterløbet skal ligge i målingerne – og ingen afrimning eller varmt vand i opstarten, i den
+        # sidste halve time før stoppet eller i efterløbet (varmt vand midt i kørslen gør ikke noget: de portioner er
+        # bare ikke med i kørslens stabile drift)
+        if (a - pause < first or t1 > end or hit(s0, s1, dhw) or hit(b - 1800, t1, dhw)
+                or hit(s0, s1, defrost) or hit(t0, t1, defrost)):
+            continue
+        qs = es = 0.0
+        for x, y in run:
+            st = x
+            for dx, dy in [*sorted(d for d in [*defrost, *dhw] if d[0] < y and d[1] > x), (y, y)]:
+                t = int(-(-(st + wait) // 300) * 300)
+                while t + 300 <= min(dx, y):
+                    q, e = q5.get(t), e5.get(t)
+                    if q is not None and e is not None and e > 0 and t >= s1:
+                        qs, es = qs + q, es + e
+                    t += 300
+                st = max(st, dy)
+        if es < START_MIN_STEADY or not START_COP_RANGE[0] <= qs / es <= START_COP_RANGE[1]:
+            continue
+        cop = qs / es
+        q0, e0, q1, e1 = tot(q5, s0, s1), tot(e5, s0, s1), tot(q5, t0, t1), tot(e5, t0, t1)
+        if q0 is None or e0 is None or q1 is None or e1 is None:
+            continue
+        x0, x1 = e0 - q0 / cop, e1 - q1 / cop
+        out[int(a)] = [round(x0 + x1, 4), round(x0, 4), round(x1, 4), round(cop, 3)]
+    return out
+
+
+def fit_start_loss(rows: list[list[float]], min_n: int = START_MIN_N) -> Fit:
+    """Hvad en start koster i el ud over stabil drift (kWh el) – medianen over husets målte starter (``start_runs``).
+    Aldrig under 0: er der intet at måle, koster en start ingenting i planen."""
+    xs = [float(r[0]) for r in rows if r and r[0] is not None]
+    n = len(xs)
+    if n < min_n:
+        return Fit(None, n, note=f"for få målte starter ({n} af {min_n}) – kræver stilstand før og efter og ingen varmt vand i kørslen")
+    med = quantile(xs, 0.5) or 0.0
+    return Fit(round(max(0.0, med), 3), n, None, None, None, None, "fit",
+               {"starter": n, "median": round(med, 3), "nedre": round(quantile(xs, 0.25) or 0.0, 3),
+                "øvre": round(quantile(xs, 0.75) or 0.0, 3),
+                "opstart": round(quantile([float(r[1]) for r in rows], 0.5) or 0.0, 3),
+                "efterløb": round(quantile([float(r[2]) for r in rows], 0.5) or 0.0, 3),
+                "cop_stabil": round(quantile([float(r[3]) for r in rows], 0.5) or 0.0, 2),
+                "value_is": "kWh el en start koster ud over stabil drift (opstart og efterløb) – median over husets starter"})
+
+
 def cop_today(five: dict[int, dict[str, float | None]], comp: list[tuple[float, float]],
               defrost: list[tuple[float, float]], dhw: list[tuple[float, float]], steady: Fit | None) -> dict[str, Any] | None:
     """COP fra 5-minutters portioner (i dag eller en hel periode): samlet, uden varmt vand, stabil drift

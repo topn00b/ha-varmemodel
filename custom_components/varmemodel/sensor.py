@@ -43,7 +43,7 @@ from .zones import next_change, schedule_string
 from .coordinator import SourceState, VarmemodelCoordinator, after_red
 from .entity import VarmemodelEntity
 
-PRECISION = {"heat_loss": 0, "cop_steady": 2, "cop_loss": 1, "emission": 3, "max_power": 2, "min_power": 2,
+PRECISION = {"heat_loss": 0, "cop_steady": 2, "cop_loss": 1, "start_loss": 3, "emission": 3, "max_power": 2, "min_power": 2,
              "flow_learned": 1, "floor": 1, "defrost": 2, "cooling": 0, "wind_effect": 1, "out_gain": 1, "heat_unit": 3}
 
 

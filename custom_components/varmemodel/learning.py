@@ -25,6 +25,7 @@ from .calibration import (
     Hour,
     RoomHour,
     Slot,
+    START_KEEP_DAYS,
     blocks_ready_at,
     calibrate,
     daily_cop,
@@ -36,9 +37,11 @@ from .calibration import (
     fit_cop_steady,
     fit_lift,
     fit_room,
+    fit_start_loss,
     guard,
     pool_out_gain,
     share_ready_at,
+    start_runs,
     steady_slots,
     sun_factor,
     validate_room,
@@ -364,8 +367,14 @@ class Learning:
                     # Timer, hvor Varmemodel selv satte fremløbet, tæller ikke med i husets eget fremløb (planens loft)
                     fits = await self.hass.async_add_executor_job(
                         partial(calibrate, hours, *self.plant(), flow_skip=self._flow_own(s)))
-                    steady, loss, lift = await get_instance(self.hass).async_add_executor_job(self._steady_sync, s)
+                    steady, loss, lift, starts = await get_instance(self.hass).async_add_executor_job(self._steady_sync, s)
                     fits["cop_steady"], fits["cop_loss"] = steady, loss
+                    # Hvad en start koster (0.75.0): de målte starter lægges til de gemte (i hovedtråden), og tallet er
+                    # medianen over dem alle
+                    s.starts.update(starts)
+                    cut = time.time() - START_KEEP_DAYS * 86400
+                    s.starts = {k: v for k, v in s.starts.items() if int(k) >= cut}
+                    fits["start_loss"] = fit_start_loss(self._good_starts(s))
                     if getattr(s, "heat_unit", None) is not None:
                         fits["heat_unit"] = s.heat_unit  # rørfølernes varme ÷ varmemålerens (0.71.0)
                     if lift:
@@ -554,7 +563,7 @@ class Learning:
         prev = s.accepted.get(key)
         if self.mode == MODE_FROZEN and prev:
             return
-        if key in ("cop_loss", "out_gain", "min_power") or (key == "floor" and fit.value is not None):
+        if key in ("cop_loss", "out_gain", "min_power", "start_loss") or (key == "floor" and fit.value is not None):
             # Ekstra el er en måling (målt mod målt), ikke en model: ingen ±10 %-grænse. Det samme gælder varmepumpens laveste
             # stabile effekt (0.73.0): den laveste effekt, den har holdt i hele timer. Gulvets lager (0.70.0) er tre tal, der
             # hører sammen og findes på et net af værdier – de følger tilpasningen, når den er god nok (ellers beholdes de).
@@ -701,14 +710,20 @@ class Learning:
         day = lambda ts: dt_util.as_local(dt_util.utc_from_timestamp(ts)).date().isoformat()  # noqa: E731
         return [Slot(int(k), *v) for k, v in s.slots.items() if not hd or (hd.get(day(int(k))) or {}).get("ok", True)]
 
-    def _steady_sync(self, s: SourceState) -> tuple[Fit, Fit, list[list[float]]]:
+    def _good_starts(self, s: SourceState) -> list[list[float]]:
+        """Kildens målte starter – uden dage med brud i varmemålingen (som ``_good_slots``)."""
+        hd = getattr(s, "heat_days", None) or {}
+        day = lambda ts: dt_util.as_local(dt_util.utc_from_timestamp(ts)).date().isoformat()  # noqa: E731
+        return [v for k, v in s.starts.items() if not hd or (hd.get(day(int(k))) or {}).get("ok", True)]
+
+    def _steady_sync(self, s: SourceState) -> tuple[Fit, Fit, list[list[float]], dict[str, list[float]]]:
         """5-minutters portioner fra de seneste 14 dage lægges til de gemte; COP regnes på alle. Sidst i svaret: løftet
         (fremløbsmål − retur) → effekt for de portioner, hvor returen og målet kendes (tom uden returføler eller mål)."""
         heat, el, flow, comp_id = s.eid(CONF_HEAT), s.eid(CONF_ELECTRICITY), s.eid(CONF_FLOW), s.eid(CONF_COMPRESSOR)
         out = self._id(CONF_OUTDOOR)
         if not (heat and el and out and flow and comp_id):
             note = "kræver varme, el, ude, fremløb og kompressor"
-            return Fit(None, 0, note=note), Fit(None, 0, note=note), []
+            return Fit(None, 0, note=note), Fit(None, 0, note=note), [], {}
         end = dt_util.utcnow()
         start = end - timedelta(days=BACKFILL_DAYS)
         ret_id = s.eid(CONF_RETURN)
@@ -742,7 +757,29 @@ class Learning:
             lift = fit_lift([replace(x, q=x.q * hu) for x in good if x.ts in ret5], ret5, self._target_series_sync(s, start, end))
         except Exception:  # noqa: BLE001 – løftet er et tillæg; kalibreringen må ikke vælte på det
             _LOGGER.debug("%s: løftet kunne ikke læres", s.name, exc_info=True)
-        return steady, fit_cop_loss(steady, five, comp, defrost, dhw), lift
+        starts: dict[str, list[float]] = {}
+        try:
+            # Hvad en start koster (0.75.0): opstart og efterløb mod kørslens egen stabile drift. Varmen i planens enhed:
+            # rørfølernes minut for minut (også efter stoppet, hvor pumpen flytter rørenes varme ind), ellers varmemålerens
+            e5 = {t: r.get("e") for t, r in five.items()}
+            if self._pipes(s):
+                unit = getattr(self.hass.states.get(s.eid(CONF_FLOW_RATE) or ""), "attributes", {}).get("unit_of_measurement")
+
+                def series(eid: str | None, lpm: bool = False) -> list[tuple[float, float | None]]:
+                    res = history.get_significant_states(self.hass, start, end, [eid], include_start_time_state=True,
+                                                         significant_changes_only=False, no_attributes=True) if eid else {}
+                    pts = [(max(x.last_updated, start).timestamp(), _num(x.state)) for x in res.get(eid, []) if isinstance(x, State)]
+                    return [(t, flow_lpm(v, unit)) for t, v in pts] if lpm else pts
+
+                q5 = agg.heat_by_slot(series(s.eid(CONF_FLOW_RATE), True), series(s.eid(CONF_PIPE_HP_OUT)),
+                                      series(s.eid(CONF_PIPE_HP_IN)), start.timestamp(), end.timestamp(), 300,
+                                      WATER_KJ_PER_L_K, HEAT_FLOW_MIN_LPM)
+            else:
+                q5 = {t: r.get("q") for t, r in five.items()}
+            starts = {str(k): v for k, v in start_runs(q5, e5, comp, defrost, dhw, end.timestamp()).items()}
+        except Exception:  # noqa: BLE001 – startens pris er et tillæg; kalibreringen må ikke vælte på den
+            _LOGGER.debug("%s: startens pris kunne ikke måles", s.name, exc_info=True)
+        return steady, fit_cop_loss(steady, five, comp, defrost, dhw), lift, starts
 
     def _target_series_sync(self, s: SourceState, start: datetime, end: datetime) -> list[tuple[float, float]]:
         """Fremløbsmålet, som det har stået i varmepumpen: trinserie [(tid, °C)] fra historikken (climate: attributten

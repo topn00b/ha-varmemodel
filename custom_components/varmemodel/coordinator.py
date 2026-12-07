@@ -1333,6 +1333,8 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
                 floor=(lambda fx: (float(fx["c"]), float(fx["h"]), float(fx["kp"]))
                        if all(_num(fx.get(k)) and float(fx[k]) > 0 for k in ("c", "h", "kp")) else None)(
                            (a.get("floor") or {}).get("extra") or {}),
+                # Hvad en start koster i el (0.75.0): husets egen måling – uden den gælder planens faste startpris
+                start_kwh=_num((a.get("start_loss") or {}).get("value")),
             )
             rooms: list[PlanRoom] = []  # rum med komfortgulv: styrer planen
             show: list[PlanRoom] = []  # alle varmekildens rum: forudsiges og vises

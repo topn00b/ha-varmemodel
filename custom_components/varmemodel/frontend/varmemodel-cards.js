@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.74.0';
+  const VERSION = '0.75.0';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -82,7 +82,7 @@
   // Navnene på de tal, der kan mangle (sensor.*_status → venter)
   const WAIT_NAMES = { wind_effect: 'vind og sol for huset', sun: 'sol i rummene', heat_loss: 'husets varmetab', emission: 'gulvenes afgivelse',
     max_power: 'største effekt', min_power: 'laveste effekt', flow_learned: 'lært fremløb', floor: 'gulvets varmelager', defrost: 'afrimning', cooling: 'husets afkøling',
-    cop_steady: 'COP i stabil drift', cop_loss: 'ekstra el ved start og stop', heat_unit: 'rørfølernes varme mod varmemålerens',
+    cop_steady: 'COP i stabil drift', cop_loss: 'ekstra el ved start og stop', start_loss: 'ekstra el pr. start', heat_unit: 'rørfølernes varme mod varmemålerens',
     out_gain: 'varme pr. kWh el efter udetemperaturen' };
   const when = (iso) => { const d = new Date(iso); return isNaN(d) ? '–' : `${dayTxt(d)}kl. ${hh(d.getHours())}${d.getMinutes() ? ':' + hh(d.getMinutes()) : ''}`; };
   const whenM = (iso) => { const d = new Date(iso); return isNaN(d) ? '–' : `${dayTxt(d)}kl. ${hh(d.getHours())}:${hh(d.getMinutes())}`; };
@@ -803,6 +803,13 @@
         }
       }
       o += row('Ekstra el ved opstart, afrimning og standby (10 dage)', V(h, s.e('cop_loss'), 1, '%'));
+      { // Hvad en start koster (0.75.0): målt på husets egne starter – planen regner med det, når den vælger mellem én lang og to korte kørsler
+        const sl = s.e('start_loss'), la = at(h, sl);
+        if (sv(h, sl) !== null) {
+          const tip = `Opstarten (de første 10 minutter) og efterløbet efter stoppet, sat mod kørslens egen stabile drift. Median over ${fmt(la.starter, 0)} starter med stilstand før og efter og uden varmt vand: opstarten ${fmt(la.opstart, 2)} kWh el, efterløbet ${fmt(la['efterløb'], 2)} kWh el (midterste halvdel ${fmt(la.nedre, 2)} til ${fmt(la['øvre'], 2)}).`;
+          o += row('En start koster', `${M(h, sl, 2, 'kWh el')} <span class="mut sm" title="${esc(tip)}">målt på ${fmt(la.starter, 0)} starter</span>`);
+        }
+      }
       o += row('Afrimninger pr. kompressortime', V(h, s.e('defrost'), 2));
       o += '</div>' + copBars(ya['seneste_14_døgn'] || [], y);
       o += '<div class="h2">Bygning</div><div class="grid">';

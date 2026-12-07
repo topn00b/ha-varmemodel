@@ -959,3 +959,52 @@ def test_room_model_with_heat_per_kwh_following_the_outdoor_temperature() -> Non
            for h in hours]
     both = fit_room(two, run_keys={"Enhed"}, out_gain={"Enhed": (0.03, 4.0)}).extra["sources"]
     assert "out_gain" in both["Enhed"] and "out_gain" not in both["Gulv"]
+
+
+def test_start_runs_measure_what_a_start_costs() -> None:
+    """Hvad en start koster (0.75.0): opstarten (2 minutter før til 10 minutter efter start) og efterløbet (15 minutter efter
+    stop) sættes mod kørslens egen COP i stabil drift – ekstra el = el − varme ÷ COP. En genstart efter en kort pause er
+    samme kørsel; kørsler, der begynder eller slutter med varmt vand, uden målt stilstand før eller uden efterløb i
+    målingerne, tæller ikke."""
+    from custom_components.varmemodel.calibration import fit_start_loss, start_runs
+
+    t0 = 1_700_000_100 // 300 * 300
+    slot = lambda i: t0 + i * 300  # noqa: E731
+    e5 = {slot(i): 0.001 for i in range(96)}  # standby
+    q5 = {slot(i): 0.0 for i in range(96)}
+    for i in range(12, 36):  # en kørsel på to timer, COP 3,5 i stabil drift
+        e5[slot(i)], q5[slot(i)] = 0.1, 0.35
+    q5[slot(12)], q5[slot(13)] = 0.15, 0.25  # opstarten giver 0,30 kWh varme for lidt
+    q5[slot(36)] = 0.07  # efterløbet: rørenes varme kommer ind uden kompressor
+    comp = [(slot(12), slot(36))]
+    rows = start_runs(q5, e5, comp, [], [], slot(96))
+    x0 = 0.201 - 0.40 / 3.5  # portionerne 11–13: 0,201 kWh el og 0,40 kWh varme
+    x1 = 0.003 - 0.07 / 3.5  # portionerne 36–38
+    assert list(rows) == [slot(12)]
+    assert rows[slot(12)] == [round(x0 + x1, 4), round(x0, 4), round(x1, 4), 3.5]
+    # en genstart efter 10 minutter (fx efter en afrimning) er samme kørsel – afrimningen tæller ikke som stabil drift
+    again = [(slot(12), slot(24)), (slot(26), slot(36))]
+    e5b, q5b = dict(e5), dict(q5)
+    e5b[slot(24)] = e5b[slot(25)] = 0.05
+    q5b[slot(24)] = q5b[slot(25)] = -0.2
+    r2 = start_runs(q5b, e5b, again, [(slot(24), slot(26))], [], slot(96))
+    assert list(r2) == [slot(12)] and r2[slot(12)] == rows[slot(12)]
+    # varmt vand midt i kørslen: de portioner (og de 10 minutter efter) er bare ikke med i den stabile drift
+    e5c, q5c = dict(e5), dict(q5)
+    for i in (20, 21, 22, 23):
+        e5c[slot(i)], q5c[slot(i)] = 0.3, 0.6
+    assert start_runs(q5c, e5c, comp, [], [(slot(20), slot(22))], slot(96)) == rows
+    # varmt vand i opstarten eller op til stoppet, ingen målt stilstand før, eller efterløbet uden for målingerne: ingen måling
+    assert start_runs(q5, e5, comp, [], [(slot(12), slot(13))], slot(96)) == {}
+    assert start_runs(q5, e5, comp, [], [(slot(31), slot(33))], slot(96)) == {}
+    assert start_runs({k: v for k, v in q5.items() if k >= slot(10)}, {k: v for k, v in e5.items() if k >= slot(10)}, comp, [], [], slot(96)) == {}
+    assert start_runs(q5, e5, comp, [], [], slot(37)) == {}
+    assert start_runs(q5, e5, [(slot(12), slot(15))], [], [], slot(96)) == {}  # for kort til at måle sin egen stabile drift
+    # tallet: medianen over starterne, først efter fem, og aldrig under 0
+    few = fit_start_loss([[0.08, 0.1, -0.02, 3.5]] * 4)
+    assert few.value is None and few.n == 4 and "4 af 5" in few.note
+    f = fit_start_loss([[x, x + 0.02, -0.02, 3.5] for x in (0.05, 0.07, 0.08, 0.11, 0.30)])
+    assert f.value == 0.08 and f.n == 5 and f.source == "fit"
+    assert f.extra["starter"] == 5 and f.extra["opstart"] == 0.1 and f.extra["efterløb"] == -0.02 and f.extra["nedre"] == 0.07
+    assert fit_start_loss([[-0.03, 0.0, -0.03, 3.5]] * 6).value == 0.0
+

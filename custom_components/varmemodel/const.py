@@ -82,6 +82,7 @@ FIT_KEYS: dict[str, str | None] = {
     "heat_loss": "W/K",
     "cop_steady": None,
     "cop_loss": "%",
+    "start_loss": "kWh",
     "emission": "kW/K",
     "max_power": "kW",
     "min_power": "kW",

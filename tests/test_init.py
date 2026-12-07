@@ -2810,6 +2810,43 @@ async def test_learned_flow_ignores_hours_steered_by_varmemodel(ha: HomeAssistan
     assert abs(fl["value"] - 35.0) < 0.05 and abs(fl["extra"]["slope"] + 0.5) < 0.01 and "egen styring" in fl["note"]
 
 
+async def test_start_loss_is_learned_stored_and_used_by_the_plan(ha: HomeAssistant) -> None:
+    """Hvad en start koster (0.75.0): nattens målte starter lægges til de gemte, tallet (medianen) bliver en føler og går
+    med i planens model – starter på en dag med brud i varmemålingen tæller ikke, og gamle starter ryddes."""
+    c, s = await _lv_entry(ha)
+    now = int(time.time())
+    real = c._steady_sync  # noqa: SLF001
+    day = lambda ts: dt_util.as_local(dt_util.utc_from_timestamp(ts)).date().isoformat()  # noqa: E731
+    night = {str(now - (i + 1) * 86400): [round(0.08 + 0.01 * i, 4), 0.1, -0.02, 3.5] for i in range(6)}
+
+    def fake(src):
+        steady, loss, lift, _ = real(src)
+        return steady, loss, lift, dict(night)
+
+    c._steady_sync = fake  # noqa: SLF001
+    s.starts = {str(now - 200 * 86400): [9.9, 9.9, 0.0, 3.0]}  # for gammel: ryddes
+    await c.async_replan()
+    await ha.async_block_till_done()
+    assert c.plan_inputs[s.sid][1].start_kwh is None  # ikke lært endnu: planens faste startpris gælder
+    await c.async_calibrate()
+    await ha.async_block_till_done()
+    assert s.starts == night and s.as_store()["starts"] == night
+    a = s.accepted["start_loss"]
+    assert a["value"] == 0.105 and a["n"] == 6 and a["source"] == "fit" and a["extra"]["starter"] == 6
+    st = next(x for x in ha.states.async_all("sensor") if x.entity_id.endswith("extra_electricity_per_start"))
+    assert float(st.state) == 0.105 and st.attributes["unit_of_measurement"] == "kWh" and st.attributes["opstart"] == 0.1
+    await c.async_replan()
+    await ha.async_block_till_done()
+    assert c.plan_inputs[s.sid][1].start_kwh == 0.105
+    # et døgn med brud i varmemålingen: dets start tæller ikke
+    s.heat_days = {day(now - 86400): {"ok": False}}
+    assert len(c._good_starts(s)) == 5 and night[str(now - 86400)] not in c._good_starts(s)  # noqa: SLF001
+    # og de målte starter følger med ved en genindlæsning
+    t = type(s)(s.sid, s.name, s.kind, s.conf)
+    t.load(s.as_store())
+    assert t.starts == night
+
+
 async def test_low_flow_at_the_ceiling_says_so(ha: HomeAssistant) -> None:
     """Søg laveste: beder et rum om mere, mens målet står ved loftet, loves ingen hævning (»Hæver til 36 °C kl. 04:15« stod
     der natten 25/11-2026, mens loftet var 34 °C) – status »loft« og teksten siger, at loftet holder; og når loftet er

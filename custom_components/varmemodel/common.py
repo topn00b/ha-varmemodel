@@ -71,6 +71,7 @@ class SourceState:
     accepted: dict[str, dict[str, Any]] = field(default_factory=dict)
     fits: dict[str, dict[str, Any]] = field(default_factory=dict)
     slots: dict[str, list[float]] = field(default_factory=dict)
+    starts: dict[str, list[float]] = field(default_factory=dict)  # husets målte starter (``start_runs``, 0.75.0)
     daily: dict[str, Any] = field(default_factory=dict)
     today: dict[str, Any] = field(default_factory=dict)  # dagens COP, regnes hver time
     health: dict[str, Any] = field(default_factory=dict)  # dagens driftstal (starter, korte kørsler, afrimninger …)
@@ -84,7 +85,8 @@ class SourceState:
         return self.conf.get(key) or None
 
     def as_store(self) -> dict[str, Any]:
-        return {"collected": self.collected, "accepted": self.accepted, "fits": self.fits, "slots": self.slots, "daily": self.daily,
+        return {"collected": self.collected, "accepted": self.accepted, "fits": self.fits, "slots": self.slots, "starts": self.starts,
+                "daily": self.daily,
                 "today": {"t": round(time.time()), "v": self.today, "h": self.health, "i": self.ice}}
 
     def load(self, d: dict[str, Any]) -> None:
@@ -92,6 +94,7 @@ class SourceState:
         self.accepted = d.get("accepted", {})
         self.fits = d.get("fits", {})
         self.slots = d.get("slots", {})
+        self.starts = d.get("starts", {})
         self.daily = d.get("daily", {})
         # Dagens tal vises straks efter en genstart eller genindlæsning (regnes ellers først efter halvandet minut)
         td = d.get("today") or {}

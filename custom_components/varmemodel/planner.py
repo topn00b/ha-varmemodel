@@ -121,6 +121,9 @@ class SourceModel:
     # Fremløbet i en time = rum + gulvets temperatur over rummet (den varme, der er lagt i det) + effekt × det sidste tal.
     # None: fremløbet regnes som i ligevægt (rum + effekt ÷ gulvets afgivelse) – for højt i korte og kraftige kørsler.
     floor: tuple[float, float, float] | None = None
+    # Hvad en start koster i el ud over stabil drift (kWh el, 0.75.0) – målt på husets egne starter
+    # (``calibration.start_runs``). None: ikke lært endnu, så tæller en start ``START_KR`` i søgningen.
+    start_kwh: float | None = None
 
 
 @dataclass
@@ -258,9 +261,10 @@ FULL_KEEP = 0.5
 # egne timer (0.73.0): gulvets forsinkede varme fra de sidste timer virker først efter planens slutning – uden det ser
 # varme sidst i planen gratis ud at flytte frem, og en plan, der tømmer sine sidste timer, ser billigere ud, end den er
 TAIL_H = 6
-# En start koster (0.73.0): slid på kompressoren og den dårlige virkningsgrad i de første minutter. Når planen søger en
-# billigere fordeling, tæller hver start så mange kr – og en pause på højst ``GAP_MAX_H`` timer mellem to kørsler lukkes
-# med varmepumpens laveste effekt, når det er billigere end starten (samme pris som luft-luft-planens ``AIR_START_KR``)
+# En start koster: de første minutter giver mindre varme for strømmen, og rørene skal varmes op igen. Når planen søger
+# en billigere fordeling, tæller hver start det, huset selv har målt (0.75.0: ``SourceModel.start_kwh`` kWh el til
+# timens pris) – og en pause på højst ``GAP_MAX_H`` timer mellem to kørsler lukkes med varmepumpens laveste effekt,
+# når det er billigere end starten. ``START_KR`` gælder kun, indtil huset har målt sine egne starter (0.73.0)
 START_KR = 1.0
 GAP_MAX_H = 3
 # Så mange gennemregninger af rummene må forsøget højst bruge pr. plan (typisk 100–250; ca. 0,4 ms stykket): løber det
@@ -1165,18 +1169,21 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
                 slab_update()
                 return sum(hours[i].price * el(i, q[i]) for i in free if q[i] > 0)
 
-            def run_starts() -> int:
-                """Antal gange kompressoren skal starte i planen (en kørsel, der fortsætter fra nu, er ingen start)."""
-                c, on = 0, ran_before
-                for v in q:
-                    c += v > 1e-9 and not on
+            def start_cost() -> float:
+                """Det, planens starter koster (kr): husets målte ekstra el pr. start til prisen i den time, kørslen
+                begynder – eller ``START_KR`` pr. start, indtil tallet er lært. En kørsel, der fortsætter fra nu, er
+                ingen start."""
+                c, on = 0.0, ran_before
+                for i, v in enumerate(q):
+                    if v > 1e-9 and not on:
+                        c += START_KR if model.start_kwh is None else model.start_kwh * hours[i].price
                     on = v > 1e-9
                 return c
 
             def score() -> float:
-                """Det, søgningen gør mindst: planens pris og en pris pr. start (``START_KR``) – så to korte kørsler med en
-                pause imellem ikke vælges frem for én lang for småpenge."""
-                return total() + START_KR * run_starts()
+                """Det, søgningen gør mindst: planens pris og starternes pris (``start_cost``) – så to korte kørsler med
+                en pause imellem ikke vælges frem for én lang, når starten koster mere end det sparede."""
+                return total() + start_cost()
 
             budget = [FULL_SIM_BUDGET]
 
@@ -1248,7 +1255,7 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
 
             def improve() -> float:
                 """Flyt varme fra de dyreste timer til billigere, og luk korte pauser mellem to kørsler, så længe planen bliver
-                billigere (pris + ``START_KR`` pr. start). Giver planens pris (kr)."""
+                billigere (pris + starternes pris, ``start_cost``). Giver planens pris (kr)."""
                 for _ in range(60):
                     budget[0] -= 1
                     if budget[0] < 0:

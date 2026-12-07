@@ -42,3 +42,21 @@ def test_heat_by_hour_counts_only_producing_minutes_without_hot_water() -> None:
     assert r[2 * h] == {"q": 0.0, "min": 0, "prod": 0}  # kompressoren står
     gap = heat_by_hour(flow, [(1800, 35.0)], cold, [(0, h)], [], 0, h)  # rør ud mangler den første halve time
     assert gap[0]["prod"] == 60 and gap[0]["min"] == 30
+
+
+def test_heat_by_slot_counts_the_after_run_too() -> None:
+    """Varmen pr. 5 minutter af flow og to rørfølere (0.75.0) – uden at se på kompressoren, så efterløbet efter et stop står
+    der også. Flow under grænsen tæller 0; mangler en måling i et minut, er portionen ukendt."""
+    from custom_components.varmemodel.aggregate import heat_by_slot
+
+    t0 = 1_700_000_100 // 300 * 300
+    flow = [(t0 - 60, 12.0), (t0 + 900, 3.0), (t0 + 1200, 12.0)]
+    hot = [(t0 - 60, 30.0), (t0 + 300, 32.0), (t0 + 1200, None), (t0 + 1260, 32.0)]
+    cold = [(t0 - 60, 25.0)]
+    out = heat_by_slot(flow, hot, cold, t0, t0 + 1800)
+    assert sorted(out) == [t0 + i * 300 for i in range(6)]
+    assert out[t0] == round(12 / 60 * 4.186 * 5 * 300 / 3600, 5)  # 12 L/min og 5 °C i 5 minutter
+    assert out[t0 + 300] == round(12 / 60 * 4.186 * 7 * 300 / 3600, 5)
+    assert out[t0 + 900] == 0.0  # pumpen står (3 L/min)
+    assert out[t0 + 1200] is None and out[t0 + 1500] is not None  # et minut uden måling: portionen er ukendt
+    assert heat_by_slot(flow, hot, [], t0, t0 + 600) == {t0: None, t0 + 300: None}

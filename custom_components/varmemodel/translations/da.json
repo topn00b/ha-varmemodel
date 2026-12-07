@@ -134,6 +134,9 @@
       "cop_loss": {
         "name": "Ekstra el ved opstart, afrimning og standby"
       },
+      "start_loss": {
+        "name": "Ekstra el pr. start"
+      },
       "cop_yesterday": {
         "name": "COP i går"
       },

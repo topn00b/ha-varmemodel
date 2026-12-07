@@ -1387,6 +1387,23 @@ def test_a_short_pause_is_closed_when_it_costs_less_than_a_start(monkeypatch) ->
     assert starts(make_plan(hs, SLAB, [room], 20.5, **kw)) == 2
 
 
+def test_a_start_costs_what_the_house_has_measured() -> None:
+    """Startens pris er husets egen måling (0.75.0): ``SourceModel.start_kwh`` kWh el til prisen i den time, kørslen
+    begynder. Koster en start mindre end det, pausen sparer, lægges to kørsler; koster den mere, én lang – og uden en
+    måling gælder den faste pris, til huset har lært sit eget tal."""
+    room = replace(BATH, t_now=20.6, heat_delayed=0.05, cool_per_hk=0.005)
+    hs = hours(18, price=lambda i: 1.5 if 8 <= i <= 10 else 2.0, t_out=lambda i: 2.0)
+    kw = {**SLAB_KW, "calm_kw": 3.5}
+    starts = lambda p: sum(1 for i, x in enumerate(p.hours) if x["heat_kw"] > 0 and (i == 0 or p.hours[i - 1]["heat_kw"] == 0))  # noqa: E731
+    cheap = make_plan(hs, replace(SLAB, start_kwh=0.1), [room], 20.5, **kw)  # 0,1 kWh el × 1,5 kr = 0,15 kr pr. start
+    dear = make_plan(hs, replace(SLAB, start_kwh=0.4), [room], 20.5, **kw)  # 0,4 kWh el × 1,5 kr = 0,60 kr pr. start
+    assert starts(cheap) == 2 and starts(dear) == 1
+    assert 0.15 < dear.cost_kr - cheap.cost_kr < 0.6  # pausen sparer mere end den billige start og mindre end den dyre
+    assert starts(make_plan(hs, replace(SLAB, start_kwh=0.0), [room], 20.5, **kw)) == 2  # målt til ingenting: ingen pris
+    assert starts(make_plan(hs, SLAB, [room], 20.5, **kw)) == 1 and SLAB.start_kwh is None  # ikke lært: den faste pris
+    assert min(dear.rooms["Bad"][6:]) >= min(cheap.rooms["Bad"][6:]) - 0.01
+
+
 def test_plan_hours_carry_the_power_while_heating() -> None:
     """Planens timer har effekten, mens der varmes (0.73.0) – den, styringen holder varmepumpen på: timens varme delt med
     den del af timen, der må varmes i, og aldrig under varmepumpens laveste effekt. Timer uden varme har den ikke."""

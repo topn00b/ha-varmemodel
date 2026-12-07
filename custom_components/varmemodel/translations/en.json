@@ -134,6 +134,9 @@
       "cop_loss": {
         "name": "Extra electricity from start-up, defrost and standby"
       },
+      "start_loss": {
+        "name": "Extra electricity per start"
+      },
       "cop_yesterday": {
         "name": "COP yesterday"
       },

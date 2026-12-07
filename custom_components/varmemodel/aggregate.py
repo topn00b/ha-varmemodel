@@ -138,6 +138,32 @@ def _inside(iv: list[tuple[float, float]], starts: list[float], t: float) -> boo
     return i >= 0 and iv[i][0] <= t < iv[i][1]
 
 
+def heat_by_slot(flow: list[tuple[float, float | None]], hot: list[tuple[float, float | None]], cold: list[tuple[float, float | None]],
+                 start: float, end: float, slot: int = 300, kj: float = 4.186, min_lpm: float = 5.0) -> dict[int, float | None]:
+    """Varme pr. ``slot`` sekunder (kWh) = flow (L/min) ÷ 60 × ``kj`` × (varm − kold), lagt sammen minut for minut (venstre
+    sum) – uanset om kompressoren kører, så efterløbet efter et stop også står der (0.75.0). Et minut med flow under
+    ``min_lpm`` tæller 0 (pumpen står). Mangler en af de tre målinger i et minut, er hele portionen ukendt (None)."""
+    def ser(x: list[tuple[float, float | None]]) -> tuple[list[float], list[float | None]]:
+        x = sorted(x, key=lambda p: p[0])
+        return [p[0] for p in x], [p[1] for p in x]
+
+    fs, hs, cs = ser(flow), ser(hot), ser(cold)
+    out: dict[int, float | None] = {}
+    t = float(int(start) // slot * slot)
+    while t + slot <= end:
+        q: float | None = 0.0
+        for m in range(0, slot, 60):
+            f, a, b = _step_at(fs, t + m), _step_at(hs, t + m), _step_at(cs, t + m)
+            if f is None or a is None or b is None:
+                q = None
+                break
+            if f >= min_lpm:
+                q += f / 60.0 * kj * (a - b) * min(60, slot - m) / 3600.0
+        out[int(t)] = None if q is None else round(q, 5)
+        t += slot
+    return out
+
+
 def heat_by_hour(flow: list[tuple[float, float | None]], hot: list[tuple[float, float | None]], cold: list[tuple[float, float | None]],
                  producing: list[tuple[float, float]], skip: list[tuple[float, float]], start: float, end: float,
                  kj: float = 4.186, min_lpm: float = 5.0) -> dict[int, dict[str, float]]:
