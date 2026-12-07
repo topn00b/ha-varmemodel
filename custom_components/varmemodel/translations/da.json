@@ -387,6 +387,13 @@
       "air_vent_night": {
         "name": "Ventilation maks. nat"
       },
+      "air_vent_speed": {
+        "name": "Ventilation hastighed",
+        "state": {
+          "need": "efter behov",
+          "max": "altid højeste"
+        }
+      },
       "air_economy": {
         "name": "Økonomi: må gå under gulvet i røde timer med",
         "state": {
@@ -497,6 +504,9 @@
       },
       "air_vent_control": {
         "name": "Varmemodel styrer ventilationen"
+      },
+      "air_vent_red": {
+        "name": "Ventilation kører også i blokerede timer"
       },
       "red_blocks": {
         "name": "Rød: ingen varme"

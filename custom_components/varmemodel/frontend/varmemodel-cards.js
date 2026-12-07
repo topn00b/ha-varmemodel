@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.73.0';
+  const VERSION = '0.74.0';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -398,6 +398,7 @@
     air_priority: 'Prioritet', air_fan_min: 'Min. blæser', air_economy: 'Økonomi: må gå under gulvet i røde timer med',
     air_ref: 'Føler ved enheden', air_sp_low: 'Laveste setpunkt', air_sp_top: 'Højeste setpunkt',
     air_vent_control: 'Varmemodel styrer ventilationen', air_vent_rooms: 'Henter varme til', air_vent_day: 'Maks. hastighed dag', air_vent_night: 'Maks. hastighed nat',
+    air_vent_speed: 'Hastighed', air_vent_red: 'Kører også i blokerede timer',
   };
   // Valgenes navne på kortet (værdien, der gemmes, er uændret)
   const OPT_NAMES = { economy: 'økonomi', balance: 'balance', comfort: 'komfort', enheden: 'enhedens egen føler' };
@@ -1852,16 +1853,17 @@
       // Ventilationen, der fordeler varmen (valgt i kildens opsætning): tilstand og hastighed kan ændres her
       const va = at(h, s.e('air_step'));
       if (va.ventilation_entitet) {
-        const ctl = (eid) => {
+        const ctl = (eid, names) => {
           const s0 = st(h, eid); if (!s0) return '–'; const a2 = s0.attributes || {}; const dom = eid.split('.')[0];
-          if (dom === 'select' || dom === 'input_select') return `<select data-svc="${dom}.select_option" data-eid="${esc(eid)}">${(a2.options || []).map((x) => `<option${x === s0.state ? ' selected' : ''}>${esc(x)}</option>`).join('')}</select>`;
+          if (dom === 'select' || dom === 'input_select') return `<select data-svc="${dom}.select_option" data-eid="${esc(eid)}">${(a2.options || []).map((x) => `<option value="${esc(x)}"${x === s0.state ? ' selected' : ''}>${esc((names || {})[x] || x)}</option>`).join('')}</select>`;
           if (dom === 'number' || dom === 'input_number') return `<input type="number" data-svc="${dom}.set_value" data-eid="${esc(eid)}" value="${esc(s0.state)}" min="${a2.min}" max="${a2.max}" step="${a2.step}">`;
           if (['fan', 'switch', 'input_boolean'].includes(dom)) return `<button class="tg2${s0.state === 'on' ? ' on' : ''}" data-act="${esc(eid)}">${s0.state === 'on' ? 'on' : 'off'}</button>`;
           return `<span class="v" data-e="${esc(eid)}">${esc(s0.state)}</span>`;
         };
         // Styrer Varmemodel ventilationen, vises dens valg og status her (ingen håndbetjening, den skrives over hvert kvarter)
         const vs = va.ventilation_styring;
-        const sel = (k, lbl) => { const e = s.e(k); const s0 = st(h, e); return s0 ? `<div class="sr"><span>${lbl}</span><span>${ctl(e)}</span></div>` : ''; };
+        const VENT_OPT = { need: 'efter behov', max: 'altid højeste' };
+        const sel = (k, lbl) => { const e = s.e(k); const s0 = st(h, e); return s0 ? `<div class="sr"><span>${lbl}</span><span>${ctl(e, VENT_OPT)}</span></div>` : ''; };
         const vctl = vs && vs.styrer;
         // Ventilatorens egen tilstand lige nu (ikke kun Varmemodels beslutning): tilstand, hastighed og en temperaturføler
         // på samme enhed, hvis den har en
@@ -1874,11 +1876,31 @@
         const vNow = ve ? `<div class="sm" style="margin:2px 0 6px"><b>Nu:</b> <span class="v${vOff ? '' : ' green'}" data-e="${esc(ve)}">${vOff ? 'off' : 'on'}${vMode}</span>`
           + `${vsp !== null && !vOff ? ` · <span class="v" data-e="${esc(vse)}">hastighed ${fmt(vsp, 0)}${vmax ? ` af ${fmt(vmax, 0)}` : ''}</span>` : ''}`
           + `${vtE ? ` · ${M(h, vtE, 1, '°C')} ved ventilatoren` : ''}</div>` : '';
+        // Den lærte virkning (0.74.0): hvilken hastighed, der holder hvert rum på dets gulv med luften ved enheden, som den er nu
+        // – det tal, »Maks. hastighed« for dag og nat kan vælges efter – eller hvor langt læringen er
+        const vv = va.ventilation_virkning;
+        const vFit = (() => {
+          if (!vv || !vv.rum) return vv && vv.note ? esc(vv.note) : 'Virkningen læres af de kommende døgns drift';
+          const hold = (vs && vs.holder_gulvet_ved) || {};
+          const rows = Object.keys(vv.rum).map((n) => {
+            const f = vv.rum[n];
+            if (!f.sikker) return `${esc(n)} læres endnu (${fmt(f['målinger_til'], 0)} målinger med ventilation)`;
+            const x = hold[n];
+            if (x === undefined) return `${esc(n)} lært`;
+            if (x === null) return `${esc(n)}: luften ved enheden er ikke varmere end gulvet`;
+            const need = Math.max(1, Math.ceil(x - 1e-9));
+            return vmax && need > vmax ? `${esc(n)} kræver varmere luft (mere end hastighed ${fmt(vmax, 0)})` : `${esc(n)} hastighed ${need}`;
+          });
+          const sd = vv.siden ? new Date(vv.siden) : null;
+          const since = sd && !Number.isNaN(sd.getTime()) ? ` siden ${sd.getDate()}/${sd.getMonth() + 1}` : '';
+          return `Holder gulvet med luften nu (målt${since}): ${rows.join(' · ')}`;
+        })();
         L += `<div class="b"><div class="pvh">Ventilation<span class="mut sm"> · fordeler varmen</span></div>${vNow}`
           + sel('air_vent_control', 'Varmemodel styrer ventilationen')
           + (vctl
-            ? sel('air_vent_rooms', 'Henter varme til') + sel('air_vent_day', 'Maks. hastighed dag') + sel('air_vent_night', 'Maks. hastighed nat')
-              + `<div class="sm" style="margin-top:4px">Varmemodel: ${vs.til ? `<b>on</b> · højst hastighed ${esc(vs.maks)} (${vs.nat ? 'nat' : 'dag'})` : '<b>off</b>'} · ${esc(da(vs.grund || ''))}</div>`
+            ? sel('air_vent_rooms', 'Henter varme til') + sel('air_vent_speed', 'Hastighed') + sel('air_vent_day', 'Maks. hastighed dag') + sel('air_vent_night', 'Maks. hastighed nat')
+              + sel('air_vent_red', 'Kører også i blokerede timer')
+              + `<div class="sm" style="margin-top:4px">Varmemodel: ${vs.til ? `<b>on</b> · hastighed ${esc(vs.hastighed ?? vs.maks)}${vs.hastighed_efter === 'behov' ? ` af højst ${esc(vs.maks)}` : vs.hastighed_efter && vs.hastighed_efter !== 'højeste' ? ` (${esc(vs.hastighed_efter)})` : ' (højeste)'} · ${vs.nat ? 'nat' : 'dag'}` : '<b>off</b>'} · ${esc(da(vs.grund || ''))}</div>`
               // Ventilationens rum, der lige nu måles ved enheden (0.69.0): varmepumpen går efter luften dér, ikke efter rummene
               + (() => {
                 const ve2 = va.ved_enheden; const ks = ve2 ? Object.keys(ve2) : [];
@@ -1888,7 +1910,7 @@
               })()
             : `<div class="sr"><span>Tilstand</span><span>${ctl(va.ventilation_entitet)}</span></div>`
               + (va.ventilation_hastighed_entitet ? `<div class="sr"><span>Hastighed</span><span>${ctl(va.ventilation_hastighed_entitet)}</span></div>` : ''))
-          + `<div class="sm mut" style="margin-top:4px">${va.ventilation_virkning_pct != null ? `Med ventilation ${va.ventilation_virkning_pct >= 0 ? '+' : ''}${fmt(va.ventilation_virkning_pct, 0)} % varme i rummene pr. kWh el` : 'Virkningen pr. kWh el læres endnu (samme trin med og uden ventilation)'}</div>`
+          + `<div class="sm mut" style="margin-top:4px">${vFit}</div>`
           + (c.assist_automation && !vctl ? `<div class="sm mut">Styres af <span class="v" data-e="${esc(c.assist_automation)}">${esc(at(h, c.assist_automation).friendly_name || c.assist_automation)}</span> (${(st(h, c.assist_automation) || {}).state === 'on' ? 'on' : 'off'})</div>` : '') + '</div>';
       }
       // kWh el over tid: sidste 24 timer (farvet efter pris) og planen de næste 12 timer, dagene under

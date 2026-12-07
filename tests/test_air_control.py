@@ -444,3 +444,65 @@ def test_rest_at_top_replaces_the_units_own_stops() -> None:
     assert rest_at_top(True, None, top, depth, lift, False) == (False, None, None)  # ingen føler ved enheden
     # en højere top giver plads: samme temperatur, ingen pause
     assert not rest_at_top(True, 22.6, 22.5, depth, lift, False)[0] and not rest_at_top(False, 22.0, 22.5, depth, lift, False)[0]
+
+
+def _noise(seed: int = 7):
+    """Jævnt fordelt støj i [−1, 1] – samme tal hver gang."""
+    x = seed
+
+    def nxt() -> float:
+        nonlocal x
+        x = (1103515245 * x + 12345) % 2 ** 31
+        return x / 2 ** 30 - 1.0
+
+    return nxt
+
+
+def test_ventilation_effect_is_learned_per_speed_step() -> None:
+    """0.74.0 (brugeren 7/12-2026: »varmemodellen er nødt til at gøre det, baseret på data«): det, et rum får fra luften ved
+    enheden, følger forskellen – rest = (l + k · hastighed) · forskel. ``vent_fit`` finder l (rummodellens nabo-led rettet,
+    fx for en lukket dør) og k (pr. hastighedstrin) af kvartererne, også med følernes støj (0,1 °C pr. kvarter = 0,4 °C/t)."""
+    from custom_components.varmemodel.air_control import vent_fit, vent_fit_ok
+
+    rnd = _noise()
+    rows = []
+    for speed, n in ((0, 40), (1, 40), (7, 40), (10, 12)):
+        for i in range(n):
+            diff = 1.5 + 2.5 * (i % 8) / 7
+            rows.append((speed, diff, (-0.057 + 0.0141 * speed) * diff + 0.2 * rnd()))
+    f = vent_fit(rows)
+    assert f is not None and abs(f["k"] - 0.0141) < 0.003 and abs(f["l"] + 0.057) < 0.02
+    assert f["n"] == len(rows) and f["n_til"] == 92 and f["k"] > 5 * f["se_k"] and vent_fit_ok(f, 16, 2.0)
+    # en dør på klem eller udluftning i et par kvarterer flytter ikke tallet: de stikker ud og kasseres
+    wild = vent_fit([*rows, (7, 3.0, 4.0), (0, 3.0, -4.0)])
+    assert wild["udskud"] >= 2 and abs(wild["k"] - f["k"]) < 0.002
+    # har hastigheden ikke varieret, kan dørens og ventilationens del ikke skilles ad
+    assert vent_fit([(7, 1.0 + 0.1 * i, 0.3) for i in range(40)]) is None
+    assert vent_fit(rows[:3]) is None
+    # for få kvarterer med ventilationen kørende, eller en virkning, der ikke er sikkert over nul: tallet bruges ikke
+    few = vent_fit([*rows[:40], *rows[80:90]])
+    assert few is not None and few["n_til"] == 10 and not vent_fit_ok(few, 16, 2.0)
+    rnd = _noise(3)
+    flat = vent_fit([(v, 2.0 + (i % 5) / 4, 0.2 * rnd()) for v in (0, 1, 7) for i in range(30)])
+    assert flat is not None and not vent_fit_ok(flat, 16, 2.0) and not vent_fit_ok(None, 16, 2.0)
+
+
+def test_ventilation_speed_follows_the_need() -> None:
+    """Hastigheden efter behov: rummets tab plus det, det skal stige, delt med forskellen til luften ved enheden er den
+    kobling, der skal til; koblingen uden ventilation trækkes fra, og resten deles med det, et hastighedstrin giver.
+    Tallene er et værelse bag en lukket dør: taber 0,27 °C/t, 0,024 pr. time pr. °C uden ventilation, 0,0141 pr. trin."""
+    from custom_components.varmemodel.air_control import vent_speed_need, vent_speed_pick
+
+    hold = vent_speed_need(0.27, 0.0, 3.0, 0.024, 0.0141)
+    assert hold is not None and 4.6 < hold < 4.8  # 3 °C varmere luft: hastighed 5 holder rummet
+    assert vent_speed_need(0.27, 0.0, 1.5, 0.024, 0.0141) > 10  # 1,5 °C varmere: ikke engang 10 er nok
+    assert vent_speed_need(0.27, 0.0, 7.0, 0.024, 0.0141) < 1.1  # hastighed 1 holder først ved 7 °C varmere luft
+    # 0,1 °C under gulvet, oppe igen på en time: godt to trin mere
+    assert 2.2 < vent_speed_need(0.27, 0.1, 3.0, 0.024, 0.0141) - hold < 2.5
+    # luften ved enheden er ikke varmere, eller virkningen pr. trin er ikke over nul: ventilationen kan ikke hjælpe
+    assert vent_speed_need(0.27, 0.0, 0.0, 0.024, 0.0141) is None and vent_speed_need(0.27, 0.0, 3.0, 0.024, 0.0) is None
+    # trinnet: op med det samme, ned først når behovet er et halvt trin under det næste trin ned; altid 1–højeste
+    assert vent_speed_pick(4.7, None, 7, 0.5) == 5 and vent_speed_pick(4.7, 3, 7, 0.5) == 5
+    assert vent_speed_pick(3.6, 5, 7, 0.5) == 5 and vent_speed_pick(3.4, 5, 7, 0.5) == 4
+    assert vent_speed_pick(12.3, 5, 7, 0.5) == 7 and vent_speed_pick(-2.0, 5, 7, 0.5) == 1 and vent_speed_pick(0.2, None, 1, 0.5) == 1
+    assert vent_speed_pick(6.2, 9, 4, 0.5) == 4 and vent_speed_pick(2.0, 9, 4, 0.5) == 3  # natten begynder: aldrig over den højeste tilladte

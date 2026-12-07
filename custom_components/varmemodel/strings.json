@@ -387,6 +387,13 @@
       "air_vent_night": {
         "name": "Ventilation max night"
       },
+      "air_vent_speed": {
+        "name": "Ventilation speed",
+        "state": {
+          "need": "as needed",
+          "max": "always highest"
+        }
+      },
       "air_economy": {
         "name": "Economy: rooms may drop below the floor in red hours by",
         "state": {
@@ -497,6 +504,9 @@
       },
       "air_vent_control": {
         "name": "Varmemodel controls ventilation"
+      },
+      "air_vent_red": {
+        "name": "Ventilation runs while blocked"
       },
       "red_blocks": {
         "name": "Red hours: no heating"

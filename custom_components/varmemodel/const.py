@@ -346,7 +346,23 @@ AIR_VENT_SWITCH = "air_vent_control"  # Varmemodel styrer ventilationen, der for
 AIR_VENT_ROOMS = "air_vent_rooms"  # de rum, ventilationen henter varme til (fx to værelser)
 AIR_VENT_DAY = "air_vent_day"  # ventilationens højeste hastighed om dagen (efter kildens nat/dag)
 AIR_VENT_NIGHT = "air_vent_night"  # … og om natten
-AIR_VENT_SELECTS = (AIR_VENT_ROOMS, AIR_VENT_DAY, AIR_VENT_NIGHT)
+AIR_VENT_RED = "air_vent_red"  # ventilationen må også køre, mens varmepumpen er blokeret: den flytter den varme, der er ved enheden
+AIR_VENT_SPEED = "air_vent_speed"  # hastigheden: efter behov (den lærte virkning) eller altid den højeste tilladte
+AIR_VENT_SPEED_NEED, AIR_VENT_SPEED_MAX = "need", "max"
+AIR_VENT_SELECTS = (AIR_VENT_ROOMS, AIR_VENT_SPEED, AIR_VENT_DAY, AIR_VENT_NIGHT)
+# Ventilationens virkning (0.74.0) læres af husets egne kvarterer: hvor meget mere et rum følger luften ved enheden for hvert
+# hastighedstrin. Kun historik efter den seneste ændring af ventilationen i tiltags-kalenderen (``VENT_WORDS``)
+AIR_VENT_FIT_DAYS = 10  # … højst så mange døgn tilbage
+AIR_VENT_FIT_EVERY = 3 * 3600  # … og regnet om så tit (sekunder)
+AIR_VENT_FIT_MIN_N = 16  # så mange målinger med ventilationen kørende, før tallet bruges
+AIR_VENT_FIT_WINDOW = 780  # sekunder: en måling er mindst så lang en periode med uændret hastighed – kortere end styringens
+# kvarter, så et skift i hvert kvarter stadig giver en måling pr. kvarter
+AIR_VENT_FIT_WINDOW_MAX = 1800  # … og højst så lang: en længere periode deles i lige store målinger
+AIR_VENT_FIT_SETTLE = 60  # sekunder efter et skift, før en måling begynder (ventilatoren er oppe i fart)
+AIR_VENT_FIT_SE = 2.0  # … og virkningen pr. hastighedstrin skal være mindst så mange standardfejl over nul
+AIR_VENT_RECOVER_H = 1.0  # et rum under sit gulv skal være oppe igen på så mange timer (samme horisont som stigens »om en time«)
+AIR_VENT_SPEED_HYST = 0.5  # hastigheden sættes først ned, når behovet er et halvt trin under det næste trin ned (ellers skifter den frem og tilbage)
+VENT_WORDS = ("ventilation", "ventilator")  # en begivenhed i tiltags-kalenderen med et af ordene: ventilationen er ændret
 AIR_VENT_HOLD = 300  # sekunder: ventilationen skifter højst så tit (ellers kører den til/fra, når et rum ligger på gulvet)
 AIR_REF = "air_ref"  # føleren ved enheden, som stigens temperaturer måles fra: enhedens egen eller et af kildens rum
 AIR_REF_UNIT = "enheden"  # valget »enhedens egen føler«

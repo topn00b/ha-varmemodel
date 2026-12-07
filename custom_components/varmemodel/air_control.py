@@ -439,6 +439,76 @@ def best_ratio(ws: list[float], heat: list[float]) -> int | None:
     return -max(cand)[2] if cand else None
 
 
+VENT_FIT_OUTLIER = 0.25  # °C: en måling tættere på resten end det er aldrig udskud (følerens trin på 0,1 °C i begge ender og lidt til)
+
+
+def vent_fit(samples: list[tuple[float, float, float]]) -> dict[str, float] | None:
+    """Ventilationens virkning i et rum, lært af målinger: (hastighed, forskel × tid i °C·t = luften ved enheden minus rummet i
+    snit over målingen gange dens længde, rest i °C = rummets målte ændring minus det, rummodellen venter uden ventilation).
+
+    Varmen, et rum får fra luften ved enheden, følger forskellen: rest = (l + k · hastighed) · forskel × tid. ``l`` er det,
+    rummodellens eget nabo-led skal rettes med (fx en dør, der nu er lukket), ``k`` er det, hvert hastighedstrin lægger til
+    (begge pr. time pr. °C forskel). Mindste kvadrater gennem nul med to led – på ændringen i °C, ikke på °C pr. time: følerens
+    trin (0,1 °C) fylder det samme i en kort og en lang måling. Målinger, der stikker voldsomt ud (en dør på klem,
+    udluftning), kasseres én gang: mere end 3 × spredningen fra medianen, dog mindst ``VENT_FIT_OUTLIER`` °C – ét trin på
+    føleren er selve målingen, ikke udskud. Giver l, k, deres standardfejl, antal målinger i alt og med ventilationen
+    kørende, og resten (°C pr. måling). None, når hastigheden ikke har varieret – så kan de to led ikke skilles ad."""
+
+    def solve(rows: list[tuple[float, float, float]]) -> tuple[float, float, float, float, float] | None:
+        s11 = sum(d * d for _, d, _ in rows)
+        s12 = sum(v * d * d for v, d, _ in rows)
+        s22 = sum(v * v * d * d for v, d, _ in rows)
+        det = s11 * s22 - s12 * s12
+        if len(rows) < 4 or det <= 1e-9 * max(s11 * s22, 1e-12):
+            return None
+        b1 = sum(d * y for _, d, y in rows)
+        b2 = sum(v * d * y for v, d, y in rows)
+        lam, k = (b1 * s22 - b2 * s12) / det, (b2 * s11 - b1 * s12) / det
+        var = sum((y - (lam + k * v) * d) ** 2 for v, d, y in rows) / (len(rows) - 2)
+        return lam, k, (var * s22 / det) ** 0.5, (var * s11 / det) ** 0.5, var ** 0.5
+
+    rows = [(float(v), float(d), float(y)) for v, d, y in samples]
+    first = solve(rows)
+    if first is None:
+        return None
+    res = [y - (first[0] + first[1] * v) * d for v, d, y in rows]
+    md = median(res)
+    lim = max(3 * 1.4826 * median([abs(x - md) for x in res]), VENT_FIT_OUTLIER)
+    kept = [r for r, x in zip(rows, res) if abs(x - md) <= lim]
+    fit = solve(kept) or first
+    used = kept if fit is not first else rows
+    return {"l": round(fit[0], 4), "k": round(fit[1], 5), "se_l": round(fit[2], 4), "se_k": round(fit[3], 5), "rest": round(fit[4], 3),
+            "n": len(used), "n_til": sum(1 for v, _, _ in used if v > 0), "udskud": len(rows) - len(used)}
+
+
+def vent_fit_ok(fit: dict[str, float] | None, min_n: int, min_se: float) -> bool:
+    """Må den lærte virkning bruges? Nok målinger med ventilationen kørende, og virkningen pr. hastighedstrin sikkert over nul
+    (har hastigheden ikke varieret nok, er usikkerheden stor – så bruges tallet ikke)."""
+    return bool(fit and fit.get("n_til", 0) >= min_n and fit.get("k", 0.0) > 0 and fit["k"] >= min_se * fit.get("se_k", 1e9))
+
+
+def vent_speed_need(loss: float, rise: float, diff: float, k0: float, k: float) -> float | None:
+    """Den hastighed, ventilationen skal køre med: rummet taber ``loss`` °C/t af sig selv (uden luften ved enheden) og skal stige
+    ``rise`` °C/t; luften ved enheden er ``diff`` °C varmere end rummet. Koblingen, der skal til, er (loss + rise) / diff pr.
+    time pr. °C; uden ventilation er den ``k0``, og hvert hastighedstrin lægger ``k`` til. None, når luften ved enheden ikke er
+    varmere end rummet, eller virkningen pr. trin ikke er over nul (så kan ventilationen ikke hjælpe rummet)."""
+    if diff <= 0 or k <= 0:
+        return None
+    return ((loss + rise) / diff - k0) / k
+
+
+def vent_speed_pick(need: float, cur: int | None, top: int, hyst: float) -> int:
+    """Hastighedstrinnet for et behov (decimaltal): op med det samme, ned først når behovet er ``hyst`` trin under det næste
+    trin ned – ellers skifter ventilatoren frem og tilbage. Altid 1–``top``."""
+    up = math.ceil(need - 1e-9)
+    if cur is None or cur <= 0 or up > cur:
+        pick = up
+    else:
+        down = math.ceil(need + hyst - 1e-9)
+        pick = down if down < cur else cur
+    return max(1, min(int(top), pick))
+
+
 def power_defrosts(points: list[tuple[float, float]], run_w: float, off_w: float | None = None) -> list[tuple[float, float, float]]:
     """Afrimninger for en luft-luft-varmepumpe uden afrimningsføler, læst af el-effekten: (start, slut, laveste W).
 
