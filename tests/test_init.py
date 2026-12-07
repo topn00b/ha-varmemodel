@@ -4482,6 +4482,14 @@ async def test_ventilation_sees_the_door_and_the_jump_at_start(ha: HomeAssistant
     # begge mangler: den kører for Loft – og med døren åben skal der kun lidt til (koblingen uden ventilation er 0,20, ikke 0,024)
     v = c._vent_decide(s, a, rooms(19.45, 18.5), {}, False, False, False, 22.5, now, 4.0)  # noqa: SLF001
     assert v["til"] and v["hastighed_efter"] == "behov" and v["hastighed"] <= 2 and v["holder_ved"] == {"Loft": 0.0}
+    # 0.77.1: den luft ved enheden, der holder rummet på dets gulv ved den højeste tilladte hastighed om dagen (10) og om
+    # natten (den laveste): rummets tab ved gulvet (0,02 × (19,5 − 4) = 0,31 °C/t) delt med koblingen – døren nu + trinene
+    door_k = 0.08 + lo["l_brug"]
+    night = float(c.air_setting(s, "air_vent_night"))
+    assert v["luft_nu"] == 22.5 and set(v["kræver_luft"]) == {"Loft"}  # Kvist kan ventilationen ikke hjælpe
+    assert abs(v["kræver_luft"]["Loft"]["dag"] - (19.5 + 0.31 / (door_k + 10 * lo["k"]))) < 0.06
+    assert abs(v["kræver_luft"]["Loft"]["nat"] - (19.5 + 0.31 / (door_k + night * lo["k"]))) < 0.06
+    assert v["kræver_luft"]["Loft"]["nat"] > v["kræver_luft"]["Loft"]["dag"]
     closed = {**fit, "rum": {**fit["rum"], "Loft": {k: x for k, x in lo.items() if k != "l_brug"}}}
     v2 = c._vent_decide(s, {**a, "vent_fit": closed}, rooms(19.45, 18.5), {}, False, False, False, 22.5, now, 4.0)  # noqa: SLF001
     assert v2["hastighed"] > v["hastighed"]

@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.77.0';
+  const VERSION = '0.77.1';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -1935,7 +1935,16 @@
           const doors = Object.keys(vv.rum).filter((n) => vv.rum[n]['dør']).map((n) => `<span title="Koblingen til luften ved enheden uden ventilation de seneste timer: ${fmt(vv.rum[n].kobling_nu, 3)} pr. time pr. °C – rummodellens normale er ${fmt(vv.rum[n].kobling_normal, 3)}. Under det halve: lukket.">${esc(n)} ${esc(vv.rum[n]['dør'])}</span>`);
           const jumps = Object.keys(vv.rum).filter((n) => num(vv.rum[n].spring) !== null && Math.abs(vv.rum[n].spring) >= 0.3)
             .map((n) => `${esc(n)} ${sgn(vv.rum[n].spring, 1)} °C${vv.rum[n].spring_sikker ? '' : ` (${fmt(vv.rum[n].spring_antal, 0)} gang${vv.rum[n].spring_antal === 1 ? '' : 'e'} – læres)`}`);
+          // Den luft ved enheden, der holder hvert rum på dets gulv ved den højeste tilladte hastighed (0.77.1) – kun når den
+          // skal være varmere, end den er nu
+          const airNeed = (vs && vs['kræver_luft']) || {};
+          const airNow = vs ? num(vs.luft_nu) : null;
+          const part = (x, label) => (x === undefined ? '' : x === null ? `kan ikke holdes ${label}` : `${fmt(x, 1)} °C ${label}`);
+          const airRows = airNow === null ? [] : Object.keys(airNeed)
+            .filter((n) => ['dag', 'nat'].some((k) => airNeed[n][k] === null || num(airNeed[n][k]) > airNow + 0.05))
+            .map((n) => `${esc(n)} ${[part(airNeed[n].dag, 'dag'), part(airNeed[n].nat, 'nat')].filter(Boolean).join(' · ')}`);
           return `Holder gulvet med luften nu (målt${since}): ${rows.join(' · ')}`
+            + (airRows.length ? `<br><span title="Den temperatur ved enheden, der holder rummet på dets gulv ved den højeste tilladte hastighed (dag ${esc(vs.maks_dag)}, nat ${esc(vs.maks_nat)}), med vejret som nu. Det højeste setpunkt og de to grænser kan vælges efter det.">Kræver ved enheden (nu ${fmt(airNow, 1)} °C): ${airRows.join(' · ')}</span>` : '')
             + (doors.length ? `<br>Dør (udledt af målingerne): ${doors.join(' · ')}` : '')
             + (jumps.length ? `<br><span title="Det, rummets føler flytter sig i den første time efter, at ventilationen starter (og det modsatte, når den stopper) – luften i rummet røres rundt. Måles for sig og tæller ikke som udluftning.">Føleren ved start: ${jumps.join(' · ')}</span>` : '');
         })();

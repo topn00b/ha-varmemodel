@@ -322,6 +322,8 @@ class AirControl:
         cur = self._state_num(s.conf.get(CONF_ASSIST_SPEED) or "") if running else None
         holds: dict[str, float | None] = {}
         floors: dict[str, float | None] = {}
+        air: dict[str, dict[str, float | None]] = {}
+        tops = {key: x for key, e in (("dag", AIR_VENT_DAY), ("nat", AIR_VENT_NIGHT)) if (x := _num(self.air_setting(s, e))) is not None}
         needs: list[float] = []
         unknown = False
         for r in rooms:
@@ -346,9 +348,16 @@ class AirControl:
             holds[r.name] = None if hold is None else round(max(hold, 0.0), 1)
             at_floor = vent_speed_need(loss_at(r.t_min), 0.0, g - r.t_min, k0, f["k"])
             floors[r.name] = None if at_floor is None else round(max(at_floor, 0.0), 1)
+            # … og den luft ved enheden, der holder rummet på dets gulv ved den højeste tilladte hastighed om dagen og om
+            # natten (0.77.1) – det tal, det højeste setpunkt og de to grænser kan vælges efter. Samme regnestykke som
+            # hastigheden, løst for luften i stedet: rummets tab ved gulvet delt med koblingen ved den hastighed
+            for key, tp in tops.items():
+                cpl = k0 + max(f["k"], 0.0) * max(tp, 0.0)
+                air.setdefault(r.name, {})[key] = None if cpl <= 0 else round(r.t_min + max(loss_at(r.t_min), 0.0) / cpl, 1)
             if drives and (x := vent_speed_need(loss_at(r.t_now), max(0.0, -margin) / AIR_VENT_RECOVER_H, diff, k0, f["k"])) is not None:
                 needs.append(x)
-        out: dict[str, Any] = {"holder_ved": holds or None, "holder_gulvet_ved": floors or None}
+        out: dict[str, Any] = {"holder_ved": holds or None, "holder_gulvet_ved": floors or None, "kræver_luft": air or None,
+                               "luft_nu": round(g, 1)}
         if boost:
             out.update(hastighed=top_i, hastighed_efter="jeg fryser")
         elif self.air_setting(s, AIR_VENT_SPEED) == AIR_VENT_SPEED_MAX:
