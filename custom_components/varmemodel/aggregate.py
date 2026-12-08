@@ -55,8 +55,9 @@ def _add_on(out: dict[int, list[float]], a: float, b: float) -> None:
         t = nxt
 
 
-def step_mean(changes: list[tuple[float, float | None]], start: float, end: float) -> dict[int, float]:
-    """Tidsvægtet middel pr. time for en trinvis værdi (fx et setpunkt)."""
+def step_mean(changes: list[tuple[float, float | None]], start: float, end: float, min_share: float = 0.5) -> dict[int, float]:
+    """Tidsvægtet middel pr. time for en trinvis værdi (fx et setpunkt). Timer, hvor værdien er kendt i mindre end
+    ``min_share`` af timen, udelades."""
     acc: dict[int, list[float]] = {}
     val: float | None = None
     t_prev = start
@@ -70,7 +71,7 @@ def step_mean(changes: list[tuple[float, float | None]], start: float, end: floa
         _add_val(acc, t_prev, t, val)
         val, t_prev = v, t
     _add_val(acc, t_prev, end, val)
-    return {h: round(s / w, 3) for h, (s, w) in acc.items() if w >= HOUR * 0.5}
+    return {h: round(s / w, 3) for h, (s, w) in acc.items() if w > 0 and w >= HOUR * min_share}
 
 
 def _add_val(acc: dict[int, list[float]], a: float, b: float, v: float | None) -> None:

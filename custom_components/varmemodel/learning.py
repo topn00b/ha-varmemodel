@@ -64,6 +64,7 @@ from .const import (
     CONF_ELECTRICITY_BACKUP,
     CONF_FLOW,
     CONF_FLOW_RATE,
+    CONTROL_HOUR_VERSION,
     CONF_ASSIST,
     CONF_ASSIST_SPEED,
     CONF_FLOW_TARGET,
@@ -133,7 +134,7 @@ class Learning:
         # 0.84.0: styringens tal time for time – timer uden dem regnes igen (så langt historikken rækker)
         for s in self.sources.values():
             if self._control_eids(s):
-                missing += [int(k) for k, v in s.collected.items() if "c" not in v and int(k) >= earliest]
+                missing += [int(k) for k, v in s.collected.items() if (v.get("c") or {}).get("v") != CONTROL_HOUR_VERSION and int(k) >= earliest]
         start = max(min(starts + ([min(missing)] if missing else [])), earliest)
         if start >= end:
             self._heat_check()  # også efter en genstart, hvor timerne allerede er opsamlet
@@ -294,9 +295,9 @@ class Learning:
                         if h in cc and sts:
                             cc[h]["on"] = m
                     for h, v in agg.step_mean([(x.last_updated.timestamp(), None if x.state == "off" else _num(x.attributes.get("temperature")))
-                                               for x in sts], start, end).items():
+                                               for x in sts], start, end, 0.0).items():
                         if h in cc:
-                            cc[h]["sp"] = v
+                            cc[h]["sp"] = v  # middel over de minutter, den var tændt – også i en time med få af dem
                     for mode in sorted({str(x.attributes.get("fan_mode")) for x in sts if x.state != "off" and x.attributes.get("fan_mode")}):
                         iv = agg.intervals([(x.last_updated.timestamp(), x.state != "off" and str(x.attributes.get("fan_mode")) == mode)
                                             for x in sts], end)
@@ -310,17 +311,17 @@ class Learning:
                         if h in cc and sts:
                             cc[h]["von"] = m
                 if eid := ctl.get("vent_speed"):
-                    for h, v in agg.step_mean([(x.last_updated.timestamp(), _num(x.state)) for x in changes(eid)], start, end).items():
+                    for h, v in agg.step_mean([(x.last_updated.timestamp(), _num(x.state)) for x in changes(eid)], start, end, 0.0).items():
                         if h in cc:
                             cc[h]["vsp"] = v
                 if eid := ctl.get("target"):
                     pts = [(x.last_updated.timestamp(), _num(x.attributes.get("temperature")) if eid.startswith("climate.") else _num(x.state))
                            for x in changes(eid) if x.state not in dead]
-                    for h, v in agg.step_mean(pts, start, end).items():
+                    for h, v in agg.step_mean(pts, start, end, 0.0).items():
                         if h in cc:
                             cc[h]["tg"] = v
                 for h in hours:
-                    out[h]["c"] = cc[h]
+                    out[h]["c"] = {**cc[h], "v": CONTROL_HOUR_VERSION}
             if eid := src.eid(CONF_UNIT_TEMP):
                 for h, v in agg.step_mean(attr_series(eid, src.conf.get(CONF_UNIT_TEMP_ATTR) or None, 0.0, False), start, end).items():
                     out[h]["ut"] = v

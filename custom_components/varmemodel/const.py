@@ -80,6 +80,7 @@ COLLECT_KEEP_DAYS = 120  # så mange døgn af de opsamlede timer ligger i det da
 # der kun skrives ved kalibreringen (det daglige lager skrives ofte og skal være lille). De nyeste døgn af arkivets timer
 # bliver også liggende i det daglige lager, så intet tabes, hvis arkivet ikke når at blive skrivet
 ARCHIVE_OVERLAP_DAYS = 3
+CONTROL_HOUR_VERSION = 2  # styringens tal pr. time (``c``): timer med en ældre udgave regnes igen, så langt historikken rækker
 BACKFILL_DAYS = 14
 
 MODE_CALIBRATED = "calibrated"

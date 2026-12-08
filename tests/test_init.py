@@ -5997,8 +5997,8 @@ async def test_control_values_are_collected_per_hour(ha: HomeAssistant) -> None:
     _, per = c._collect_sync(h0 - 3600, h0 + 3 * 3600)  # timen efter "nu" er helt dækket
     nxt = int(h0 + 3600)
     by = {c.sources[sid].name: rows[nxt]["c"] for sid, rows in per.items()}
-    assert by["Luft-luft"] == {"on": 60.0, "sp": 21.5, "fan": {"High": 60.0}, "von": 60.0, "vsp": 7.0}
-    assert by["Luft-vand"] == {"tg": 33.0}
+    assert by["Luft-luft"] == {"on": 60.0, "sp": 21.5, "fan": {"High": 60.0}, "von": 60.0, "vsp": 7.0, "v": 2}
+    assert by["Luft-vand"] == {"tg": 33.0, "v": 2}
 
 
 async def test_old_hours_move_to_the_archive_and_come_back(ha: HomeAssistant, hass_storage) -> None:

@@ -204,6 +204,8 @@ Attributten `flow_search` viser `værn` (opstart/stopværn og målet), `startlø
 
 **0.84.0:** Intet af det, Varmemodel samler op, slettes længere. De opsamlede timer (vejr, udluftning, telestater, kompressor, rørfølernes varme) og portionerne til COP blev før slettet efter 120 døgn; nu flyttes de ældre til et arkiv i en fil for sig, der skrives ved kalibreringen og læses ved start. Og styringens tal gemmes time for time (`c` i kildens timer): luft-luft-enhedens minutter tændt, setpunkt og minutter pr. blæsertrin, ventilationens minutter og hastighed, og den vandbårne varmepumpes fremløbsmål – Home Assistant gemmer selv kun de tilstande i 10–14 døgn. De seneste 14 døgn hentes fra historikken ved første kørsel.
 
+**0.84.1:** Styringens tal pr. time: setpunkt, hastighed og fremløbsmål gemmes også for en time, hvor enheden kun var tændt (eller værdien kun kendt) i en mindre del af den.
+
 **0.82.0:** Ny valgliste for en luft-luft-kilde: **»Varmest ved enheden«** – hvor varmt der højst må blive ved føleren ved enheden, i rummets egne grader. Stigens højeste setpunkt regnes ud af valget (minus den lærte dybde), så varmepumpen kan holde rummet ved enheden varmt nok til at forsyne de rum, den varmer for gennem ventilationen – uden at brugeren skal oversætte det til et setpunkt. Uden valg gælder »Højeste setpunkt« som før.
 
 **0.81.1:** De billige timer på økonomi er periodens billigste tredjedel af de frie timer – og aldrig en gul. (0.81.0 regnede alle grønne timer som billige; farven gives døgn for døgn, så en grøn aftentime kunne koste det dobbelte af nattens.)
