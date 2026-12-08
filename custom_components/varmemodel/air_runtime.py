@@ -463,7 +463,7 @@ class AirControl:
         meta = {m["navn"]: m for m in self._air_rooms_meta(s)}
         cst = self.hass.states.get(self.air_climate(s) or "")
         depth, _n = self._air_depth(a)
-        cap = None if cst is None else round(self._air_top(s, cst.attributes) + (depth - AIR_STOP_NEAR if depth is not None else 0.0), 2)
+        cap = None if cst is None else round(self._air_top(s, cst.attributes, run=True) + (depth - AIR_STOP_NEAR if depth is not None else 0.0), 2)
         base = {"via_jet": round(self._air_lift(a, ref_eid), 2), "via_cap": cap}
         ns, ne = str(self.air_setting(s, "air_night_start")), str(self.air_setting(s, "air_night_end"))
         tops = {True: _num(self.air_setting(s, AIR_VENT_NIGHT)) or 0.0, False: _num(self.air_setting(s, AIR_VENT_DAY)) or 0.0}
@@ -674,10 +674,18 @@ class AirControl:
                 return v, AIR_REF_UNIT, None if attr else eid
         return _num(attrs.get("current_temperature")), AIR_REF_UNIT, None
 
-    def _air_top(self, s: SourceState, attrs: Any) -> float:
-        """Stigens højeste setpunkt: brugerens valg inden for det, varmepumpen kan sættes til."""
+    def _air_top(self, s: SourceState, attrs: Any, run: bool = False) -> float:
+        """Stigens højeste setpunkt: brugerens valg inden for det, varmepumpen kan sættes til.
+
+        ``run`` (0.82.1): det højeste setpunkt, varmepumpen må *holdes i gang* med – efter »Varmest ved enheden«, når det er
+        valgt (aldrig under »Højeste setpunkt«). Brugeren 8/12-2026: valget er en accept af, at der bliver varmt ved enheden,
+        uden at varmepumpen stoppes i sit arbejde – ikke en højere stige. Så stigen klatrer stadig højst til »Højeste
+        setpunkt«; kun laveste trin (som følger føleren) og pausens grænse må gå op til det accepterede."""
         lo, hi = float(attrs.get("min_temp") or 16), float(attrs.get("max_temp") or 30)
         top_v = _num(self.air_setting(s, AIR_SP_TOP))
+        if not run:
+            return min(hi, max(lo, top_v if top_v is not None else hi))
+        user = min(hi, max(lo, top_v if top_v is not None else hi))
         # (0.82.0) »Varmest ved enheden«: brugeren vælger, hvad føleren dér højst må vise – setpunktet følger af det. Varmepumpen
         # stopper selv ``dybden`` over sit setpunkt, så højeste setpunkt = valget minus dybden (rundet ned til hele trin).
         # Uden lært dybde kendes sammenhængen ikke: så gælder »Højeste setpunkt«.
@@ -685,8 +693,8 @@ class AirControl:
         depth = self._air_depth(self.air.get(s.sid) or {})[0] if ref_max is not None else None
         if ref_max is not None and depth is not None:
             stp = float(attrs.get("target_temp_step") or 0.5)
-            top_v = math.floor((ref_max - depth + AIR_STOP_NEAR) / stp + 1e-9) * stp
-        return min(hi, max(lo, top_v if top_v is not None else hi))
+            return min(hi, max(lo, user, math.floor((ref_max - depth + AIR_STOP_NEAR) / stp + 1e-9) * stp))
+        return user
 
     @staticmethod
     def _air_depth(a: dict[str, Any], fan: str | None = None) -> tuple[float | None, int]:
@@ -880,6 +888,7 @@ class AirControl:
         stp = float(attrs.get("target_temp_step") or 0.5)
         lo = float(attrs.get("min_temp") or 16)
         top = self._air_top(s, attrs)
+        top_run = self._air_top(s, attrs, run=True)  # (0.82.1) laveste trin må følge føleren op til det accepterede
         ref, ref_name, ref_eid = self._air_ref(s, attrs)
         # Laveste trin (0.72.0): det aftalte tal (AIR_ANCHOR_BELOW), til husets egne målinger viser, hvor langt under føleren
         # setpunktet kan stå, før varmepumpen selv stopper (dybden) – så holdes laveste trin en margen fra den. Flyttes
@@ -903,14 +912,14 @@ class AirControl:
             anchor = prev_a if prev_a is not None and abs(want_a - prev_a) <= stp / 2 + AIR_ANCHOR_HYST else round(want_a / stp) * stp
             if depth is not None:
                 # … men aldrig så tæt på dybden, at varmepumpen selv stopper: så et setpunkt op
-                while ref - anchor > depth - AIR_STOP_GUARD and anchor < top:
+                while ref - anchor > depth - AIR_STOP_GUARD and anchor < top_run:
                     anchor += stp
         anchor = round(anchor, 2)
         a["anchor"] = anchor
         # Stigen starter aldrig under det laveste setpunkt, og spændet regnes derfra: ellers bliver trin under det laveste
         # til kopier (samme setpunkt og blæser) og toppen kun ankeret + spændet (gangen 18,5 → 19,5–20,0 i stedet for 19,5–22,5)
         base = max(anchor, sp_low) if sp_low is not None else anchor
-        sp_min = round(min(max(lo, base), top), 2)
+        sp_min = round(min(max(lo, base), top_run), 2)
         sp_max = max(sp_min, min(top, base + AIR_SPAN))
         fmin = self.air_setting(s, "air_fan_min")
         ladder = build_ladder(fans, cap, sp_min, sp_max, max(stp, AIR_LADDER_SP_STEP), quiet, fmin if fmin in fans else None, few=True)
@@ -2114,7 +2123,7 @@ class AirControl:
         urgent = hold or self.air_boost_active(s)  # varme i rød og »jeg fryser« venter ikke på en pause
         if cst is not None and want and not blocked_now:
             ref, _rn, ref_eid = self._air_ref(s, cst.attributes)
-            top = self._air_top(s, cst.attributes)
+            top = self._air_top(s, cst.attributes, run=True)
             depth, _n = self._air_depth(ast)
             pre_need, _blk = preload_per_room([{"blocked": h["blocked"]} for h in p.hours], p.rooms, self.setting(CONF_COMFORT_OFFSET))
             need = urgent or any(

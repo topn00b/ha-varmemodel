@@ -5967,10 +5967,12 @@ async def test_warmest_at_the_unit_sets_the_highest_setpoint(ha: HomeAssistant) 
     c.settings[f"{air}.air_sp_top"] = "21.0"
     assert c._air_top(s, attrs) == 21.0  # noqa: SLF001
     c.settings[f"{air}.air_ref_max"] = "24.0"
-    assert c._air_top(s, attrs) == 21.0  # dybden er ikke lært endnu  # noqa: SLF001
+    assert c._air_top(s, attrs, run=True) == 21.0  # dybden er ikke lært endnu  # noqa: SLF001
     c.air.setdefault(air, {})["cyc"] = {"v": 1, "ref": None, "t": time.time(), "stop": {"Mid": [[1, 1.6], [2, 1.5]], "High": [[3, 1.7]]}, "fald": {}}
     depth = c._air_depth(c.air[air])[0]  # noqa: SLF001
-    top = c._air_top(s, attrs)  # noqa: SLF001
-    assert depth is not None and top == math.floor((24.0 - depth + 0.1) * 2 + 1e-9) / 2 and top + depth - 0.1 <= 24.0 + 1e-9
-    c.settings[f"{air}.air_ref_max"] = "setpoint"
+    # 0.82.1: stigen klatrer stadig højst til »Højeste setpunkt«; kun det, varmepumpen holdes i gang med, følger valget
     assert c._air_top(s, attrs) == 21.0  # noqa: SLF001
+    top = c._air_top(s, attrs, run=True)  # noqa: SLF001
+    assert depth is not None and top == math.floor((24.0 - depth + 0.1) * 2 + 1e-9) / 2 and top + depth - 0.1 <= 24.0 + 1e-9 and top > 21.0
+    c.settings[f"{air}.air_ref_max"] = "setpoint"
+    assert c._air_top(s, attrs, run=True) == 21.0  # noqa: SLF001
