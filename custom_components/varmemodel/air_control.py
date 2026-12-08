@@ -514,6 +514,17 @@ def vent_now(samples: list[tuple[float, float, float]], k: float, min_n: int, mi
     return lam, (var / sdd) ** 0.5, len(rows)
 
 
+def vent_now_recent(rows: list[tuple[float, float, float, float]], end: float, windows: tuple[float, ...], k: float,
+                    min_n: int, min_dd: float) -> tuple[float, float, int] | None:
+    """Døren nu af det korteste vindue (sekunder før ``end``), der har målinger nok (0.82.2): en dør, der er åbnet eller
+    lukket for et par timer siden, ses, uden at timerne før blandes ind. ``rows``: (hastighed, forskel × tid, rest, tid)."""
+    for w in sorted(windows):
+        nu = vent_now([(v, d, y) for v, d, y, t in rows if t >= end - w], k, min_n, min_dd)
+        if nu is not None:
+            return nu
+    return None
+
+
 VENT_SPRING_STEP = 0.1  # °C: følerens trin – spredningen på et målt spring regnes aldrig mindre end det
 
 

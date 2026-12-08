@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.82.1';
+  const VERSION = '0.82.2';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -243,6 +243,7 @@
   // Kortenes egne valg huskes i browserfanen (0.53.0 – brugeren 30/11-2026: »fanerne hopper tilbage når man navigerer rundt«):
   // Home Assistant bygger kortene forfra, når dashboardet genindlæses, og så stod knapperne og afsnittene tilbage på start
   const hashStr = (x) => { let n = 0; for (let i = 0; i < x.length; i++) n = (n * 31 + x.charCodeAt(i)) | 0; return (n >>> 0).toString(36); };
+  const SCROLLS = new Map();
   class Base extends HTMLElement {
     setConfig(c) { this._c = c || {}; this._open = this._open || new Set(); this._restore(); if (this._h) this._draw(); }
     _sk() { return `vmcard:${this.localName}:${hashStr(JSON.stringify(this._c || {}))}`; }
@@ -359,10 +360,16 @@
       if (!force && html === this._html) return;
       this._html = html;
       // Kortets egne rulleområder (brede tabeller på mobil) beholder deres position hen over en gentegning
-      const sc = [...this.shadowRoot.querySelectorAll('.wrap')].map((e) => [e.scrollLeft, e.scrollTop]);
+      // (og hen over, at Home Assistant bygger hele kortet forfra: positionerne huskes pr. kort uden for elementet)
+      const was = [...this.shadowRoot.querySelectorAll('.wrap')];
+      const sc = was.length ? was.map((e) => [e.scrollLeft, e.scrollTop]) : (SCROLLS.get(this._sk()) || []);
+      SCROLLS.set(this._sk(), sc);
       this.shadowRoot.innerHTML = html;
       for (const id of this._open) { const d = this.shadowRoot.getElementById(id); if (d) d.open = true; }
-      this.shadowRoot.querySelectorAll('.wrap').forEach((e, i) => { if (sc[i] && (sc[i][0] || sc[i][1])) { e.scrollLeft = sc[i][0]; e.scrollTop = sc[i][1]; } });
+      const put = () => this.shadowRoot.querySelectorAll('.wrap').forEach((e, i) => { if (sc[i] && (sc[i][0] || sc[i][1])) { e.scrollLeft = sc[i][0]; e.scrollTop = sc[i][1]; } });
+      put();
+      // … og igen, når browseren har lagt kortet ud (er bredden ikke kendt endnu, bliver positionen ellers 0)
+      if (sc.some((p) => p && (p[0] || p[1])) && typeof requestAnimationFrame === 'function') requestAnimationFrame(() => { if (this._html === html) put(); });
     }
   }
 
@@ -1980,7 +1987,7 @@
               + `<td>${fan}</td><td>${air}</td><td class="n">${jump}</td></tr>`;
           };
           return `<div class="wrap"><table><tr><th>rum</th><th class="n">nu</th>`
-            + `<th title="Udledt af målingerne de seneste 6 timer – opdateres hver time">dør</th>`
+            + `<th title="Udledt af målingerne de seneste 2–6 timer – opdateres hver time">dør</th>`
             + `<th title="Den hastighed, der holder rummet på dets gulv med luften ved enheden, som den er nu (målt${since})">holder gulvet ved</th>`
             + `<th title="Den temperatur ved enheden, der holder rummet på dets gulv ved den højeste tilladte hastighed (dag ${esc(vs ? vs.maks_dag : '')}, nat ${esc(vs ? vs.maks_nat : '')}), med vejret som nu">kræver ved enheden${airNow !== null ? ` (nu ${fmt(airNow, 1)} °C)` : ''}</th>`
             + `<th class="n" title="Det, rummets føler flytter sig i den første time efter, at ventilationen starter (og det modsatte, når den stopper) – luften i rummet røres rundt. Tallet gælder den højeste hastighed om dagen.">føler ved start</th></tr>`

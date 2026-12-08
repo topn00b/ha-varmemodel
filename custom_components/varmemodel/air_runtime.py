@@ -69,7 +69,7 @@ from .air_control import (
     vent_fit,
     vent_fit_ok,
     vent_helps,
-    vent_now,
+    vent_now_recent,
     vent_speed_need,
     vent_speed_pick,
     vent_spring,
@@ -135,6 +135,7 @@ from .const import (
     AIR_VENT_NOW_MIN_DD,
     AIR_VENT_NOW_MIN_N,
     AIR_VENT_NOW_S,
+    AIR_VENT_NOW_WINDOWS,
     AIR_VENT_RECOVER_H,
     AIR_VENT_RED,
     AIR_ROOMS,
@@ -1499,7 +1500,7 @@ class AirControl:
 
         0.77.0: den første time efter, at ventilationen er startet eller stoppet, måles for sig (``vent_spring``): dér kan
         rummets føler springe, fordi luften i rummet røres rundt – det er hverken udluftning eller den jævne virkning. Og
-        døren: de seneste ``AIR_VENT_NOW_S`` sekunders målinger giver koblingen uden ventilation, som den er nu (``vent_now``).
+        døren: de seneste målinger (det korteste af ``AIR_VENT_NOW_WINDOWS`` med målinger nok) giver koblingen uden ventilation, som den er nu (``vent_now``).
         Giver {t, fra, rum: {navn: fit}, målinger, skift …}."""
         import bisect
 
@@ -1607,7 +1608,7 @@ class AirControl:
             if f is None:
                 continue
             # døren nu: de seneste timers målinger alene
-            nu = vent_now([(v, d, y) for v, d, y, t in rows if t >= end - AIR_VENT_NOW_S], f["k"], AIR_VENT_NOW_MIN_N, AIR_VENT_NOW_MIN_DD)
+            nu = vent_now_recent(rows, end, AIR_VENT_NOW_WINDOWS, f["k"], AIR_VENT_NOW_MIN_N, AIR_VENT_NOW_MIN_DD)
             if nu is not None:
                 f.update(l_nu=round(nu[0], 4), se_l_nu=round(nu[1], 4), n_nu=nu[2])
                 # … og den bruges, når de seneste timer sikkert afviger fra hele periodens (mindst 2 standardfejl): døren er

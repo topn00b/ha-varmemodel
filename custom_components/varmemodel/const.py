@@ -373,6 +373,9 @@ AIR_VENT_SPEED_HYST = 0.5  # hastigheden sættes først ned, når behovet er et 
 # følger gangen, et med lukket dør gør næsten ikke. Vinduet er et valg mellem hurtigt og sikkert: på kortere tid drukner
 # koblingen i følerens trin (0,1 °C). De seneste timers tal bruges kun, når det sikkert afviger fra hele periodens
 AIR_VENT_NOW_S = 6 * 3600
+# Døren nu (0.82.2): det korteste af disse vinduer, der har målinger nok, afgør det – en dør, der blev åbnet for to timer
+# siden, skal ikke vente på, at de lukkede timer før er gledet ud af seks timers gennemsnit
+AIR_VENT_NOW_WINDOWS = (2 * 3600, 3 * 3600, 4 * 3600, AIR_VENT_NOW_S)
 AIR_VENT_NOW_MIN_N = 5  # … mindst så mange målinger i vinduet
 AIR_VENT_NOW_MIN_DD = 0.5  # … og så meget forskel × tid i alt (sum af kvadrater, (°C·t)²): uden forskel kan koblingen ikke ses
 # Springet (0.77.0): når ventilationen starter eller stopper, kan rummets føler flytte sig med det samme – luften i rummet

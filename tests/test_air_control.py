@@ -594,6 +594,17 @@ def test_ventilation_learning_state_door_and_jump() -> None:
     lam, se, n = vent_now(rows, 0.014, 5, 0.5)
     assert abs(lam - 0.12) < 1e-9 and se < 1e-9 and n == 8
     assert vent_now(rows[:3], 0.014, 5, 0.5) is None  # for få målinger
+    # døren blev åbnet for to timer siden efter en nat med lukket dør: det korteste vindue med målinger nok afgør det –
+    # seks timer under ét ville blande de lukkede timer ind
+    from custom_components.varmemodel.air_control import vent_now_recent
+    shut = [(1, 1.0, (0.02 - 0.08 + 0.014) * 1.0, 3600.0 * h) for h in (0.5, 1, 1.5, 2, 2.5, 3, 3.5)]
+    opened = [(7, 0.8, (0.20 - 0.08 + 0.014 * 7) * 0.8, 3600.0 * h) for h in (4.2, 4.5, 4.8, 5.1, 5.4, 5.7)]
+    wins = (2 * 3600, 3 * 3600, 4 * 3600, 6 * 3600)
+    lam2, _se2, n2 = vent_now_recent(shut + opened, 6 * 3600.0, wins, 0.014, 5, 0.5)
+    assert abs(lam2 - 0.12) < 1e-9 and n2 == 6
+    lam6, _se6, n6 = vent_now(([(v, d, y) for v, d, y, _t in shut + opened]), 0.014, 5, 0.5)
+    assert n6 == 13 and lam6 < 0.06
+    assert vent_now_recent(shut[:3], 6 * 3600.0, wins, 0.014, 5, 0.5) is None
     assert vent_now([(0, 0.05, 0.01)] * 8, 0.014, 5, 0.5) is None  # ingen forskel til luften ved enheden: koblingen kan ikke ses
 
     # springet: føleren falder ca. 1 °C ved hvert start (og kommer tilbage ved hvert stop – regnet med modsat fortegn)
