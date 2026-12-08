@@ -373,6 +373,12 @@
       "air_sp_top": {
         "name": "Highest setpoint"
       },
+      "air_ref_max": {
+        "name": "Warmest at the unit",
+        "state": {
+          "setpoint": "By highest setpoint"
+        }
+      },
       "dhw_priority": {
         "name": "Hot water priority",
         "state": {

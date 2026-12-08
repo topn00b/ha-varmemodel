@@ -373,6 +373,12 @@
       "air_sp_top": {
         "name": "Højeste setpunkt"
       },
+      "air_ref_max": {
+        "name": "Varmest ved enheden",
+        "state": {
+          "setpoint": "Efter højeste setpunkt"
+        }
+      },
       "dhw_priority": {
         "name": "Varmt vand prioritet",
         "state": {

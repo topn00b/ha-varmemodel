@@ -343,7 +343,7 @@ CONF_ASSIST_SPEED = "assist_fan_speed"  # valgfri: dens hastighed (0 = står)
 AIR_ROOMS = "air_rooms"
 AIR_ROOMS_NONE = "none"
 AIR_ROOMS_MAX = 5  # så mange rum kan vælges til og fra (alle kombinationer er valgmuligheder); rum ud over dem er altid med
-AIR_SELECTS = ("air_priority", "air_fan_min", "air_fan_day", "air_fan_night", "air_swing_v", "air_swing_h", "air_ref", "air_sp_low", "air_sp_top",
+AIR_SELECTS = ("air_priority", "air_fan_min", "air_fan_day", "air_fan_night", "air_swing_v", "air_swing_h", "air_ref", "air_sp_low", "air_sp_top", "air_ref_max",
                "air_economy", AIR_ROOMS)
 # Luft-luft-kildens eget tal for »økonomi: må gå under gulvet med« (0.45.0): »house« = som huset, ellers °C
 AIR_ECONOMY = "air_economy"
@@ -388,6 +388,11 @@ AIR_VENT_SPRING_MIN = 3  # springet bruges, når det er målt ved mindst så man
 VENT_WORDS = ("ventilation", "ventilator")  # en begivenhed i tiltags-kalenderen med et af ordene: ventilationen er ændret
 AIR_VENT_HOLD = 300  # sekunder: ventilationen skifter højst så tit (ellers kører den til/fra, når et rum ligger på gulvet)
 AIR_REF = "air_ref"  # føleren ved enheden, som stigens temperaturer måles fra: enhedens egen eller et af kildens rum
+# Varmest ved enheden (0.82.0, brugeren 8/12-2026: »en dropdown, så jeg kan skrue på hvor varmt jeg vil acceptere at gangen
+# bliver for at kunne få tilstrækkelig varme i de andre rum«): det, føleren ved enheden højst må vise, i rummets egne
+# grader. Valgt: stigens højeste setpunkt regnes ud af det (minus den lærte dybde). »setpoint« = efter »Højeste setpunkt«.
+AIR_REF_MAX = "air_ref_max"
+AIR_REF_MAX_OFF = "setpoint"
 AIR_REF_UNIT = "enheden"  # valget »enhedens egen føler«
 AIR_SP_TOP = "air_sp_top"  # stigens højeste setpunkt (°C) – standard: rummenes højeste gulv + AIR_SPAN
 AIR_SP_LOW = "air_sp_low"  # stigens laveste setpunkt (°C) – aldrig under rummenes højeste gulv: der skal mindst være så varmt ved enheden, som de rum, den betjener, skal holde

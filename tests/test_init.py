@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
+import math
 import time
 
 import pytest
@@ -5953,3 +5954,23 @@ async def test_air_heat_per_kwh_by_outdoor_temperature_from_calibration_to_plan(
     assert "Loft" not in json.dumps(pi) and pi["rooms"][0]["name"] == "rum_1" and pi["rooms"][0]["out_gain"] == src["out_gain"]
     again = air_plan_from_dump(pi)
     assert [x["el_kw"] for x in again.hours] == [x["el_kw"] for x in p["hours"]]
+
+
+async def test_warmest_at_the_unit_sets_the_highest_setpoint(ha: HomeAssistant) -> None:
+    """0.82.0 (brugeren 8/12-2026: en valgliste for, hvor varmt der må blive ved enheden, så varmen kan nå de andre rum):
+    valget står i rummets egne grader, og stigens højeste setpunkt regnes ud af det – valget minus den lærte dybde, rundet
+    ned til hele trin. Uden valg, eller uden lært dybde, gælder »Højeste setpunkt«."""
+    c, s, air = await _air_ref_entry(ha)
+    sel = next(x for x in ha.states.async_all("select") if "luft_luft" in x.entity_id and x.entity_id.endswith("warmest_at_the_unit"))
+    assert sel.state == "setpoint" and sel.attributes["options"][:2] == ["setpoint", "16.0"]
+    attrs = ha.states.get("climate.ll").attributes
+    c.settings[f"{air}.air_sp_top"] = "21.0"
+    assert c._air_top(s, attrs) == 21.0  # noqa: SLF001
+    c.settings[f"{air}.air_ref_max"] = "24.0"
+    assert c._air_top(s, attrs) == 21.0  # dybden er ikke lært endnu  # noqa: SLF001
+    c.air.setdefault(air, {})["cyc"] = {"v": 1, "ref": None, "t": time.time(), "stop": {"Mid": [[1, 1.6], [2, 1.5]], "High": [[3, 1.7]]}, "fald": {}}
+    depth = c._air_depth(c.air[air])[0]  # noqa: SLF001
+    top = c._air_top(s, attrs)  # noqa: SLF001
+    assert depth is not None and top == math.floor((24.0 - depth + 0.1) * 2 + 1e-9) / 2 and top + depth - 0.1 <= 24.0 + 1e-9
+    c.settings[f"{air}.air_ref_max"] = "setpoint"
+    assert c._air_top(s, attrs) == 21.0  # noqa: SLF001

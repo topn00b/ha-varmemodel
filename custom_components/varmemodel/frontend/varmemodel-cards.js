@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.81.1';
+  const VERSION = '0.82.0';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -404,7 +404,7 @@
   const SET_GROUPS = [
     ['Styring', ['air_control', 'air_boost', 'air_priority', 'air_rooms', 'air_economy', 'hydro_control', 'flow_control']],
     ['Blæser: laveste og højeste (støj)', ['air_fan_min', 'air_fan_day', 'air_fan_night', 'air_night_start', 'air_night_end']],
-    ['Stigens temperaturer', ['air_ref', 'air_sp_low', 'air_sp_top']],
+    ['Stigens temperaturer', ['air_ref', 'air_sp_low', 'air_sp_top', 'air_ref_max']],
     ['Lameller', ['air_swing_v', 'air_swing_h']],
   ];
   // Kortets egne navne (uafhængigt af HA's systemsprog)
@@ -412,12 +412,12 @@
     air_control: 'Varmemodel styrer varmepumpen', air_boost: 'Jeg fryser', flow_control: 'Varmemodel styrer fremløb', hydro_control: 'Varmemodel styrer varmepumpen', air_fan_day: 'Maks. blæser dag', air_fan_night: 'Maks. blæser nat',
     air_night_start: 'Nat begynder', air_night_end: 'Nat slutter', air_swing_v: 'Lameller op/ned', air_swing_h: 'Lameller side',
     air_priority: 'Prioritet', air_fan_min: 'Min. blæser', air_economy: 'Økonomi: må gå under gulvet i røde timer med',
-    air_ref: 'Føler ved enheden', air_sp_low: 'Laveste setpunkt', air_sp_top: 'Højeste setpunkt',
+    air_ref: 'Føler ved enheden', air_sp_low: 'Laveste setpunkt', air_sp_top: 'Højeste setpunkt', air_ref_max: 'Varmest ved enheden',
     air_vent_control: 'Varmemodel styrer ventilationen', air_vent_rooms: 'Henter varme til', air_vent_day: 'Maks. hastighed dag', air_vent_night: 'Maks. hastighed nat',
     air_vent_speed: 'Hastighed', air_vent_red: 'Kører også i blokerede timer', air_rooms: 'Varmer for',
   };
   // Valgenes navne på kortet (værdien, der gemmes, er uændret)
-  const OPT_NAMES = { economy: 'økonomi', balance: 'balance', comfort: 'komfort', enheden: 'enhedens egen føler' };
+  const OPT_NAMES = { economy: 'økonomi', balance: 'balance', comfort: 'komfort', enheden: 'enhedens egen føler', setpoint: 'efter højeste setpunkt' };
   // Prioritet (husets valg): dropdown + hvad hvert trin ville vælge lige nu – planen regner selv pris og virkning ud for
   // hver hævning af fremløbet (ingen faste prisgrænser), så man kan se, hvad et trin koster, før man vælger det
   function priorityBox(h, vm, src) {
@@ -616,7 +616,7 @@
         const a = s0.attributes || {}; const dom = eid.split('.')[0]; const name = SET_NAMES[k] || String(a.friendly_name || k).replace(src.name, '').trim();
         let ctl = '';
         // (et setpunkt vises som temperatur; værdien, der gemmes, er uændret)
-        const on = (x) => ((k === 'air_sp_top' || k === 'air_sp_low' || k === 'air_economy') && num(x) !== null ? `${fmt(num(x), 1)} °C`
+        const on = (x) => ((k === 'air_sp_top' || k === 'air_sp_low' || k === 'air_ref_max' || k === 'air_economy') && num(x) !== null ? `${fmt(num(x), 1)} °C`
           : k === 'air_economy' && x === 'house' ? 'som huset' : (OPT_NAMES[x] || x));
         if (k === 'air_rooms') {
           // (0.78.0) flervalg: et hak pr. rum – valget gemmes som den tilsvarende kombination i valg-entiteten

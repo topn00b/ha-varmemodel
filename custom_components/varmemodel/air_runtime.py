@@ -104,6 +104,8 @@ from .const import (
     AIR_MIN_ON,
     AIR_PRIORITY,
     AIR_REF,
+    AIR_REF_MAX,
+    AIR_REF_MAX_OFF,
     AIR_REF_UNIT,
     AIR_PRE_BLOCK_MIN,
     AIR_REST_MIN_OFF,
@@ -544,9 +546,9 @@ class AirControl:
             lo, hi = _num(sp.attributes.get("min")), _num(sp.attributes.get("max"))
             lo, hi = max(1, int(lo or 1)), int(hi or 4)
             return [str(k) for k in range(lo, hi + 1)]
-        if key in (AIR_SP_TOP, AIR_SP_LOW):
+        if key in (AIR_SP_TOP, AIR_SP_LOW, AIR_REF_MAX):
             lo, hi, stp = float(a.get("min_temp") or 16), float(a.get("max_temp") or 30), float(a.get("target_temp_step") or 0.5)
-            return [f"{lo + k * stp:.1f}" for k in range(int(round((hi - lo) / stp)) + 1)]
+            return [*([AIR_REF_MAX_OFF] if key == AIR_REF_MAX else []), *(f"{lo + k * stp:.1f}" for k in range(int(round((hi - lo) / stp)) + 1))]
         return []
 
     def air_setting(self, s: SourceState, key: str) -> Any:
@@ -594,6 +596,8 @@ class AirControl:
             return AIR_ECONOMY_HOUSE
         if key == AIR_SP_TOP:
             return self._air_top_default(s)
+        if key == AIR_REF_MAX:
+            return AIR_REF_MAX_OFF
         cst = self.hass.states.get(self.air_climate(s) or "")
         fans = fan_options((cst.attributes if cst else {}).get("fan_modes")) or ["–"]
         if key == "air_fan_day":
@@ -674,6 +678,14 @@ class AirControl:
         """Stigens højeste setpunkt: brugerens valg inden for det, varmepumpen kan sættes til."""
         lo, hi = float(attrs.get("min_temp") or 16), float(attrs.get("max_temp") or 30)
         top_v = _num(self.air_setting(s, AIR_SP_TOP))
+        # (0.82.0) »Varmest ved enheden«: brugeren vælger, hvad føleren dér højst må vise – setpunktet følger af det. Varmepumpen
+        # stopper selv ``dybden`` over sit setpunkt, så højeste setpunkt = valget minus dybden (rundet ned til hele trin).
+        # Uden lært dybde kendes sammenhængen ikke: så gælder »Højeste setpunkt«.
+        ref_max = _num(self.air_setting(s, AIR_REF_MAX))
+        depth = self._air_depth(self.air.get(s.sid) or {})[0] if ref_max is not None else None
+        if ref_max is not None and depth is not None:
+            stp = float(attrs.get("target_temp_step") or 0.5)
+            top_v = math.floor((ref_max - depth + AIR_STOP_NEAR) / stp + 1e-9) * stp
         return min(hi, max(lo, top_v if top_v is not None else hi))
 
     @staticmethod
