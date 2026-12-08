@@ -196,6 +196,7 @@ async def async_remove_entry(hass: HomeAssistant, entry: VarmemodelConfigEntry) 
     from homeassistant.helpers.storage import Store
 
     await Store(hass, 1, f"{DOMAIN}.{entry.entry_id}").async_remove()
+    await Store(hass, 1, f"{DOMAIN}.{entry.entry_id}.arkiv").async_remove()
 
 
 async def async_remove_config_entry_device(hass: HomeAssistant, entry: ConfigEntry, device) -> bool:

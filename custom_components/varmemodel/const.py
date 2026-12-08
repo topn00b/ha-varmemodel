@@ -75,7 +75,11 @@ DEFAULT_WINDOW_DAYS = 60
 # ``calibration.pick_history``). Så langt tilbage læses timestatistikken højst, og så mange døgn holdes ude til afprøvningen
 ROOM_HISTORY_DAYS = 1100
 ROOM_HOLD_DAYS = 14
-COLLECT_KEEP_DAYS = 120
+COLLECT_KEEP_DAYS = 120  # så mange døgn af de opsamlede timer ligger i det daglige lager – ældre timer flyttes til arkivet
+# Arkivet (0.84.0): de opsamlede timer og portioner slettes aldrig. De ældre end COLLECT_KEEP_DAYS gemmes i en fil for sig,
+# der kun skrives ved kalibreringen (det daglige lager skrives ofte og skal være lille). De nyeste døgn af arkivets timer
+# bliver også liggende i det daglige lager, så intet tabes, hvis arkivet ikke når at blive skrivet
+ARCHIVE_OVERLAP_DAYS = 3
 BACKFILL_DAYS = 14
 
 MODE_CALIBRATED = "calibrated"

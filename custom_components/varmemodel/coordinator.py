@@ -72,7 +72,9 @@ from .const import (
     BLOCK_QUARTERS_MIN,
     CALIBRATION_HOUR,
     CALIBRATION_MINUTE,
+    ARCHIVE_OVERLAP_DAYS,
     CALIB_VERSION,
+    COLLECT_KEEP_DAYS,
     CONF_BLOCK_CODES,
     CONF_BLOCK_ENTITY,
     CONF_BLOCK_NOW_ENTITY,
@@ -197,6 +199,9 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
         self.hass = hass
         self.entry = entry
         self.store: Store = Store(hass, STORE_VERSION, f"{DOMAIN}.{entry.entry_id}")
+        # 0.84.0: de ældre opsamlede timer og portioner i en fil for sig (se ``ARCHIVE_OVERLAP_DAYS``)
+        self.archive: Store = Store(hass, STORE_VERSION, f"{DOMAIN}.{entry.entry_id}.arkiv")
+        self._archived = 0
         self.collected: dict[str, dict[str, Any]] = {}  # husets timer: vejr, udluftning, telestater
         self.sources: dict[str, SourceState] = {}
         self.runs: list[dict[str, Any]] = []
@@ -416,6 +421,19 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
         self.last_known = data.get("last_known", {})
         for sid, s in self.sources.items():
             s.load((data.get("sources") or {}).get(sid, {}))
+        try:
+            old = await self.archive.async_load() or {}
+        except Exception:  # noqa: BLE001 – et ulæseligt arkiv må ikke stoppe integrationen: de nyeste timer er i lageret
+            _LOGGER.exception("Arkivet med de ældre opsamlede timer kunne ikke læses")
+            old = {}
+        for k, v in (old.get("collected") or {}).items():
+            self.collected.setdefault(k, v)
+        for sid, s in self.sources.items():
+            o = (old.get("sources") or {}).get(sid) or {}
+            for k, v in (o.get("collected") or {}).items():
+                s.collected.setdefault(k, v)
+            for k, v in (o.get("slots") or {}).items():
+                s.slots.setdefault(k, v)
         if data and data.get("calib_version") != CALIB_VERSION:
             # Ny regnemetode: tallene regnes forfra (opsamlede timer beholdes)
             for s in self.sources.values():
@@ -506,8 +524,27 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
         self._sync_issues({})
         await self._save(force=True)
 
+    def _archive_data(self, now: float) -> dict[str, Any]:
+        """De opsamlede timer og portioner, der er ældre end det daglige lagers døgn – de gemmes for sig og slettes aldrig."""
+        cut = now - COLLECT_KEEP_DAYS * 86400
+        old = lambda d: {k: v for k, v in d.items() if int(k) < cut}  # noqa: E731
+        return {"collected": old(self.collected),
+                "sources": {sid: {"collected": old(s.collected), "slots": old(s.slots)} for sid, s in self.sources.items()}}
+
+    async def async_save_archive(self) -> None:
+        """Skriv arkivet, når der er kommet timer til (ved kalibreringen – ikke ved hver gemning)."""
+        data = self._archive_data(time.time())
+        n = len(data["collected"]) + sum(len(x["collected"]) + len(x["slots"]) for x in data["sources"].values())
+        if n and n != self._archived and not self._stopped:
+            await self.archive.async_save(data)
+            self._archived = n
+
     def _data(self) -> dict[str, Any]:
-        return {"collected": self.collected, "sources": {sid: s.as_store() for sid, s in self.sources.items()},
+        # de ældste timer ligger i arkivet (med nogle døgns overlap, så intet tabes mellem to skrivninger af det)
+        cut = time.time() - (COLLECT_KEEP_DAYS + ARCHIVE_OVERLAP_DAYS) * 86400
+        new = lambda d: {k: v for k, v in d.items() if int(k) >= cut}  # noqa: E731
+        return {"collected": new(self.collected),
+                "sources": {sid: {**s.as_store(), "collected": new(s.collected), "slots": new(s.slots)} for sid, s in self.sources.items()},
                 "runs": self.runs[-30:], "mode": self.mode, "calib_version": CALIB_VERSION, "sw": getattr(self, "_sw_cal", getattr(self, "_sw", "")),
                 "rooms": self.rooms, "room_heat": self.room_heat, "settings": self.settings, "plan_log": self.plan_log,
                 "fc_log": self.fc_log, "yesterday": self.yesterday, "measures": self.measures,

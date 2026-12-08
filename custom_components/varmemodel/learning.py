@@ -55,7 +55,6 @@ from .const import (
     CALIBRATION_HOUR,
     CALIBRATION_MINUTE,
     CALIB_VERSION,
-    COLLECT_KEEP_DAYS,
     CONF_COMFORT_OFFSET,
     CONF_COMPRESSOR,
     CONF_DEFROST,
@@ -65,6 +64,8 @@ from .const import (
     CONF_ELECTRICITY_BACKUP,
     CONF_FLOW,
     CONF_FLOW_RATE,
+    CONF_ASSIST,
+    CONF_ASSIST_SPEED,
     CONF_FLOW_TARGET,
     CONF_LOOP_METER_DT,
     CONF_LOOP_METER_VOLUME,
@@ -129,6 +130,10 @@ class Learning:
         for s in self.sources.values():
             if self._pipes(s):
                 missing += [int(k) for k, v in s.collected.items() if "qp" not in v and int(k) >= earliest]
+        # 0.84.0: styringens tal time for time – timer uden dem regnes igen (så langt historikken rækker)
+        for s in self.sources.values():
+            if self._control_eids(s):
+                missing += [int(k) for k, v in s.collected.items() if "c" not in v and int(k) >= earliest]
         start = max(min(starts + ([min(missing)] if missing else [])), earliest)
         if start >= end:
             self._heat_check()  # også efter en genstart, hvor timerne allerede er opsamlet
@@ -140,10 +145,6 @@ class Learning:
             s = self.sources[sid]
             for k, v in rows.items():
                 s.collected.setdefault(str(k), {}).update(v)
-        cutoff = now - COLLECT_KEEP_DAYS * 86400
-        self.collected = {k: v for k, v in self.collected.items() if int(k) >= cutoff}
-        for s in self.sources.values():
-            s.collected = {k: v for k, v in s.collected.items() if int(k) >= cutoff}
         self._heat_check()
 
     def _pipes(self, s: SourceState) -> bool:
@@ -209,6 +210,15 @@ class Learning:
                     out[h]["air"].append(eid)
         return out
 
+    def _control_eids(self, s: SourceState) -> dict[str, str]:
+        """Entiteterne, styringen virker gennem (0.84.0): luft-luft: klimaentiteten og ventilationen (med hastighed);
+        vandbåren: fremløbsmålet. Deres tilstand gemmes time for time (``c`` i kildens timer), fordi Home Assistant kun
+        gemmer den i 10–14 døgn – og uden den kan stigen, ventilationen og løftet ikke læres over en hel vinter."""
+        if s.kind == SOURCE_HYDRONIC:
+            return {k: v for k, v in {"target": s.conf.get(CONF_FLOW_TARGET)}.items() if v}
+        return {k: v for k, v in {"climate": self.air_climate(s), "vent": s.conf.get(CONF_ASSIST),
+                                  "vent_speed": s.conf.get(CONF_ASSIST_SPEED)}.items() if v}
+
     def _collect_sync(self, start: float, end: float) -> tuple[dict[int, dict[str, Any]], dict[str, dict[int, dict[str, Any]]]]:
         a, b = dt_util.utc_from_timestamp(start), dt_util.utc_from_timestamp(end)
         hours = range(int(start), int(end), agg.HOUR)
@@ -273,6 +283,44 @@ class Learning:
                 for h in hours:
                     out[h]["qp"] = cover(pipe.get(h), h)
                     out[h]["ql"] = cover(lg.get(h), h)
+            # 0.84.0: styringens tal – setpunkt, blæser, ventilation og fremløbsmål – time for time
+            ctl = self._control_eids(src)
+            if ctl:
+                dead, off_words = ("unknown", "unavailable"), ("off", "fra", "0", "false", "slukket")
+                cc: dict[int, dict[str, Any]] = {h: {} for h in hours}
+                if eid := ctl.get("climate"):
+                    sts = [x for x in changes(eid) if x.state not in dead]
+                    for h, m in agg.minutes_per_hour(agg.intervals([(x.last_updated.timestamp(), x.state != "off") for x in sts], end), start, end).items():
+                        if h in cc and sts:
+                            cc[h]["on"] = m
+                    for h, v in agg.step_mean([(x.last_updated.timestamp(), None if x.state == "off" else _num(x.attributes.get("temperature")))
+                                               for x in sts], start, end).items():
+                        if h in cc:
+                            cc[h]["sp"] = v
+                    for mode in sorted({str(x.attributes.get("fan_mode")) for x in sts if x.state != "off" and x.attributes.get("fan_mode")}):
+                        iv = agg.intervals([(x.last_updated.timestamp(), x.state != "off" and str(x.attributes.get("fan_mode")) == mode)
+                                            for x in sts], end)
+                        for h, m in agg.minutes_per_hour(iv, start, end).items():
+                            if h in cc and m > 0:
+                                cc[h].setdefault("fan", {})[mode] = m
+                if eid := ctl.get("vent"):
+                    sts = [x for x in changes(eid) if x.state not in dead]
+                    for h, m in agg.minutes_per_hour(agg.intervals([(x.last_updated.timestamp(), x.state.lower() not in off_words) for x in sts], end),
+                                                     start, end).items():
+                        if h in cc and sts:
+                            cc[h]["von"] = m
+                if eid := ctl.get("vent_speed"):
+                    for h, v in agg.step_mean([(x.last_updated.timestamp(), _num(x.state)) for x in changes(eid)], start, end).items():
+                        if h in cc:
+                            cc[h]["vsp"] = v
+                if eid := ctl.get("target"):
+                    pts = [(x.last_updated.timestamp(), _num(x.attributes.get("temperature")) if eid.startswith("climate.") else _num(x.state))
+                           for x in changes(eid) if x.state not in dead]
+                    for h, v in agg.step_mean(pts, start, end).items():
+                        if h in cc:
+                            cc[h]["tg"] = v
+                for h in hours:
+                    out[h]["c"] = cc[h]
             if eid := src.eid(CONF_UNIT_TEMP):
                 for h, v in agg.step_mean(attr_series(eid, src.conf.get(CONF_UNIT_TEMP_ATTR) or None, 0.0, False), start, end).items():
                     out[h]["ut"] = v
@@ -518,6 +566,10 @@ class Learning:
             self.status_note += f" – alt er lært ca. {dt_util.as_local(dt_util.utc_from_timestamp(max(ends))).strftime('%-d/%-m')}"
         self.runs.append({"at": now, "hours": n_hours, "fitted": n_ok, "limited": changed, "status": self.status, "note": self.status_note})
         self._sw_cal = getattr(self, "_sw", "")  # tallene er nu regnet med denne udgave
+        try:
+            await self.async_save_archive()  # før det daglige lager: timer forlader først lageret, når arkivet har dem
+        except Exception:  # noqa: BLE001 – arkivet må ikke vælte kalibreringen (timerne bliver i lageret i overlappet)
+            _LOGGER.exception("Arkivet med de ældre opsamlede timer kunne ikke skrives")
         await self._save()
         self._notify()
 
@@ -807,8 +859,6 @@ class Learning:
             qp, qr = q5.get(sl.ts), qr5.get(sl.ts)
             s.slots[str(sl.ts)] = [round(sl.q, 4), round(sl.e, 4), round(sl.t_out, 2), round(sl.t_flow, 2), sl.run_min,
                                    None if qp is None else round(qp, 4), None if qr is None else round(qr, 4)]
-        cutoff = end.timestamp() - COLLECT_KEEP_DAYS * 86400
-        s.slots = {k: v for k, v in s.slots.items() if int(k) >= cutoff}
         good = self._good_slots(s)
         steady = fit_cop_steady(good)
         # Planens COP-model (0.76.0): samme tilpasning, men på portionernes varme i planens enhed – så bruges den, som den

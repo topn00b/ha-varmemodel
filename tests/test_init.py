@@ -5976,3 +5976,62 @@ async def test_warmest_at_the_unit_sets_the_highest_setpoint(ha: HomeAssistant) 
     assert depth is not None and top == math.floor((24.0 - depth + 0.1) * 2 + 1e-9) / 2 and top + depth - 0.1 <= 24.0 + 1e-9 and top > 21.0
     c.settings[f"{air}.air_ref_max"] = "setpoint"
     assert c._air_top(s, attrs, run=True) == 21.0  # noqa: SLF001
+
+
+async def test_control_values_are_collected_per_hour(ha: HomeAssistant) -> None:
+    """Styringens tal time for time (0.84.0): luft-luft-enhedens minutter tændt, setpunkt og blæser, ventilationens minutter
+    og hastighed, og den vandbårne varmepumpes fremløbsmål – Home Assistant gemmer selv kun tilstandene i 10–14 døgn."""
+    ha.states.async_set("climate.loft", "heat", {"temperature": 21.5, "fan_mode": "High"})
+    ha.states.async_set("switch.kanal", "on")
+    ha.states.async_set("number.kanal_fart", "7")
+    ha.states.async_set("number.maal", "33")
+    await async_wait_recording_done(ha)
+    air = {**AIR, "climate": "climate.loft", "assist_fan": "switch.kanal", "assist_fan_speed": "number.kanal_fart"}
+    hyd = {**HYD, "flow_target": "number.maal"}
+    e = MockConfigEntry(domain=DOMAIN, title="Hus", version=2, data=HOUSE, subentries_data=[_sub(hyd, "source"), _sub(air, "source")])
+    e.add_to_hass(ha)
+    assert await ha.config_entries.async_setup(e.entry_id)
+    await ha.async_block_till_done()
+    c = e.runtime_data
+    h0 = time.time() // 3600 * 3600
+    _, per = c._collect_sync(h0 - 3600, h0 + 3 * 3600)  # timen efter "nu" er helt dækket
+    nxt = int(h0 + 3600)
+    by = {c.sources[sid].name: rows[nxt]["c"] for sid, rows in per.items()}
+    assert by["Luft-luft"] == {"on": 60.0, "sp": 21.5, "fan": {"High": 60.0}, "von": 60.0, "vsp": 7.0}
+    assert by["Luft-vand"] == {"tg": 33.0}
+
+
+async def test_old_hours_move_to_the_archive_and_come_back(ha: HomeAssistant, hass_storage) -> None:
+    """Arkivet (0.84.0): opsamlede timer og portioner slettes aldrig. De ældre end det daglige lagers døgn skrives i en fil
+    for sig ved kalibreringen og læses ind igen ved start; det daglige lager holder kun de nyere (plus et overlap)."""
+    from custom_components.varmemodel.const import ARCHIVE_OVERLAP_DAYS, COLLECT_KEEP_DAYS
+
+    e = MockConfigEntry(domain=DOMAIN, title="Hus", version=2, data=HOUSE, subentries_data=[_sub(HYD, "source")])
+    e.add_to_hass(ha)
+    assert await ha.config_entries.async_setup(e.entry_id)
+    await ha.async_block_till_done()
+    c = e.runtime_data
+    s = next(iter(c.sources.values()))
+    now = int(time.time() // 3600 * 3600)
+    old, mid, new = (str(now - d * 86400) for d in (COLLECT_KEEP_DAYS + ARCHIVE_OVERLAP_DAYS + 30, COLLECT_KEEP_DAYS + 1, 5))
+    for k in (old, mid, new):
+        c.collected[k] = {"ws": 3.0}
+        s.collected[k] = {"comp": 60.0}
+        s.slots[k] = [1.0, 0.3, 4.0, 32.0, 5, None, None]
+    await c.async_save_archive()
+    await c._save()
+    await ha.async_block_till_done()
+    arch = hass_storage[f"{DOMAIN}.{e.entry_id}.arkiv"]["data"]
+    main = hass_storage[f"{DOMAIN}.{e.entry_id}"]["data"]
+    # arkivet: alt ældre end lagerets døgn; lageret: alt nyere – og overlappet ligger begge steder
+    assert set(arch["collected"]) >= {old, mid} and new not in arch["collected"]
+    assert old not in main["collected"] and {mid, new} <= set(main["collected"])
+    assert old in arch["sources"][s.sid]["collected"] and old in arch["sources"][s.sid]["slots"]
+    assert old not in main["sources"][s.sid]["collected"] and old not in main["sources"][s.sid]["slots"]
+    assert old in c.collected and old in s.slots  # i hukommelsen er alt med
+    # efter en genstart er de gamle timer tilbage
+    assert await ha.config_entries.async_reload(e.entry_id)
+    await ha.async_block_till_done()
+    c2 = e.runtime_data
+    s2 = next(iter(c2.sources.values()))
+    assert c2.collected[old] == {"ws": 3.0} and s2.collected[old] == {"comp": 60.0} and s2.slots[old][0] == 1.0
