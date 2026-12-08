@@ -1867,6 +1867,47 @@ def fit_room(hours: list[RoomHour], block: int = 6, step: int = 3, min_blocks: i
 AIRING_EXCUSE_S = 1800  # et fald fra 30 min. før til 30 min. efter, at rummets luft-luft-enhed stoppede, er enheden (0.51.0)
 
 
+def pick_history(hours: list[RoomHour], fit_fn: Any, base_h: int, hold_h: int) -> tuple[list[RoomHour], dict[str, Any] | None]:
+    """Hvor lang historik rummet skal lære af (0.83.0): den, der forudsiger de seneste ``hold_h`` timer bedst.
+
+    Mere data er kun bedre, når huset er det samme som dengang. Det afgøres ikke af datoer, men af en prøve: modellen læres
+    på vinduet (``base_h`` timer), det dobbelte, det firedobbelte … og hele historikken – hver gang uden de seneste
+    ``hold_h`` timer – og afprøves på dem, som planen bruger den (``validate_room``, 6 timer frem). En længere historik
+    vælges kun, når den rammer sikkert bedre end den hidtil bedste (mindst 2 standardfejl på fejlen, ca. fejl ÷ √(2 × antal
+    afprøvninger)); ellers gælder vinduet som før. Giver (timerne, der skal læres af,
+    {dage, prøvet: {dage: fejl}, afprøvet_på_døgn}) – None som andet led, når der ikke er mere historik end vinduet, eller
+    vinduet ikke kan afprøves."""
+    got = [h.ts for h in hours if h.t_room is not None and h.t_out is not None]
+    if not got:
+        return hours, None
+    end = max(h.ts for h in hours)
+    base = [h for h in hours if h.ts > end - base_h * 3600]
+    span = int((end - min(got)) // 3600) + 1
+    if span < base_h * 1.25 or base_h <= 2 * hold_h:
+        return base, None
+    cut = end - hold_h * 3600
+    test = [h for h in hours if h.ts > cut - 8 * 3600]  # med de timer før, afprøvningen starter fra
+    cands, c = [base_h], base_h * 2
+    while c < span:
+        cands.append(c)
+        c *= 2
+    cands.append(span)
+    tried: dict[int, float | None] = {}
+    best, best_err = base_h, None
+    for c in cands:
+        f = fit_fn([h for h in hours if end - c * 3600 < h.ts <= cut])
+        v = validate_room(test, f) if f.value is not None else None
+        tried[c] = v["rmse"] if v else None
+        if c == base_h:
+            if v is None:
+                return base, None
+            best_err = v["rmse"]
+        elif v is not None and v["rmse"] < best_err - 2 * best_err / sqrt(2 * max(v["n"], 1)):
+            best, best_err = c, v["rmse"]
+    return ([h for h in hours if h.ts > end - best * 3600],
+            {"dage": round(best / 24), "prøvet": {str(round(k / 24)): e for k, e in tried.items()}, "afprøvet_på_døgn": round(hold_h / 24)})
+
+
 def detect_airing(five_min: list[tuple[int, float]], drop: float = 0.3, window: int = 900, after: int = 3 * 3600,
                   excuse: list[float] | None = None) -> set[int]:
     """Timer (start) der skal udelades pga. udluftning: rummet faldt mindst ``drop``

@@ -208,7 +208,7 @@ async def test_room_new_shape_skips_guard(ha: HomeAssistant, entry: MockConfigEn
     assert set(pe["sources"]) != set(new.extra["sources"])
     # kør acceptlogikken via en kalibrering med de falske tal
     orig = c._rooms_fit
-    c._rooms_fit = lambda _h, _k=None, _g=None: room_fits
+    c._rooms_fit = lambda _h, _k=None, _g=None, _s=None: room_fits
     try:
         await c.async_calibrate()
     finally:
@@ -237,7 +237,7 @@ async def test_guarded_room_validates_stored_model(ha: HomeAssistant, entry: Moc
         t = t + 0.03 * q + 0.10 / 20 * (2.0 - t)
         rh.append(RoomHour(ts=1_700_000_000 + i * 3600, t_room=round(t, 4), t_out=2.0, inputs={"A": q}))
 
-    def fake(_h, keep=None, _gains=None):
+    def fake(_h, keep=None, _gains=None, _since=None):
         if keep is not None:
             keep["sensor.rum_1"] = rh
         return {"sensor.rum_1": new}
@@ -861,7 +861,7 @@ async def test_room_model_from_older_method_is_replaced(ha: HomeAssistant, entry
     c.rooms["sensor.rum_1"] = {"value": 0.10, "extra": {"sources": {"A": {"now": 0.03, "delayed": 0.0}}}, "t_out_min": 0.0, "t_out_max": 5.0}
     new = Fit(0.30, 50, 0.7, 0.2, 0.0, 5.0, "fit", {"sources": {"A": {"now": 0.05, "delayed": 0.0}}})
     orig = c._rooms_fit
-    c._rooms_fit = lambda _h, keep=None, _g=None: {"sensor.rum_1": new}
+    c._rooms_fit = lambda _h, keep=None, _g=None, _s=None: {"sensor.rum_1": new}
     try:
         await c.async_calibrate()
     finally:

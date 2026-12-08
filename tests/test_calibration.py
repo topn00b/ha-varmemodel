@@ -1107,3 +1107,37 @@ def test_start_runs_measure_what_a_start_costs() -> None:
     assert f.extra["starter"] == 5 and f.extra["opstart"] == 0.1 and f.extra["efterløb"] == -0.02 and f.extra["nedre"] == 0.07
     assert fit_start_loss([[-0.03, 0.0, -0.03, 3.5]] * 6).value == 0.0
 
+
+
+def test_room_history_is_chosen_by_what_predicts_the_latest_days(monkeypatch):
+    """Rummets historik (0.83.0): en længere historik end vinduet bruges kun, når den forudsiger de seneste døgn sikkert
+    bedre – afgjort af en afprøvning på de døgn, der er holdt ude, ikke af en dato."""
+    from custom_components.varmemodel import calibration as cal
+    from custom_components.varmemodel.calibration import Fit, RoomHour, pick_history
+
+    def hours(days: int) -> list[RoomHour]:
+        return [RoomHour(ts=i * 3600, t_room=20.0, t_out=5.0, sun=None, aired=False, inputs={}, neighbours=None, wind=None)
+                for i in range(days * 24)]
+
+    def with_errors(err_of):
+        # modellen kender sin egen længde i døgn (antal timer, den er lært på) – afprøvningen giver den fejl, prøven vil
+        monkeypatch.setattr(cal, "validate_room", lambda test, f: {"rmse": err_of(f.n / 24), "bias": 0.0, "n": 100})
+        return lambda rows: Fit(1.0, n=len(rows), source="fit", extra={"sources": {"x": {}}})
+
+    hs = hours(400)
+    # ikke mere historik end vinduet: som før, og intet valg at vise
+    use, info = pick_history(hours(60), with_errors(lambda d: 0.5), 60 * 24, 14 * 24)
+    assert len(use) == 60 * 24 and info is None
+    # ældre data rammer dårligere (huset er ændret): vinduet gælder
+    use, info = pick_history(hs, with_errors(lambda d: 0.4 if d < 50 else 0.6), 60 * 24, 14 * 24)
+    assert len(use) == 60 * 24 and info["dage"] == 60 and info["prøvet"]["60"] == 0.4 and info["prøvet"]["400"] == 0.6
+    # lidt bedre er ikke nok (inden for usikkerheden på 100 afprøvninger: 2 × 0,40 ÷ √200 ≈ 0,06)
+    use, info = pick_history(hs, with_errors(lambda d: 0.4 if d < 50 else 0.37), 60 * 24, 14 * 24)
+    assert info["dage"] == 60
+    # sikkert bedre med mere data: den længste, der stadig forbedrer, vælges – og de seneste døgn læres med
+    use, info = pick_history(hs, with_errors(lambda d: 0.6 if d < 50 else 0.45 if d < 200 else 0.30), 60 * 24, 14 * 24)
+    assert info["dage"] == 240 and len(use) == 240 * 24 and use[-1].ts == hs[-1].ts and info["afprøvet_på_døgn"] == 14
+    # kan vinduet ikke afprøves, gælder det
+    monkeypatch.setattr(cal, "validate_room", lambda test, f: None)
+    use, info = pick_history(hs, lambda rows: Fit(1.0, n=len(rows), source="fit"), 60 * 24, 14 * 24)
+    assert len(use) == 60 * 24 and info is None

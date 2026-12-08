@@ -200,6 +200,8 @@ Attributten `flow_search` viser `værn` (opstart/stopværn og målet), `startlø
 
 **0.82.2:** Ventilationens rum: døren udledes af det korteste vindue med målinger nok (2–6 timer) i stedet for altid seks timer under ét – en dør, der blev åbnet om morgenen, ses nu efter et par timer. Kortenes brede tabeller husker rulningen, også når Home Assistant bygger kortet forfra.
 
+**0.83.0:** Rummene vælger selv, hvor lang historik de lærer af. Mere data er kun bedre, når huset er det samme som dengang – så det afgøres af en prøve i stedet for en dato: rummets model læres på vinduet (»Dage med data i kalibreringen«), det dobbelte, det firedobbelte … og hele timestatistikken, hver gang uden de seneste 14 døgn, og afprøves på dem. En længere historik bruges kun, når den forudsiger sikkert bedre (2 standardfejl); valget og de afprøvede længder står i rummets `historik`. Varmekildernes egne tal (effekt, afgivelse, COP) følger driften og regnes stadig af vinduet. Der læses så langt tilbage, som udeføleren har timestatistik (højst 1100 døgn).
+
 **0.82.0:** Ny valgliste for en luft-luft-kilde: **»Varmest ved enheden«** – hvor varmt der højst må blive ved føleren ved enheden, i rummets egne grader. Stigens højeste setpunkt regnes ud af valget (minus den lærte dybde), så varmepumpen kan holde rummet ved enheden varmt nok til at forsyne de rum, den varmer for gennem ventilationen – uden at brugeren skal oversætte det til et setpunkt. Uden valg gælder »Højeste setpunkt« som før.
 
 **0.81.1:** De billige timer på økonomi er periodens billigste tredjedel af de frie timer – og aldrig en gul. (0.81.0 regnede alle grønne timer som billige; farven gives døgn for døgn, så en grøn aftentime kunne koste det dobbelte af nattens.)

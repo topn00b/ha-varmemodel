@@ -71,6 +71,10 @@ CONF_WEATHER = "weather"
 
 DEFAULT_NAME = "Varmepumpe"
 DEFAULT_WINDOW_DAYS = 60
+# Rummenes historik (0.83.0): hvert rum må lære af mere end vinduet, når det forudsiger de seneste døgn bedre (se
+# ``calibration.pick_history``). Så langt tilbage læses timestatistikken højst, og så mange døgn holdes ude til afprøvningen
+ROOM_HISTORY_DAYS = 1100
+ROOM_HOLD_DAYS = 14
 COLLECT_KEEP_DAYS = 120
 BACKFILL_DAYS = 14
 

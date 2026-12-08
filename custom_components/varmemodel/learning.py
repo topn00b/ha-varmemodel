@@ -38,6 +38,7 @@ from .calibration import (
     fit_cop_steady,
     fit_lift,
     fit_room,
+    pick_history,
     fit_start_loss,
     guard,
     pool_out_gain,
@@ -85,6 +86,8 @@ from .const import (
     CONF_WEATHER,
     CONF_WINDOW_DAYS,
     DEFAULT_WINDOW_DAYS,
+    ROOM_HISTORY_DAYS,
+    ROOM_HOLD_DAYS,
     MODE_FROZEN,
     SOURCE_HYDRONIC,
 )
@@ -364,6 +367,11 @@ class Learning:
             await self.async_collect()
             hours_by_source = await get_instance(self.hass).async_add_executor_job(self._hours_sync)
             results: dict[str, dict[str, Fit]] = {}
+            # Kildernes tal følger driften og regnes af vinduet; rummene får hele historikken at vælge af (0.83.0)
+            hours_all = hours_by_source
+            since = (dt_util.utcnow().replace(minute=0, second=0, microsecond=0).timestamp()
+                     - int(self.conf.get(CONF_WINDOW_DAYS) or DEFAULT_WINDOW_DAYS) * 86400)
+            hours_by_source = {sid: [h for h in hs if h.ts >= since] for sid, hs in hours_all.items()}
             for sid, s in self.sources.items():
                 hours = hours_by_source.get(sid, [])
                 s.last_hours = hours
@@ -392,7 +400,7 @@ class Learning:
                 results[sid] = fits
             room_hours: dict[str, list[RoomHour]] = {}
             out_gains: dict[str, dict[str, Any]] = {}
-            room_fits = await self.hass.async_add_executor_job(self._rooms_fit, hours_by_source, room_hours, out_gains)
+            room_fits = await self.hass.async_add_executor_job(self._rooms_fit, hours_all, room_hours, out_gains, since)
             for sid, g in out_gains.items():
                 # Luft-luft: varme pr. kWh el efter udetemperaturen (0.71.0) – kildens tal, som rummenes modeller er regnet med
                 share = round(100 * g["data_share"])
@@ -613,6 +621,14 @@ class Learning:
         end = dt_util.utcnow().replace(minute=0, second=0, microsecond=0)
         start = end - timedelta(days=days)
         outdoor = self._id(CONF_OUTDOOR)
+        # 0.83.0: rummene må lære af mere end vinduet (``pick_history``) – så der læses så langt tilbage, som udeføleren har
+        # timer (uden den kan en time ikke bruges). Kildernes egne tal regnes stadig af vinduet (``async_calibrate``)
+        if outdoor:
+            old = statistics_during_period(self.hass, end - timedelta(days=ROOM_HISTORY_DAYS), start, {outdoor}, "hour",
+                                           {"temperature": "°C"}, {"mean"}).get(outdoor) or []
+            first = min((_ts(x["start"]) for x in old if _num(x.get("mean")) is not None), default=None)
+            if first is not None:
+                start = dt_util.utc_from_timestamp(first)
         plant = self._id(CONF_PLANT_ROOM)
         want = set(self._room_temps()) | set(self._neighbour_temps()) | ({outdoor} if outdoor else set()) | ({plant} if plant else set())
         for s in self.sources.values():
@@ -854,11 +870,14 @@ class Learning:
         return st.name if st else eid
 
     def _rooms_fit(self, hours_by_source: dict[str, list[Hour]], keep: dict[str, list[RoomHour]] | None = None,
-                   gains: dict[str, dict[str, Any]] | None = None) -> dict[str, Fit]:
+                   gains: dict[str, dict[str, Any]] | None = None, since: float | None = None) -> dict[str, Fit]:
         """Én model pr. rum med alle varmekilder som input. Timer med udluftning i rummet udelades.
 
         ``keep`` får rummenes timer med, så en model, vagten beholder, kan afprøves bagefter. ``gains`` får hver luft-luft-
-        kildes varme pr. kWh el efter udetemperaturen (0.71.0, se ``_out_gains``) – rummenes modeller regnes med den."""
+        kildes varme pr. kWh el efter udetemperaturen (0.71.0, se ``_out_gains``) – rummenes modeller regnes med den.
+
+        ``since`` (0.83.0): vinduets start, når ``hours_by_source`` rækker længere tilbage. Alt regnes som før af vinduet –
+        men hvert rum må lære af en længere historik, når den forudsiger de seneste døgn bedre (``pick_history``)."""
         if not self.sources:
             return {}
         idx = {sid: {h.ts: h for h in hs} for sid, hs in hours_by_source.items()}
@@ -883,6 +902,10 @@ class Learning:
                 rh.append(RoomHour(ts=h.ts, t_room=rt.get(eid), t_out=h.t_out, sun=sun_factor(h),
                                    aired=eid in (c.get("air") or []), inputs=inputs, neighbours=nb or None, wind=c.get("ws")))
             data[eid] = rh
+        full = data
+        if since is not None:
+            hours_by_source = {sid: [h for h in hs if h.ts >= since] for sid, hs in hours_by_source.items()}
+            data = {eid: [h for h in rh if h.ts >= since] for eid, rh in full.items()}
         og = self._out_gains(hours_by_source, data, run_keys)
         if gains is not None:
             gains.update(og)
@@ -891,7 +914,18 @@ class Learning:
         for room in self.rooms_cfg:
             eid = room["key"]
             rh = data[eid]
-            out[eid] = fit_room(rh, run_keys=run_keys, out_gain=by_name or None)
+            use, hist = rh, None
+            if since is not None and len(full[eid]) > len(rh):
+                try:
+                    use, hist = pick_history(full[eid], partial(fit_room, run_keys=run_keys, out_gain=by_name or None),
+                                             int(self.conf.get(CONF_WINDOW_DAYS) or DEFAULT_WINDOW_DAYS) * 24, ROOM_HOLD_DAYS * 24)
+                except Exception:  # noqa: BLE001 – valget af historik må ikke vælte kalibreringen: så gælder vinduet
+                    _LOGGER.debug("%s: historikkens længde kunne ikke afprøves", room.get("name"), exc_info=True)
+                if hist is None:
+                    use = rh
+            out[eid] = fit_room(use, run_keys=run_keys, out_gain=by_name or None)
+            if hist is not None:
+                out[eid].extra["historik"] = hist
             if keep is not None:
                 keep[eid] = rh
             # Ærlig præcision: modellen afprøvet 6 timer frem med målt tilførsel, som planen og tjekket bruger den
