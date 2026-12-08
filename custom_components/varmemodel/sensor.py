@@ -750,7 +750,7 @@ class StatusSensor(VarmemodelEntity, SensorEntity):
             "begrænsede_tal": last.get("limited") or [],
             "opsamlet_fra": _ts_local(hrs[0]) if hrs else None,
             "opsamlede_timer": len(hrs),
-            "følere": {"ude": c.conf.get("outdoor_temp"), "vejr": c.conf.get("weather"),
+            "følere": {"ude": c.conf.get("outdoor_temp"), "ude_supplerende": c.outdoor_backup or None, "vejr": c.conf.get("weather"),
                        # prisloftet (brugerens egen tal-hjælper) og føleren med de kvarterer, der ligger over det – til fanen
                        "prisloft": c.conf.get("price_cap_entity"), "kvarterer_over_loft": c.conf.get("block_quarters_entity")},
             # Kvarterer over prisloftet fra nu og frem, og om de kom fra en entitet eller er regnet af Varmemodel ud fra elprisen

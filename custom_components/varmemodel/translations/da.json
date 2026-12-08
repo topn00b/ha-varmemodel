@@ -8,6 +8,7 @@
           "name": "Navn",
           "outdoor_temp": "Udetemperatur",
           "weather": "Vejr (vind, skydække, UV)",
+          "outdoor_temp_backup": "Supplerende udefølere (ældre historik)",
           "indoor_temps": "Rumtemperaturer (kun hvis du ikke opretter rum)",
           "window_days": "Dage med data i kalibreringen (rummene bruger selv længere historik, når den forudsiger bedre)",
           "price_entity": "Elpris inkl. tariffer og afgifter",
@@ -28,6 +29,7 @@
         },
         "data_description": {
           "weather": "Fx Met.no. Vind, vindretning, skydække og UV gemmes time for time, så vindens og solens betydning kan regnes ud.",
+          "outdoor_temp_backup": "Valgfri. Ældre udefølere med timestatistik fra før udeføleren ovenfor. Timer uden udeføleren bruger dem, forskudt med den middelforskel, der er målt i de fælles timer.",
           "indoor_temps": "Husets indetemperatur er ellers snittet af de rum, der tæller med i planen.",
           "block_entity": "Fx en zone-tidsplan. Format: »TIMEINDEKS|koder« (timer siden 1970 UTC, én kode pr. time) eller en liste med tid og værdi.",
           "price_entity": "Prisen skal være inkl. tariffer og afgifter, fx Energi Data Service med automatiske tariffer. Listen skal have tid (start/t/time/hour) og pris (el/value/price) pr. kvarter eller time – kvarterspriser er bedst.",
@@ -56,6 +58,7 @@
         "data": {
           "outdoor_temp": "Udetemperatur",
           "weather": "Vejr (vind, skydække, UV)",
+          "outdoor_temp_backup": "Supplerende udefølere (ældre historik)",
           "indoor_temps": "Rumtemperaturer (kun hvis du ikke opretter rum)",
           "window_days": "Dage med data i kalibreringen (rummene bruger selv længere historik, når den forudsiger bedre)",
           "price_entity": "Elpris inkl. tariffer og afgifter",
@@ -76,6 +79,7 @@
         },
         "data_description": {
           "weather": "Fx Met.no. Vind, vindretning, skydække og UV gemmes time for time, så vindens og solens betydning kan regnes ud.",
+          "outdoor_temp_backup": "Valgfri. Ældre udefølere med timestatistik fra før udeføleren ovenfor. Timer uden udeføleren bruger dem, forskudt med den middelforskel, der er målt i de fælles timer.",
           "indoor_temps": "Husets indetemperatur er ellers snittet af de rum, der tæller med i planen.",
           "block_entity": "Fx en zone-tidsplan. Format: »TIMEINDEKS|koder« (timer siden 1970 UTC, én kode pr. time) eller en liste med tid og værdi.",
           "price_entity": "Prisen skal være inkl. tariffer og afgifter, fx Energi Data Service med automatiske tariffer. Listen skal have tid (start/t/time/hour) og pris (el/value/price) pr. kvarter eller time – kvarterspriser er bedst.",

@@ -68,6 +68,8 @@ from .const import (
     CONF_ASSIST,
     CONF_ASSIST_SPEED,
     CONF_FLOW_TARGET,
+    CONF_OUTDOOR_BACKUP,
+    OUTDOOR_BACKUP_MIN_HOURS,
     CONF_LOOP_METER_DT,
     CONF_LOOP_METER_VOLUME,
     LOOP_METER_FRESH_S,
@@ -676,14 +678,16 @@ class Learning:
         outdoor = self._id(CONF_OUTDOOR)
         # 0.83.0: rummene må lære af mere end vinduet (``pick_history``) – så der læses så langt tilbage, som udeføleren har
         # timer (uden den kan en time ikke bruges). Kildernes egne tal regnes stadig af vinduet (``async_calibrate``)
+        backups = [e for e in (self.conf.get(CONF_OUTDOOR_BACKUP) or []) if e and e != outdoor]
         if outdoor:
-            old = statistics_during_period(self.hass, end - timedelta(days=ROOM_HISTORY_DAYS), start, {outdoor}, "hour",
-                                           {"temperature": "°C"}, {"mean"}).get(outdoor) or []
-            first = min((_ts(x["start"]) for x in old if _num(x.get("mean")) is not None), default=None)
+            old = statistics_during_period(self.hass, end - timedelta(days=ROOM_HISTORY_DAYS), start, {outdoor, *backups}, "hour",
+                                           {"temperature": "°C"}, {"mean"})
+            first = min((_ts(x["start"]) for lst in old.values() for x in lst if _num(x.get("mean")) is not None), default=None)
             if first is not None:
                 start = dt_util.utc_from_timestamp(first)
         plant = self._id(CONF_PLANT_ROOM)
         want = set(self._room_temps()) | set(self._neighbour_temps()) | ({outdoor} if outdoor else set()) | ({plant} if plant else set())
+        want |= set(backups)
         for s in self.sources.values():
             want |= {s.eid(k) for k in (CONF_HEAT, CONF_ELECTRICITY, CONF_ELECTRICITY_BACKUP, CONF_FLOW, CONF_RETURN)} - {None}
         stats = statistics_during_period(self.hass, start, end, want, "hour", {"energy": "kWh", "temperature": "°C"}, {"change", "mean"})
@@ -731,11 +735,37 @@ class Learning:
             else:
                 s.heat_unit = Fit(round(ratio, 4), n, source="fit", extra=ex)
             unit[sid] = self.heat_factor(s, s.heat_unit)
+        # 0.85.0: supplerende udefølere – forskellen til udeføleren i de fælles timer, og den, der følger den bedst, forrest
+        fill: list[tuple[str, float]] = []
+        self.outdoor_backup = {}
+        for b in backups:
+            d = [m - o for r in rows.values()
+                 if (m := _num((r.get(outdoor) or {}).get("mean"))) is not None and (o := _num((r.get(b) or {}).get("mean"))) is not None]
+            info: dict[str, Any] = {"fælles_timer": len(d), "timer_brugt": 0}
+            if len(d) >= OUTDOOR_BACKUP_MIN_HOURS:
+                off = sum(d) / len(d)
+                info.update(forskel=round(off, 2), spredning=round((sum((x - off) ** 2 for x in d) / len(d)) ** 0.5, 2))
+                fill.append((b, off))
+            else:
+                info["note"] = f"for få fælles timer med udeføleren (kræver {OUTDOOR_BACKUP_MIN_HOURS})"
+            self.outdoor_backup[b] = info
+        fill.sort(key=lambda x: self.outdoor_backup[x[0]]["spredning"])
+
+        def t_out_of(r: dict[str, Any]) -> float | None:
+            if (v := _num((r.get(outdoor) or {}).get("mean")) if outdoor else None) is not None:
+                return v
+            for b, off in fill:
+                if (o := _num((r.get(b) or {}).get("mean"))) is not None:
+                    self.outdoor_backup[b]["timer_brugt"] += 1
+                    return o + off
+            return None
+
         indoor = self._indoor_for_mean()
         self._room_t = {}
         out: dict[str, list[Hour]] = {sid: [] for sid in self.sources}
         for ts in sorted(rows):
             r = rows[ts]
+            t_out = t_out_of(r)
 
             def val(eid: str | None, fld: str) -> float | None:
                 return _num((r.get(eid) or {}).get(fld)) if eid else None
@@ -761,7 +791,7 @@ class Learning:
                 if hd and not (hd.get(dt_util.as_local(dt_util.utc_from_timestamp(ts)).date().isoformat()) or {}).get("ok", True):
                     q, q_src = None, None
                 out[sid].append(Hour(
-                    ts=ts, q=q, q_src=q_src, e=e, t_out=val(outdoor, "mean"),
+                    ts=ts, q=q, q_src=q_src, e=e, t_out=t_out,
                     t_in=sum(tin) / len(tin) if tin and len(tin) >= max(1, len(indoor) // 2) else None,
                     t_flow=val(s.eid(CONF_FLOW), "mean"), t_ret=val(s.eid(CONF_RETURN), "mean"),
                     comp=sc.get("comp"), dhw=sc.get("dhw"), defrost=sc.get("df_n"), 

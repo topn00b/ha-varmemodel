@@ -206,6 +206,8 @@ Attributten `flow_search` viser `værn` (opstart/stopværn og målet), `startlø
 
 **0.84.1:** Styringens tal pr. time: setpunkt, hastighed og fremløbsmål gemmes også for en time, hvor enheden kun var tændt (eller værdien kun kendt) i en mindre del af den.
 
+**0.85.0:** Supplerende udefølere. Har huset ældre udefølere med timestatistik fra før den valgte udeføler, kan de vælges under huset. Timer uden udeføleren får deres temperatur plus den middelforskel, der er målt i de fælles timer (mindst 168); den føler, der følger udeføleren bedst (mindst spredning), bruges først. Så kan rummene afprøve ældre vintre i valget af historik (0.83.0). Forskel, spredning og antal timer brugt står i kalibreringens attribut `følere`.
+
 **0.82.0:** Ny valgliste for en luft-luft-kilde: **»Varmest ved enheden«** – hvor varmt der højst må blive ved føleren ved enheden, i rummets egne grader. Stigens højeste setpunkt regnes ud af valget (minus den lærte dybde), så varmepumpen kan holde rummet ved enheden varmt nok til at forsyne de rum, den varmer for gennem ventilationen – uden at brugeren skal oversætte det til et setpunkt. Uden valg gælder »Højeste setpunkt« som før.
 
 **0.81.1:** De billige timer på økonomi er periodens billigste tredjedel af de frie timer – og aldrig en gul. (0.81.0 regnede alle grønne timer som billige; farven gives døgn for døgn, så en grøn aftentime kunne koste det dobbelte af nattens.)

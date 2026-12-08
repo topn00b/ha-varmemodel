@@ -47,6 +47,7 @@ from .const import (
     CONF_GROUND_TEMP,
     CONF_HEAT,
     CONF_INDOOR,
+    CONF_OUTDOOR_BACKUP,
     CONF_LOOP_METER_FLOW,
     CONF_LOOP_METER_POWER,
     CONF_LOOP_METER_RETURN,
@@ -125,6 +126,7 @@ def _house_schema(with_name: bool, notify_services: list[str] | None = None) -> 
     fields.update({
         vol.Required(CONF_OUTDOOR): TEMP,
         vol.Optional(CONF_WEATHER): WEATHER,
+        vol.Optional(CONF_OUTDOOR_BACKUP): TEMPS,
         vol.Optional(CONF_INDOOR): TEMPS,
         vol.Optional(CONF_WINDOW_DAYS, default=DEFAULT_WINDOW_DAYS): DAYS,
         vol.Optional(CONF_PRICE_ENTITY): selector.EntitySelector(selector.EntitySelectorConfig(domain="sensor")),

@@ -6035,3 +6035,41 @@ async def test_old_hours_move_to_the_archive_and_come_back(ha: HomeAssistant, ha
     c2 = e.runtime_data
     s2 = next(iter(c2.sources.values()))
     assert c2.collected[old] == {"ws": 3.0} and s2.collected[old] == {"comp": 60.0} and s2.slots[old][0] == 1.0
+
+
+async def test_supplementary_outdoor_sensors_fill_older_hours(ha: HomeAssistant) -> None:
+    """Supplerende udefølere (0.85.0): timer fra før husets udeføler får en ældre følers temperatur plus middelforskellen i
+    de fælles timer – og den føler, der følger udeføleren bedst, bruges først."""
+    from homeassistant.components.recorder.models import StatisticMeanType
+    from homeassistant.components.recorder.statistics import async_import_statistics
+
+    end = dt_util.utcnow().replace(minute=0, second=0, microsecond=0)
+
+    def meta(eid: str) -> dict:
+        return {"source": "recorder", "statistic_id": eid, "unit_of_measurement": "°C", "has_sum": False,
+                "mean_type": StatisticMeanType.ARITHMETIC, "name": None, "unit_class": "temperature"}
+
+    def rows(first: int, last: int, f) -> list[dict]:
+        return [{"start": end - timedelta(hours=i), "mean": f(i), "min": f(i), "max": f(i)} for i in range(first, last, -1)]
+
+    true = lambda i: 5.0 + (i % 24) / 6  # noqa: E731
+    async_import_statistics(ha, meta("sensor.ude"), rows(200, 0, true))  # husets udeføler: de seneste 200 timer
+    async_import_statistics(ha, meta("sensor.ude_a"), rows(400, 0, lambda i: true(i) - 0.5))  # følger den præcist, 0,5 under
+    async_import_statistics(ha, meta("sensor.ude_b"), rows(400, 0, lambda i: true(i) - 1.0 + (0.8 if i % 2 else -0.8)))  # støjer
+    async_import_statistics(ha, meta("sensor.ude_c"), rows(400, 250, lambda i: 9.0))  # ingen fælles timer: bruges ikke
+    await async_wait_recording_done(ha)
+    house = {**HOUSE, "outdoor_temp_backup": ["sensor.ude_b", "sensor.ude_a", "sensor.ude_c"]}
+    e = MockConfigEntry(domain=DOMAIN, title="Hus", version=2, data=house, subentries_data=[_sub(HYD, "source")])
+    e.add_to_hass(ha)
+    assert await ha.config_entries.async_setup(e.entry_id)
+    await ha.async_block_till_done()
+    c = e.runtime_data
+    s = next(iter(c.sources.values()))
+    hs = {h.ts: h for h in (await ha.async_add_executor_job(c._hours_sync))[s.sid]}  # noqa: SLF001
+    new, old = int((end - timedelta(hours=100)).timestamp()), int((end - timedelta(hours=300)).timestamp())
+    assert hs[new].t_out == true(100)  # udeføleren selv, når den har timen
+    assert abs(hs[old].t_out - true(300)) < 1e-6  # ældre: føler A + 0,5
+    b = c.outdoor_backup
+    assert b["sensor.ude_a"]["forskel"] == 0.5 and b["sensor.ude_a"]["spredning"] == 0.0 and b["sensor.ude_a"]["timer_brugt"] == 200
+    assert b["sensor.ude_b"]["forskel"] == 1.0 and b["sensor.ude_b"]["spredning"] == 0.8 and b["sensor.ude_b"]["timer_brugt"] == 0
+    assert "note" in b["sensor.ude_c"] and b["sensor.ude_c"]["fælles_timer"] == 0

@@ -212,6 +212,7 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
         self.status_note: str = ""
         self.waiting: list[dict[str, Any]] = []  # tal og sol, der endnu ikke er lært, og hvornår de ventes (0.48.0)
         self._room_t: dict[int, dict[str, float | None]] = {}
+        self.outdoor_backup: dict[str, dict[str, Any]] = {}  # supplerende udefølere: forskel, spredning og timer brugt (0.85.0)
         self.plans: dict[str, dict[str, Any]] = {}
         self.plan_inputs: dict[str, tuple] = {}  # seneste input til planen pr. vandbåren kilde (til diagnostikken)
         self.air_plan_inputs: dict[str, tuple] = {}  # … og pr. luft-luft-kilde (0.71.0)

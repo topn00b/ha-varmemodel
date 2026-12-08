@@ -10,6 +10,10 @@ CONF_ELECTRICITY = "electricity_energy"
 CONF_ELECTRICITY_BACKUP = "electricity_backup"  # supplerende/ældre elmåler, bruges hvor hovedmåleren mangler data
 CONF_OUTDOOR = "outdoor_temp"
 CONF_INDOOR = "indoor_temps"
+# Supplerende udefølere (0.85.0): ældre følere, der har timestatistik fra før husets udeføler. Timer uden udeføleren får
+# deres temperatur + den middelforskel, der er målt i de fælles timer; den føler, der følger udeføleren bedst, går forrest
+CONF_OUTDOOR_BACKUP = "outdoor_temp_backup"
+OUTDOOR_BACKUP_MIN_HOURS = 168  # så mange fælles timer kræves, før en supplerende føler bruges
 CONF_FLOW = "flow_temp"
 CONF_RETURN = "return_temp"
 CONF_COMPRESSOR = "compressor"

@@ -8,6 +8,7 @@
           "name": "Name",
           "outdoor_temp": "Outdoor temperature",
           "weather": "Weather (wind, cloud cover, UV)",
+          "outdoor_temp_backup": "Supplementary outdoor sensors (older history)",
           "indoor_temps": "Room temperatures (only if you don't add rooms)",
           "window_days": "Days of data used for calibration (rooms use longer history by themselves when it predicts better)",
           "price_entity": "Electricity price incl. tariffs and taxes",
@@ -28,6 +29,7 @@
         },
         "data_description": {
           "weather": "E.g. Met.no. Wind, direction, cloud cover and UV are stored hourly so the effect of wind and sun can be calibrated.",
+          "outdoor_temp_backup": "Optional. Older outdoor sensors with hourly statistics from before the outdoor sensor above. Hours without the outdoor sensor use them, shifted by the average difference measured in the hours they share.",
           "indoor_temps": "Otherwise the indoor temperature is the average of the rooms included in the plan.",
           "block_entity": "E.g. a zone schedule. Format: \"HOURINDEX|codes\" (hours since 1970 UTC, one code per hour) or a list with time and value.",
           "price_entity": "The price must include tariffs and taxes, e.g. Energi Data Service with automatic tariffs. The list needs time (start/t/time/hour) and price (el/value/price) per quarter-hour or hour – quarter-hour prices are best.",
@@ -56,6 +58,7 @@
         "data": {
           "outdoor_temp": "Outdoor temperature",
           "weather": "Weather (wind, cloud cover, UV)",
+          "outdoor_temp_backup": "Supplementary outdoor sensors (older history)",
           "indoor_temps": "Room temperatures (only if you don't add rooms)",
           "window_days": "Days of data used for calibration (rooms use longer history by themselves when it predicts better)",
           "price_entity": "Electricity price incl. tariffs and taxes",
@@ -76,6 +79,7 @@
         },
         "data_description": {
           "weather": "E.g. Met.no. Wind, direction, cloud cover and UV are stored hourly so the effect of wind and sun can be calibrated.",
+          "outdoor_temp_backup": "Optional. Older outdoor sensors with hourly statistics from before the outdoor sensor above. Hours without the outdoor sensor use them, shifted by the average difference measured in the hours they share.",
           "indoor_temps": "Otherwise the indoor temperature is the average of the rooms included in the plan.",
           "block_entity": "E.g. a zone schedule. Format: \"HOURINDEX|codes\" (hours since 1970 UTC, one code per hour) or a list with time and value.",
           "price_entity": "The price must include tariffs and taxes, e.g. Energi Data Service with automatic tariffs. The list needs time (start/t/time/hour) and price (el/value/price) per quarter-hour or hour – quarter-hour prices are best.",
