@@ -5299,12 +5299,14 @@ async def test_air_ladder_by_data_chooses_powerful_on_a_lower_setpoint(ha: HomeA
     a.update(rung="High +-0.5", changed=t, on=True)
     d = c._air_step(s, "climate.ll", p, cold, True, False, t + UP_EVERY)  # noqa: SLF001
     v = a["view"]
-    assert (d["preset"], d["setpoint"]) == ("powerful", 19.5) and a["rung"] == "powerful +-1.5"
-    assert v["efter_data"]["rum"] == {"Loft": 1.0} and v["efter_data"]["fravalgt"] == 3 and v["efter_data"]["forskel"]["Loft"] > 0.6
+    # (0.89.0) slukket er også et trin: Mid og High giver rummet under en tiendedel af powerfuls varme pr. kWh el, så de er
+    # ikke trin »ned« – de udgår, og det trin, der kørte (High), findes igen som powerful på samme niveau; derfra et trin op
+    assert (d["preset"], d["setpoint"]) == ("powerful", 21.5) and a["rung"] == "powerful +0.5"
+    assert v["efter_data"]["rum"] == {"Loft": 1.0} and v["efter_data"]["fravalgt"] == 8 and v["efter_data"]["forskel"]["Loft"] > 0.6
     assert v["venter_på_data"] is None and v["rum_pr_blæser"]["powerful"]["Loft"]["døgn"] == 4
-    assert [(x["blæser"], x["setpunkt"]) for x in v["trin_liste"]][:5] == [("Mid", 19.5), ("High", 19.5), ("High", 20.5), ("High", 21.5),
-                                                                          ("High", 22.5)]
-    assert "powerful på 19,5 °C" in v["grund"] and all("varme_c_t" in x for x in v["trin_liste"])
+    assert [(x["blæser"], x["setpunkt"]) for x in v["trin_liste"]] == [("powerful", 19.5), ("powerful", 20.5), ("powerful", 21.5),
+                                                                       ("powerful", 22.5)]
+    assert "powerful på 21,5 °C" in v["grund"] and all("varme_c_t" in x for x in v["trin_liste"])
     # Planens el (450 W) svarer til varme, kun powerful giver rummet: planens trin er powerful på laveste temperatur
     p2 = SimpleNamespace(hours=[{"blocked": False, "t_out": 2.0, "el_kw": 0.45} for _ in range(6)], rooms={"Loft": [19.8] * 6})
     ok = [PlanRoom("Loft", 19.8, 19.5, 0.7, 0.0, 0.02, margin=0.3, t_max=22.5)]

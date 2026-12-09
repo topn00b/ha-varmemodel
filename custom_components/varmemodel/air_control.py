@@ -398,12 +398,21 @@ def useful_heat(w: float | None, eff: float | None, fan: str, facts: dict[str, d
     return w / 1000 * tot
 
 
+RATIO_GAIN = 0.05  # så meget mere varme pr. kWh el skal et højere trin give, før et lavere trin udgår (som planens 5 %)
+
+
 def useful_ladder(ws: list[float], heat: list[float]) -> list[int]:
     """Trinene (indeks) i stigens rækkefølge efter data: stigende varme til de rum, der mangler den (ved lige varme lavest
     forbrug) – uden de trin, et andet trin slår på både forbrug og varme (mere el for mindre varme dér)."""
     idx = sorted(range(len(ws)), key=lambda k: (heat[k], ws[k]))
-    return [k for k in idx
+    keep = [k for k in idx
             if not any(j != k and ws[j] <= ws[k] and heat[j] >= heat[k] and (ws[j] < ws[k] or heat[j] > heat[k]) for j in idx)]
+    # (0.89.0) Slukket er også et trin: planen vælger timerne, så et trin, der giver mindre varme, er kun billigere, hvis det
+    # også giver mindst lige så meget varme pr. kWh el som et højere. Gør det ikke det (mindst ``RATIO_GAIN`` dårligere), er
+    # det højere trin i kortere tid billigere for samme varme – trinnet udgår, så stigen ikke går »ned« til det
+    ratio = lambda k: heat[k] / ws[k] if ws[k] > 0 else 0.0  # noqa: E731
+    return [k for k in keep
+            if not any(heat[j] > heat[k] and ratio(j) > ratio(k) * (1 + RATIO_GAIN) for j in keep)]
 
 
 def useful_target(ws: list[float], heat: list[float], target_w: float | None) -> int | None:

@@ -383,10 +383,15 @@ def test_ladder_by_data_prefers_the_fan_that_reaches_the_cold_room() -> None:
     lad = [rungs[k] for k in keep]
     kw, kh = [ws[k] for k in keep], [heat[k] for k in keep]
     assert all(b >= a for a, b in zip(kh, kh[1:])) and all(b >= a for a, b in zip(kw, kw[1:]))
-    cur = lad.index(("High", 21.0, 430))
-    # op fra High på 21 °C: powerful på den laveste temperatur (samme forbrug og varme – laveste temperatur først)
-    assert lad[steepest_up(kw, kh, cur)] == ("powerful", 20.0, 649)
+    # (0.89.0) slukket er også et trin: de lave blæsere giver det fjerne rum langt mindre varme pr. kWh el end powerful, så
+    # de er ikke et trin »ned« – samme varme fås billigere med powerful i kortere tid. Stigen begynder på powerful
+    assert {x[0] for x in lad} == {"powerful"} and lad[0] == ("powerful", 20.0, 649)
     assert lad[useful_target(kw, kh, 470)][0] == "powerful" and lad[best_ratio(kw, kh)] == ("powerful", 20.0, 649)
+    # … men et lavere trin med mindst lige så meget varme pr. kWh el bliver (inden for 5 %): det holder rummene for mindre
+    assert useful_ladder([300.0, 400.0, 600.0], [0.24, 0.33, 0.40]) == [0, 1, 2]
+    assert useful_ladder([401.0, 424.0], [0.251, 0.337]) == [1]  # 0,63 mod 0,79 °C pr. kWh el: det lave trin udgår
+    # op fra det laveste trin: det trin, der giver mest ekstra varme pr. ekstra watt
+    assert steepest_up([300.0, 400.0, 600.0], [0.24, 0.33, 0.40], 0) == 1
     assert useful_target(kw, kh, 0) == 0 and useful_target(kw, kh, None) is None
 
 
