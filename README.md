@@ -212,6 +212,8 @@ Attributten `flow_search` viser `værn` (opstart/stopværn og målet), `startlø
 
 **0.87.0:** De dyre timer har deres eget tal: »Økonomi: må gå under gulvet i dyre timer med« (standard 0 °C). Fra 0.80.0 brugte økonomi tallet for røde timer også i de dyre timer, hvor der må varmes – så huset kunne ligge under gulvet et helt døgn, når prisen var flad. Nu købes varmen i de dyre timer, når rummene ellers ikke holder gulvet; et tal over 0 lader dem vente så langt under gulvet på de billige timer.
 
+**0.87.1:** Solen bliver i rummodellen med lang historik. Valgte et rum en historik, der rækker længere tilbage end vejrdata, faldt andelen af timer med vejrdata under halvdelen, og solen blev taget ud. Nu læres solen af timerne med vejrdata, når der er mindst 720 af dem, og timerne uden får deres eget led. Kildens kort viser enhedens forvalg (fx powerful) som blæser, når det er valgt – som stigen gør.
+
 **0.82.0:** Ny valgliste for en luft-luft-kilde: **»Varmest ved enheden«** – hvor varmt der højst må blive ved føleren ved enheden, i rummets egne grader. Stigens højeste setpunkt regnes ud af valget (minus den lærte dybde), så varmepumpen kan holde rummet ved enheden varmt nok til at forsyne de rum, den varmer for gennem ventilationen – uden at brugeren skal oversætte det til et setpunkt. Uden valg gælder »Højeste setpunkt« som før.
 
 **0.81.1:** De billige timer på økonomi er periodens billigste tredjedel af de frie timer – og aldrig en gul. (0.81.0 regnede alle grønne timer som billige; farven gives døgn for døgn, så en grøn aftentime kunne koste det dobbelte af nattens.)

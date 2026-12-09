@@ -38,6 +38,7 @@ from .const import (
     OUT_GAIN_RANGE,
     OUT_GAIN_ROOM_SE_MIN,
     OUT_GAIN_SE_INFLATE,
+    ROOM_SUN_MIN_HOURS,
     SUN_MIN_T,
     SUN_ROOM_MAX,
     WIND_ROOM_COVER,
@@ -1709,7 +1710,10 @@ def fit_room(hours: list[RoomHour], block: int = 6, step: int = 3, min_blocks: i
     dense = [k for k in keys if cover[k] >= min_coverage]
     sparse = sorted((k for k in keys if k not in dense and cover[k] > 0), key=lambda k: -cover[k])
     n_sun = sum(1 for h in hs if h.sun is not None)
-    use_sun = n_sun > len(hs) * 0.5
+    # Lang historik (0.83.0) rækker længere tilbage end vejrdata: solen læres da af timerne med vejrdata, og timer uden får et
+    # led for sig (antal timer uden vejrdata i blokken), så de stadig lærer rummets øvrige tal (0.87.1)
+    sun_gap = n_sun <= len(hs) * 0.5 and n_sun >= ROOM_SUN_MIN_HOURS
+    use_sun = n_sun > len(hs) * 0.5 or sun_gap
     nkeys = sorted({k for h in hs for k in (h.neighbours or {})})
     ncover = {k: sum(1 for cur, _ in cands if all((h.neighbours or {}).get(k) is not None for h in cur)) / max(1, len(cands)) for k in nkeys}
     ndense = [k for k in nkeys if ncover[k] >= min_coverage]
@@ -1720,7 +1724,7 @@ def fit_room(hours: list[RoomHour], block: int = 6, step: int = 3, min_blocks: i
         elig = [(cur, prev) for cur, prev in cands
                 if not any(_inp(h, k) is None for k in use for h in cur + prev)
                 # Med sol i modellen tæller kun blokke med vejrdata – en time uden data er ikke »ingen sol« (0.41.0)
-                and not (use_sun and any(h.sun is None for h in cur))
+                and not (use_sun and not sun_gap and any(h.sun is None for h in cur))
                 and not any((h.neighbours or {}).get(k) is None for k in nuse for h in cur)]
         # Rummets egen vindfølsomhed (0.43.0), når vinden er kendt i mindst WIND_ROOM_COVER af de brugbare blokke (og mindst
         # min_blocks) – så læres modellen af de blokke, der har vind (0.43.2: 30 % i stedet for halvdelen; vinden samles først
@@ -1744,6 +1748,8 @@ def fit_room(hours: list[RoomHour], block: int = 6, step: int = 3, min_blocks: i
             for k in use:
                 if probe and k in probe:
                     r.append(sum(max(_inp(h, k), 0.0) * (h.t_out - probe[k]) for h in cur))  # el × grader over referencen
+            if sun_gap:
+                r.append(float(sum(1 for h in cur if h.sun is None)))  # timer uden vejrdata: deres sol står i dette led
             if use_wind:
                 r.append(sum(h.wind * (h.t_out - cur[0].t_room) for h in cur))  # ekstra afkøling pr. m/s – står sidst
             rows.append(r)
@@ -1770,6 +1776,9 @@ def fit_room(hours: list[RoomHour], block: int = 6, step: int = 3, min_blocks: i
         r2, rmse = _r2_rmse(y2, pred)
         sc = 2 * len(use) + 2  # solens søjle: efter kilderne, afkølingen og den gratis varme
         sun_mean = sum(r[sc] for r in rows2) / (len(rows2) * block) if use_sun and rows2 else None
+        if sun_gap and rows2:
+            known = [h.sun for k in keep for h in blocks[k] if h.sun is not None]
+            sun_mean = sum(known) / len(known) if known else None
         wind_mean = None
         if use_wind:
             kept = [blocks[k] for k in keep]
@@ -1806,7 +1815,8 @@ def fit_room(hours: list[RoomHour], block: int = 6, step: int = 3, min_blocks: i
     nuse = (best or {}).get("nuse", [])
     skipped = [k for k in keys if k not in use]
     # Timer med vejrdata (solen kommer først med, når over halvdelen af rummets timer har dem) – til »hvornår« (0.48.0)
-    base_extra = {"aired_blocks_skipped": aired_blocks, "sources_too_little_data": skipped, "sun_hours": n_sun, "room_hours": len(hs)}
+    base_extra = {"aired_blocks_skipped": aired_blocks, "sources_too_little_data": skipped, "sun_hours": n_sun, "room_hours": len(hs),
+                  **({"sun_gap": True} if sun_gap else {})}
     if best is None:
         return Fit(None, 0, note="for få blokke à 6 timer endnu" if keys else "ingen varmekilde", extra=base_extra)
     beta, se, rmse = best["beta"], best["se"], best["rmse"]
@@ -1858,7 +1868,7 @@ def fit_room(hours: list[RoomHour], block: int = 6, step: int = 3, min_blocks: i
          "wind_mean_ms": None if wm is None or bw is None else round(wm, 2),
          "accuracy_6h_k": rmse and round(rmse, 2),
          "aired_blocks_skipped": aired_blocks, "outliers_skipped": best["outliers"], "sources_too_little_data": skipped or None,
-         "sun_hours": n_sun, "room_hours": len(hs),
+         "sun_hours": n_sun, "room_hours": len(hs), **({"sun_gap": True} if sun_gap else {}),
          **({"out_probe": out_probe} if probe else {}),
          "value_is": "°C pr. time rummet falder ved 20 graders forskel mellem inde og ude"},
     )

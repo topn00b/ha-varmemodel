@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.87.0';
+  const VERSION = '0.87.1';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -1909,7 +1909,7 @@
       // varmepumpen
       let L = `<div class="b pvb"><div class="pvh">${esc(s.name)}<span class="mut sm"> · ${esc(sc.model || 'luft-luft')}</span></div>`
         + `<div class="pvs"><span class="dot" style="background:${unit === 'heat' ? OR : unit === 'defrost' ? BL : '#9aa0a6'}"></span><span class="v" data-e="${esc(sc.climate || '')}">${UT[unit]}`
-        + `${cl && cl.attributes.temperature != null ? ` · setpunkt ${fmt(num(cl.attributes.temperature))} °C` : ''}${cl && cl.attributes.fan_mode ? ` · blæser ${esc(cl.attributes.fan_mode)}` : ''}</span></div>`
+        + `${cl && cl.attributes.temperature != null ? ` · setpunkt ${fmt(num(cl.attributes.temperature))} °C` : ''}${cl && cl.attributes.fan_mode ? ` · blæser ${esc(cl.attributes.preset_mode && !['none', 'None'].includes(cl.attributes.preset_mode) ? cl.attributes.preset_mode : cl.attributes.fan_mode)}` : ''}</span></div>`
         + '<div style="margin-bottom:6px"></div>';  // planen står i båndet øverst (samme tekst)
       // Rækkerne under enheden: kortets valg, ellers Varmemodels egne (afrimninger i dag, læst af effekten – 0.53.0)
       const defE = s.e('defrosts_today');

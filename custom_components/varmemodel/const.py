@@ -75,6 +75,9 @@ CONF_WEATHER = "weather"
 
 DEFAULT_NAME = "Varmepumpe"
 DEFAULT_WINDOW_DAYS = 60
+# Rummenes sol med lang historik (0.87.1): er der vejrdata i under halvdelen af rummets timer, men i mindst så mange (halvdelen
+# af standardvinduet), læres solen af timerne med vejrdata, og timerne uden får deres eget led i stedet for at blive kasseret
+ROOM_SUN_MIN_HOURS = DEFAULT_WINDOW_DAYS * 24 // 2
 # Rummenes historik (0.83.0): hvert rum må lære af mere end vinduet, når det forudsiger de seneste døgn bedre (se
 # ``calibration.pick_history``). Så langt tilbage læses timestatistikken højst, og så mange døgn holdes ude til afprøvningen
 ROOM_HISTORY_DAYS = 1100

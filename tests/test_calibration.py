@@ -815,6 +815,28 @@ def test_room_model_learns_sun_only_from_hours_with_weather() -> None:
     assert fit_room(few).extra["sun_k_per_clear_hour"] is None
 
 
+def test_room_model_keeps_the_sun_with_long_history() -> None:
+    """0.87.1: lang historik rækker længere tilbage end vejrdata. Har mindst 720 timer vejrdata (men under halvdelen), læres
+    solen af dem, og timerne uden vejrdata bliver i modellen med deres eget led – solen forsvinder ikke, fordi historikken
+    blev længere."""
+    from custom_components.varmemodel.calibration import RoomHour, fit_room
+
+    rnd = random.Random(5)
+    s_true, t, hours, n = 0.15, 20.5, [], 24 * 150
+    for i in range(n):
+        t_out = 4 + 4 * math.sin(i / 70)
+        q = 4.0 if (i % 24) < 8 else 0.0
+        clear = (1.0, 0.4, 0.0)[(i // 24) % 3]
+        sun = clear if 9 <= i % 24 < 15 else 0.0
+        t = t + 0.03 * q + 0.005 * (t_out - t) + s_true * sun + rnd.gauss(0, 0.01)
+        hours.append(RoomHour(ts=i * 3600, t_room=t, t_out=t_out, q=q, sun=sun if i >= n * 0.7 else None))
+    f = fit_room(hours)
+    ex = f.extra
+    assert ex["sun_hours"] == 1080 and ex["room_hours"] == n and ex["sun_gap"]
+    assert f.source == "fit" and abs(ex["sun_k_per_clear_hour"] - s_true) < 0.03 and 0.05 < ex["sun_mean_per_hour"] < 0.15
+    assert f.n > 400  # de gamle timer er med
+
+
 def test_room_model_separates_air_unit_running_from_free_heat() -> None:
     """Luft-luft (0.43.0): et rum får +0,15 °C pr. time, bare enheden kører (blæseren), plus 0,2 °C pr. kWh el, og har ingen
     gratis varme. Uden kører-leddet ender blæserens varme i den gratis varme, og rummene forudsiges for varme i de lange
