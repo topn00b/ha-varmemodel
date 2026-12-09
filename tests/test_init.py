@@ -816,7 +816,16 @@ async def test_air_learns_own_stops_and_lift_from_history(ha: HomeAssistant, mon
     await c.async_replan()  # stigen regner sit laveste trin …
     await c.async_replan()  # … og næste plan bruger det
     await ha.async_block_till_done()
-    assert c.air[air]["low_w"] == 410 and c.plans[air]["e_min"] == 0.41 and c.plans[air]["e_max"] >= 0.61
+    # (0.89.2) … og det højeste er stigens øverste lærte trin: planen lover ikke mere, end stigen kan køre
+    assert c.air[air]["low_w"] == 410 and c.plans[air]["e_min"] == 0.41 and c.plans[air]["e_max"] == 0.52
+    # »Varmest ved enheden« er også planens loft for rummet ved enheden (0.89.2) – uden valget har rummet intet loft
+    from custom_components.varmemodel.const import AIR_REF_MAX
+
+    assert c.air_plan_inputs[air][1][0].t_max == 22.5  # rummets eget loft
+    c.settings[f"{air}.{AIR_REF_MAX}"] = "22.0"
+    await c.async_replan()
+    await ha.async_block_till_done()
+    assert c.air_plan_inputs[air][1][0].t_max <= 22.0 and c.plans[air]["caps"]
 
 
 def _w_by_level(steps: list, d: dict) -> dict:

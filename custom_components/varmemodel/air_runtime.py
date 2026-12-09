@@ -1016,9 +1016,6 @@ class AirControl:
         wl3 = [w_own(w_l, w_n, x.preset or x.fan or "", level(x.setpoint), b) for x in ladder]
         wl = [(v, src) for v, src, _n in wl3]
         lw = [v for v, _src in wl]
-        # Det laveste, stigen kan køre på (målt): planens mindste el pr. time (0.72.0)
-        w_meas = [float(v) for v, src in wl if v and src == "trin"]
-        a["low_w"] = round(min(w_meas)) if w_meas else None
         # Virkningen læres pr. ventilations-tilstand: ventilationen ændrer, hvor meget af varmen rummene får
         el_ = [eff_lookup(eff_l, *fo(x), vkey, b, own) for x in ladder]
         le = [v for v, _src, _n in el_]
@@ -1091,6 +1088,12 @@ class AirControl:
                 # planens mål er aldrig powerful på den faste stige (det bruges kun på vej op, når et rum er under gulvet):
                 # højeste blæser på samme temperatur
                 tgt = max(0, tgt - 1)
+        # Det, stigen kan køre på (målt), er planens el pr. time (0.72.0: det laveste; 0.89.2: også det højeste) – af de trin,
+        # stigen faktisk bruger (efter data: uden de fravalgte). Før regnede planen med et lavere trin, end stigen kørte, og
+        # med mere, end stigen kunne give, når den var kort
+        w_meas = [float(v) for v, src in wl if v and src == "trin"]
+        a["low_w"] = round(min(w_meas)) if w_meas else None
+        a["top_w"] = round(max(w_meas)) if w_meas else None
         boost = self.air_boost_active(s)
         if boost:
             i, changed, down_since, reason = len(ladder) - 1, now, None, "jeg fryser – øverste trin"
@@ -2049,6 +2052,11 @@ class AirControl:
         if (low_w := _num(ast.get("low_w"))) and low_w / 1000 > e_min:
             e_min = low_w / 1000
             e_max = max(e_max, e_min + 0.2)
+        # … og det højeste er stigens øverste trin (0.89.2): planen lover ikke mere, end stigen kan køre – er stigen kort
+        # (varmt ved enheden), er det reelt on eller off pr. time
+        if low_w and (top_w := _num(ast.get("top_w"))):
+            e_min = low_w / 1000
+            e_max = max(e_min + 0.05, top_w / 1000)
         # Rolig opstart: planen må højst regne med loft-trinnets lærte forbrug pr. time (så den lægger flere timer med
         # lavere effekt i stedet for at regne med de øverste trin – og forudsigelserne passer med det, stigen kører)
         curve = [tuple(x) for x in (ast.get("eff_curve") or [])]
@@ -2083,6 +2091,14 @@ class AirControl:
         lifts = {r.name: round(self._air_lift(ast, eid_of.get(r.name)) * jet, 2) for r in show if not r.held}
         lifts = {k: v for k, v in lifts.items() if v >= 0.05}
         plan_rooms = [replace(r, t_now=round(r.t_now - lifts[r.name], 2)) if r.name in lifts else r for r in show]
+        # »Varmest ved enheden« er også planens loft for rummet ved enheden (0.89.2): planen lægger ikke mere varme, end
+        # der er plads til dér – ellers lovede den varme, som pausen ved loftet siden tog fra den. Målt som planen ser
+        # rummet: uden varmepumpens egen luft på føleren
+        ref_max, ref_room = _num(self.air_setting(s, AIR_REF_MAX)), self._air_ref(s)[1]
+        if ref_max is not None:
+            plan_rooms = [replace(r, t_max=min(r.t_max if r.t_max is not None else 99.0,
+                                               round(ref_max - self._air_lift(ast, eid_of.get(r.name)), 2)))
+                          if r.name == ref_room else r for r in plan_rooms]
         pkw = dict(past_q=past, comfort=self.setting(CONF_COMFORT_OFFSET), red_allowance=self.setting(CONF_RED_ALLOWANCE),
                    economy=self.economy_for(s), eff_curve=curve if len(curve) >= 3 else None, red_spans=self.red_spans,
                    hold_hours=self._hold_hours(s, hours), near_prev=bool(ast.get("plan_near")),
