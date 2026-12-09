@@ -451,6 +451,9 @@
       "economy": {
         "name": "Economy: rooms may drop below the floor in red hours by"
       },
+      "dear_allowance": {
+        "name": "Economy: rooms may drop below the floor in dear hours by"
+      },
       "dhw_min": {
         "name": "Hot water: minimum"
       },

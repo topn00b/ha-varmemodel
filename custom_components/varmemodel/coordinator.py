@@ -115,6 +115,7 @@ from .const import (
     CONF_PRICE_ATTR,
     CONF_PRICE_ENTITY,
     CONF_PUMP_RUNNING,
+    CONF_DEAR_ALLOWANCE,
     CONF_RED_ALLOWANCE,
     CONF_ROOM_ALWAYS_OPEN,
     CONF_ROOM_EXTRA_SOURCES,
@@ -1490,7 +1491,7 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
             plan_kw = {"past_q": past_q, "boost": boost, "boost_hours": boost_h, "red_allowance": self.setting(CONF_RED_ALLOWANCE),
                        "flow_top": self._flow_max(s),
                        "hold_hours": [h.ts for h in hh if h.blocked and h.ts not in cap_h],
-                       "economy": self.economy_for(s), "comfort": offset, "flow_margin": fm, "red_spans": self.red_spans,
+                       "economy": self.economy_for(s), "dear": self.setting(CONF_DEAR_ALLOWANCE), "comfort": offset, "flow_margin": fm, "red_spans": self.red_spans,
                        "running": running, "priority": self.priority(), "flow_raise_free": raise_free,
                        **({"flow_raise_max": raise_max} if raise_max is not None else {}), **({"busy": busy} if busy else {}),
                        **({"floor_x": floor_x} if floor_x is not None else {})}

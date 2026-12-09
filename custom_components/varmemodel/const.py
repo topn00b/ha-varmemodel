@@ -278,6 +278,7 @@ PLAN_HORIZON_H = 48
 CONF_BOOST_HOURS = "boost_hours"
 CONF_RED_ALLOWANCE = "red_allowance"
 CONF_ECONOMY = "economy"
+CONF_DEAR_ALLOWANCE = "dear_allowance"
 CONF_COLD_CAUTION = "cold_caution"
 PRIORITY = "priority"  # husets prioritet: økonomi – balance – komfort (valg-entitet; trinnene står i planner.PRIORITIES)
 PRIORITY_DEFAULT = "balance"
@@ -319,6 +320,9 @@ SETTINGS = (
     ("red_allowance", 0, 3, 0.5, "°C", 0.0),
     # Økonomi: i røde timer må rummene gå op til så meget under gulvet (0.49.2: mens der må varmes, gælder gulvet)
     ("economy", 0, 3, 0.25, "°C", 0.0),
+    # Økonomi (0.87.0): i dyre timer, hvor der må varmes, må rummene gå så meget under gulvet, mens planen venter på de
+    # billige timer. 0 = gulvet holdes i alle timer, hvor der må varmes (0.80.0–0.86.1 brugte tallet for røde timer)
+    ("dear_allowance", 0, 3, 0.1, "°C", 0.0),
     # Koldere end varmetabet er målt ved: + så mange % varmetab (og +0,2 °C margen i rummene); 0 = slået fra
     ("cold_caution", 0, 30, 1, "%", 10),
     # Prisloftet (0.47.0: Varmemodels eget tal – før en hjælper i Home Assistant): kvarterer over det er røde; 0 = intet loft

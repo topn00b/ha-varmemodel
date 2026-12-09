@@ -1742,6 +1742,11 @@ def test_the_margin_is_only_bought_in_the_cheap_hours() -> None:
     wait = make_plan(hs, M, [cold], 20.0, priority="economy", red_allowance=1.0)
     assert sum(h["heat_kw"] for h in wait.hours[:6]) == 0 and sum(h["heat_kw"] for h in wait.hours[6:]) > 0
     assert "må gå op til 1.0 °C under gulvet, til de billige timer kommer" in wait.reason and wait.deficit == 0
+    # De dyre timer har deres eget tal (0.87.0): med 0 holdes gulvet i de dyre timer, uanset tallet for de røde
+    own = make_plan(hs, M, [cold], 20.0, priority="economy", red_allowance=1.0, dear=0.0)
+    assert sum(h["heat_kw"] for h in own.hours[:6]) > 0 and "til de billige timer kommer" not in own.reason
+    some = make_plan(hs, M, [cold], 20.0, priority="economy", red_allowance=0.0, dear=0.5)
+    assert sum(h["heat_kw"] for h in some.hours[:6]) == 0 and "må gå op til 0.5 °C under gulvet" in some.reason
     deep = PlanRoom("Bad", t_now=18.8, t_min=20.0, heat_now=0.05, heat_delayed=0.0, cool_per_hk=0.0, margin=0.3)
     assert sum(h["heat_kw"] for h in make_plan(hs, M, [deep], 20.0, priority="economy", red_allowance=1.0).hours[:6]) > 0
 

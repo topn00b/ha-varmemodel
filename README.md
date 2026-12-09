@@ -210,6 +210,8 @@ Attributten `flow_search` viser `værn` (opstart/stopværn og målet), `startlø
 
 **0.86.0:** De billige timer bruges helt, før et rum går koldt ind i de dyre. På økonomi må et rum gå under gulvet i de dyre timer (tallet for blokerede timer), og varmen købes i periodens billigste tredjedel. Var de timer fyldt til den rolige effekt, blev rummet under gulvet – også på vej ind i de dyre timer. Nu får de billige timer mere effekt, når det fjerner mindst 0,5 gradtimer under gulvet; planen siger det og viser gradtimerne og prisen for begge. 0.86.1: den ekstra effekt lægges kun i de billige timer – også for et rum, der er længere under gulvet end det tilladte.
 
+**0.87.0:** De dyre timer har deres eget tal: »Økonomi: må gå under gulvet i dyre timer med« (standard 0 °C). Fra 0.80.0 brugte økonomi tallet for røde timer også i de dyre timer, hvor der må varmes – så huset kunne ligge under gulvet et helt døgn, når prisen var flad. Nu købes varmen i de dyre timer, når rummene ellers ikke holder gulvet; et tal over 0 lader dem vente så langt under gulvet på de billige timer.
+
 **0.82.0:** Ny valgliste for en luft-luft-kilde: **»Varmest ved enheden«** – hvor varmt der højst må blive ved føleren ved enheden, i rummets egne grader. Stigens højeste setpunkt regnes ud af valget (minus den lærte dybde), så varmepumpen kan holde rummet ved enheden varmt nok til at forsyne de rum, den varmer for gennem ventilationen – uden at brugeren skal oversætte det til et setpunkt. Uden valg gælder »Højeste setpunkt« som før.
 
 **0.81.1:** De billige timer på økonomi er periodens billigste tredjedel af de frie timer – og aldrig en gul. (0.81.0 regnede alle grønne timer som billige; farven gives døgn for døgn, så en grøn aftentime kunne koste det dobbelte af nattens.)

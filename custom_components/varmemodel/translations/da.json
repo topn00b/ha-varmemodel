@@ -451,6 +451,9 @@
       "economy": {
         "name": "Økonomi: må gå under gulvet i røde timer med"
       },
+      "dear_allowance": {
+        "name": "Økonomi: må gå under gulvet i dyre timer med"
+      },
       "dhw_min": {
         "name": "Varmt vand: mindst"
       },

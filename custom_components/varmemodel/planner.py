@@ -567,7 +567,8 @@ def make_plan(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom], 
               red_spans: list[tuple[int, int]] | None = None, running: bool | None = None,
               priority: str = "economy", flow_raise_free: int = 0, busy: list[float] | None = None,
               hold_hours: list[int] | set[int] | None = None, flow_top: float | None = None,
-              floor_x: float | None = None, calm_kw: float | None = None, full_prev: bool = False) -> Plan:
+              floor_x: float | None = None, calm_kw: float | None = None, full_prev: bool = False,
+              dear: float | None = None) -> Plan:
     """Planen. Forudsiger modellen, at et rum kommer under planens grænse, fordi fremløbsgrænsen holder varmen nede,
     regnes planen igennem med grænsen hævet 1 °C ad gangen (højst ``flow_raise_max``, som kalderen sætter efter det,
     varmepumpen kan yde) – i god tid, da gulvet er langsomt. ``priority`` (økonomi – balance – komfort) afgør, hvilken
@@ -600,7 +601,7 @@ def make_plan(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom], 
         full_kw, model = model.p_max, replace(model, p_max=max(model.p_min, calm_kw))
     return _wait_plan(hours, model, rooms, target, max_pause, past_q, label, boost, boost_hours, red_allowance, preload,
                       flow_margin, comfort, economy, flow_raise_max, red_spans, running, priority, flow_raise_free, busy,
-                      hold_hours, flow_top, floor_x, full_kw, full_prev)
+                      hold_hours, flow_top, floor_x, full_kw, full_prev, dear)
 
 
 def _wait_plan(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom], target: float, max_pause: int,
@@ -609,20 +610,20 @@ def _wait_plan(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
                flow_raise_max: int, red_spans: list[tuple[int, int]] | None, running: bool | None, priority: str,
                flow_raise_free: int, busy: list[float] | None, hold_hours: list[int] | set[int] | None,
                flow_top: float | None, floor_x: float | None = None, full_kw: float | None = None,
-               full_prev: bool = False) -> Plan:
+               full_prev: bool = False, dear: float | None = None) -> Plan:
     """Planen med prioritetens krav til, hvor meget af varmen der skal gå til rum, som mangler den – eller uden kravet, når
     det er billigere (se ``make_plan``)."""
     need = USEFUL_MIN.get(priority, 0.0)
     plan = _make_plan(hours, model, rooms, target, max_pause, past_q, label, boost, boost_hours, red_allowance, preload,
                       flow_margin, comfort, economy, flow_raise_max, red_spans, running, priority, flow_raise_free, busy,
-                      hold_hours, flow_top, need, floor_x, full_kw, full_prev)
+                      hold_hours, flow_top, need, floor_x, full_kw, full_prev, dear)
     if need > 0 and plan.useful_wait:
         # At vente på, at varme rum falder ned i båndet, er en økonomiregel (»af økonomihensyn lukke for varmeproduktionen«).
         # Koster ventetiden mere, end den sparer – de billige timer går, mens rummene er varme nok, og varmen må købes i
         # dyrere timer bagefter – gælder den ikke: så varmes der, mens strømmen er billig, og gulvene gemmer varmen
         free = _make_plan(hours, model, rooms, target, max_pause, past_q, label, boost, boost_hours, red_allowance, preload,
                           flow_margin, comfort, economy, flow_raise_max, red_spans, running, priority, flow_raise_free, busy,
-                          hold_hours, flow_top, 0.0, floor_x, full_kw, full_prev)
+                          hold_hours, flow_top, 0.0, floor_x, full_kw, full_prev, dear)
         gain = plan.cost_kr - free.cost_kr
         if free.deficit <= plan.deficit + 0.05 and gain >= max(WAIT_GAIN_KR, WAIT_GAIN_SHARE * plan.cost_kr):
             free.reason += f" – varmer, mens rummene er varme nok: {gain:.1f} kr billigere end at vente"
@@ -636,7 +637,7 @@ def _make_plan(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
                flow_raise_max: int, red_spans: list[tuple[int, int]] | None, running: bool | None, priority: str,
                flow_raise_free: int, busy: list[float] | None, hold_hours: list[int] | set[int] | None,
                flow_top: float | None, useful_min: float, floor_x: float | None = None, full_kw: float | None = None,
-               full_prev: bool = False) -> Plan:
+               full_prev: bool = False, dear: float | None = None) -> Plan:
     """Planen med et givet krav til, hvor meget af varmen der skal gå til rum, som mangler den (se ``make_plan``)."""
     args = (hours, model, rooms, target, max_pause, past_q, label, boost, boost_hours, red_allowance, preload, comfort, economy)
     hold = set(hold_hours) if hold_hours and priority in ("balance", "comfort") else None
@@ -644,7 +645,7 @@ def _make_plan(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
     def _once(*a: Any, **k: Any) -> Plan:  # noqa: ANN401
         return _plan_once(*a, **({"busy": busy} if busy and any(busy) else {}), flow_top=flow_top,
                           useful_min=useful_min, prio=PRIORITY_NAMES.get(priority, ""), floor_x=floor_x,
-                          full_kw=full_kw, full_prev=full_prev, **k)
+                          full_kw=full_kw, full_prev=full_prev, dear=dear, **k)
     base = _once(*args, flow_margin, red_spans=red_spans, running=running, hold_hours=hold)
     if flow_margin is None or base.deficit <= 0.05 or flow_raise_max <= 0:
         return base
@@ -846,7 +847,8 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
               flow_margin: float | None = None, red_spans: list[tuple[int, int]] | None = None,
               running: bool | None = None, busy: list[float] | None = None, hold_hours: set[int] | None = None,
               flow_top: float | None = None, useful_min: float = 0.0, prio: str = "",
-              floor_x: float | None = None, full_kw: float | None = None, full_prev: bool = False) -> Plan:
+              floor_x: float | None = None, full_kw: float | None = None, full_prev: bool = False,
+              dear: float | None = None) -> Plan:
     """Planen for de givne timer. ``target`` er den indetemperatur behovet regnes ud fra.
 
     ``boost`` (»jeg fryser«) hæver målet og rummenes min. i de første ``boost_hours`` timer.
@@ -1160,7 +1162,9 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
     # (0.80.0) Økonomi venter på de billige timer: et rum må i en dyr time gå så langt under gulvet som i en rød time
     # (brugerens eget tal), før der købes varme i en dyr time. Gulvet er stadig kravet – varmen til det købes i de billige
     # timer, også på forhånd, så rummet holder gennem de dyre.
-    dip = max(economy, red_allowance) if insure else 0.0
+    # (0.87.0, brugeren 9/12-2026: »systemet er nødt til at kunne spille, hvor bolden ligger«) De dyre timer har deres eget
+    # tal (``dear``): holder planen ikke rummene, købes varmen i de dyre timer. Uden tallet gælder tallet for røde timer.
+    dip = (max(economy, red_allowance) if dear is None else max(0.0, dear)) if insure else 0.0
     dips: set[str] = set()
 
     def low_at(r: PlanRoom, i: int) -> float:
