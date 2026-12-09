@@ -257,6 +257,49 @@ async def test_guarded_room_validates_stored_model(ha: HomeAssistant, entry: Moc
     assert prev_extra["validated_6h_k"] == 9.9  # den forrige ordbog er ikke ændret
 
 
+async def test_guard_lets_a_better_room_model_through(ha: HomeAssistant, entry: MockConfigEntry) -> None:
+    """0.88.0: vagten på ±10 % må ikke holde en rummodel fast, når den nye forudsiger de seneste døgn sikkert bedre. Den nye
+    (lært uden de døgn) og den holdte afprøves på de samme døgn. Er den holdte lige så god, holdes den – og tallene gemmes."""
+    from custom_components.varmemodel.calibration import RoomHour
+    from custom_components.varmemodel.const import CALIB_VERSION
+
+    c = entry.runtime_data
+    t, rh = 20.0, []
+    for i in range(24 * 30):
+        q = 3.0 if i % 12 < 6 else 0.0
+        t = t + 0.03 * q + 0.10 / 20 * (2.0 - t)
+        rh.append(RoomHour(ts=1_700_000_000 + i * 3600, t_room=round(t, 4), t_out=2.0, inputs={"A": q}))
+    cut = rh[-1].ts - 14 * 86400
+
+    async def run(prev_now: float, new_rmse: float) -> dict:
+        c.rooms["sensor.rum_1"] = {"v": CALIB_VERSION, "value": 0.10, "extra": {"sources": {"A": {"now": prev_now, "delayed": 0.0}}},
+                                   "t_out_min": 0.0, "t_out_max": 5.0}
+        new = Fit(0.30, 50, 0.7, 0.2, 0.0, 5.0, "fit", {"sources": {"A": {"now": 0.05, "delayed": 0.0}},
+                                                          "afprøvet_uden": {"rmse": new_rmse, "n": 50, "fra": cut}})
+
+        def fake(_h, keep=None, _gains=None, _since=None):
+            if keep is not None:
+                keep["sensor.rum_1"] = rh
+            return {"sensor.rum_1": new}
+
+        orig = c._rooms_fit
+        c._rooms_fit = fake
+        try:
+            await c.async_calibrate()
+        finally:
+            c._rooms_fit = orig
+        return c.rooms["sensor.rum_1"]
+
+    # den holdte model rammer ved siden af (halv varme pr. kWh), den nye er afprøvet til 0,02 °C: den nye tages
+    r = await run(0.015, 0.02)
+    assert r["guard"].startswith("ny model: forudsiger de seneste 14 døgn bedre") and r["value"] == 0.30
+    assert r["extra"]["sources"]["A"]["now"] == 0.05
+    # den holdte model passer: den holdes, og afprøvningen af begge står i modellen
+    r = await run(0.03, 0.02)
+    assert r["guard"].startswith("begrænset") and r["value"] == 0.10 and r["extra"]["sources"]["A"]["now"] == 0.03
+    assert r["extra"]["vagt_afprøvet"]["ny"] == 0.02 and r["extra"]["vagt_afprøvet"]["holdt"] < 0.05
+
+
 async def test_device_tree(ha: HomeAssistant) -> None:
     """Rummets enhed er forbundet via sin varmekildes enhed, som er forbundet via huset."""
     from homeassistant.helpers import device_registry as dr

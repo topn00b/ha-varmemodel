@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from dataclasses import replace
 from functools import partial
 import logging
-from math import cos, radians, sin
+from math import cos, radians, sin, sqrt
 import time
 from collections.abc import Callable
 from typing import Any
@@ -528,7 +528,22 @@ class Learning:
                                     (f.t_out_min, f.t_out_max),
                                     (prev.get("t_out_min"), prev.get("t_out_max")) if prev else (None, None))
             keep_prev = note.startswith("begrænset") or f.value is None
+            # (0.88.0) Vagten må ikke holde en model fast, når den nye forudsiger bedre: tallet, vagten måler på (afkølingen),
+            # kan flytte sig meget, uden at forudsigelsen gør det – og en model holdt i ugevis lærer ikke af husets ændringer.
+            # Den nye model (lært uden de seneste døgn) og den holdte afprøves på de samme døgn; den nye tages, når den er
+            # sikkert bedre (samme margen som ``pick_history``: 2 standardfejl).
+            ho = (f.extra or {}).get("afprøvet_uden") if f.value is not None else None
+            if keep_prev and ho and prev and prev.get("value") is not None and eid in room_hours:
+                tail = [h for h in room_hours[eid] if h.ts >= ho["fra"]]
+                vh = await self.hass.async_add_executor_job(validate_room, tail, Fit(prev["value"], extra=dict(pe)))
+                if vh is not None and ho["rmse"] < vh["rmse"] - 2 * vh["rmse"] / sqrt(2 * max(vh["n"], 1)):
+                    keep_prev, value = False, f.value
+                    note = f"ny model: forudsiger de seneste {ROOM_HOLD_DAYS} døgn bedre ({ho['rmse']:.2f} mod {vh['rmse']:.2f} °C)"
+                elif vh is not None:
+                    f.extra["vagt_afprøvet"] = {"ny": ho["rmse"], "holdt": vh["rmse"], "døgn": ROOM_HOLD_DAYS}
             extra = dict(pe) if keep_prev else f.extra
+            if keep_prev and (f.extra or {}).get("vagt_afprøvet"):
+                extra["vagt_afprøvet"] = f.extra["vagt_afprøvet"]
             if keep_prev and prev and prev.get("value") is not None:
                 # Vagten holder hele den forrige model (værdi og koefficienter sammen), så den hænger sammen med sig selv
                 value = prev["value"]
@@ -1009,6 +1024,17 @@ class Learning:
                 out[eid].extra["historik"] = hist
             if keep is not None:
                 keep[eid] = rh
+            # (0.88.0) Den samme model lært uden de seneste døgn og afprøvet på dem: det, vagten på ±10 % måler en ny model
+            # mod, før den holder den forrige (se ``async_calibrate``)
+            if out[eid].value is not None and use:
+                cut = use[-1].ts - ROOM_HOLD_DAYS * 86400
+                try:
+                    f_tr = fit_room([h for h in use if h.ts < cut], run_keys=run_keys, out_gain=by_name or None)
+                    v_tr = validate_room([h for h in rh if h.ts >= cut], f_tr) if f_tr.value is not None else None
+                except Exception:  # noqa: BLE001 – afprøvningen må ikke vælte kalibreringen
+                    v_tr = None
+                if v_tr is not None:
+                    out[eid].extra["afprøvet_uden"] = {"rmse": v_tr["rmse"], "n": v_tr["n"], "fra": cut}
             # Ærlig præcision: modellen afprøvet 6 timer frem med målt tilførsel, som planen og tjekket bruger den
             if (val := validate_room(rh, out[eid])) is not None:
                 out[eid].extra["validated_6h_k"] = val["rmse"]

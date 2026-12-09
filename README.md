@@ -214,6 +214,8 @@ Attributten `flow_search` viser `værn` (opstart/stopværn og målet), `startlø
 
 **0.87.1:** Solen bliver i rummodellen med lang historik. Valgte et rum en historik, der rækker længere tilbage end vejrdata, faldt andelen af timer med vejrdata under halvdelen, og solen blev taget ud. Nu læres solen af timerne med vejrdata, når der er mindst 720 af dem, og timerne uden får deres eget led. Kildens kort viser enhedens forvalg (fx powerful) som blæser, når det er valgt – som stigen gør.
 
+**0.88.0:** Vagten på ±10 % holder ikke længere en rummodel fast, når en ny forudsiger bedre. Tallet, vagten måler på (afkølingen), kan flytte sig meget, uden at forudsigelsen gør det, og en holdt model blev holdt, til den nye lå inden for 10 %. Nu læres den nye model også uden de seneste 14 døgn og afprøves på dem sammen med den holdte; den nye tages, når den er sikkert bedre (2 standardfejl). Ellers holdes den forrige, og begge tal gemmes i modellen (`vagt_afprøvet`).
+
 **0.82.0:** Ny valgliste for en luft-luft-kilde: **»Varmest ved enheden«** – hvor varmt der højst må blive ved føleren ved enheden, i rummets egne grader. Stigens højeste setpunkt regnes ud af valget (minus den lærte dybde), så varmepumpen kan holde rummet ved enheden varmt nok til at forsyne de rum, den varmer for gennem ventilationen – uden at brugeren skal oversætte det til et setpunkt. Uden valg gælder »Højeste setpunkt« som før.
 
 **0.81.1:** De billige timer på økonomi er periodens billigste tredjedel af de frie timer – og aldrig en gul. (0.81.0 regnede alle grønne timer som billige; farven gives døgn for døgn, så en grøn aftentime kunne koste det dobbelte af nattens.)
