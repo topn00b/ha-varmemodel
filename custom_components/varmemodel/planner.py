@@ -1194,7 +1194,9 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
                 gate[:] = floors(sim)
             soft = insure and sim[r.name][i_bad] >= hard_at(r, i_bad) - 1e-9  # kun usikkerheden mangler
             wait = insure and not soft and sim[r.name][i_bad] >= low_at(r, i_bad) - 1e-9  # under gulvet, men inden for det tilladte
-            added = add_best([j for j in reversed(free) if j <= i_bad and reaches(r, sim, j) and (not (soft or wait) or j in cheap)],
+            # ``hard_only``: den ekstra effekt lægges kun i de billige timer – også for et rum, der er længere nede
+            added = add_best([j for j in reversed(free)
+                              if j <= i_bad and reaches(r, sim, j) and (not (soft or wait or hard_only) or j in cheap)],
                              r, i_bad, sim)
             if added:
                 extra[r.name] = extra.get(r.name, 0.0) + added
