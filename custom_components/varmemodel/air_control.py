@@ -800,7 +800,12 @@ def _between(pts: dict[float, float], x: float) -> float | None:
 
 
 def w_key(fan: str, setpoint: float, band: str | None = None) -> str:
-    """Nøglen for et trins forbrug (0.52.0): blæser og setpunkt (»HighMid|21.0«), evt. med udebåndet (»HighMid|21.0@0«).
+    """Nøglen for et trins forbrug: blæser og niveau (»HighMid|0.5«), evt. med udebåndet (»HighMid|0.5@0«).
+
+    0.89.1: ``setpoint`` er trinnets niveau – setpunktets afstand til føleren ved enheden, som stigens trin er navngivet
+    efter. Stigen flytter setpunkterne med føleren (0.72.0), så et fast setpunkt er ikke længere ét trin: forbruget på
+    »22,0 °C« blandede timer med setpunktet over og under føleren, og et setpunkt, stigen ikke havde stået på før, var
+    aldrig lært. Det følgende er historien bag 0.52.0 (pr. blæser og setpunkt), da setpunkterne lå fast:
 
     Brugeren 30/11-2026: »find en løsning der er datadrevet«. 14 døgns målinger af en luft-luft-varmepumpe: blæser og
     setpunkt forklarede forbruget lige så godt som blæser og setpunktets afstand til føleren (51 % mod 50 % af variationen),

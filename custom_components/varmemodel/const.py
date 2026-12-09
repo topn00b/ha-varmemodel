@@ -222,7 +222,7 @@ PARTIAL_FREE_MIN = 2
 LEARN_IGNORE_WORDS = ("ignorer", "ignore")  # kalender-begivenheder med disse ord springes over i læringen (og er ikke tiltag)
 AIR_EFF_BACKFILL_DAYS = 14  # stigens virkning pr. trin læres også fra så mange dages historik
 AIR_EFF_BF_VERSION = 4  # tilbagefyldningen køres igen automatisk, når metoden ændres (4: powerful for sig, rummenes varme pr. blæser)
-AIR_W_BF_VERSION = 1  # forbrug pr. trin fra historikken køres igen, når metoden ændres (1: pr. blæser og setpunkt, 0.52.0)
+AIR_W_BF_VERSION = 2  # forbrug pr. trin fra historikken køres igen, når metoden ændres (1: pr. blæser og setpunkt, 0.52.0; 2: pr. blæser og niveau, 0.89.1)
 AIR_EFF_AIRING_DROP = 0.3  # et rum, der falder mere end så mange °C på et kvarter, er luftet ud – kvarteret bruges ikke  # en time med så mange blokerede kvarterer planlægges som blokeret (ellers klippes kørslen over)
 # Søg laveste fremløb (»lavest«): hold målet lavt og ændr det stille og roligt efter rummenes margen og tendens
 LOW_URGENT_HOLD = 1800  # et rum under gulvet og ikke på vej op: +2 K højst hver halve time

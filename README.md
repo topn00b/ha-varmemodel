@@ -218,6 +218,8 @@ Attributten `flow_search` viser `værn` (opstart/stopværn og målet), `startlø
 
 **0.89.0:** Luft-luft-stigen efter data regner nu slukket med som et trin. Planen vælger timerne, så et lavere trin er kun billigere, hvis det giver rummene mindst lige så meget varme pr. kWh el som et højere. Giver det mindst 5 % mindre, udgår det: samme varme fås billigere på det højere trin i kortere tid. Før gik stigen »ned« til en lavere blæser for at spare få watt, selv om rummet, der skulle have varmen, fik markant mindre af den pr. kWh el.
 
+**0.89.1:** En luft-luft-stiges forbrug læres nu pr. blæser og niveau (setpunktets afstand til føleren ved enheden) i stedet for pr. blæser og fast setpunkt. Stigen flytter setpunkterne med føleren, så et fast setpunkt var ikke det samme trin fra time til time, og et setpunkt, stigen ikke havde stået på før, var aldrig lært – så faldt stigen tilbage til den faste rækkefølge. Forbruget læses om fra historikken ved første kørsel.
+
 **0.82.0:** Ny valgliste for en luft-luft-kilde: **»Varmest ved enheden«** – hvor varmt der højst må blive ved føleren ved enheden, i rummets egne grader. Stigens højeste setpunkt regnes ud af valget (minus den lærte dybde), så varmepumpen kan holde rummet ved enheden varmt nok til at forsyne de rum, den varmer for gennem ventilationen – uden at brugeren skal oversætte det til et setpunkt. Uden valg gælder »Højeste setpunkt« som før.
 
 **0.81.1:** De billige timer på økonomi er periodens billigste tredjedel af de frie timer – og aldrig en gul. (0.81.0 regnede alle grønne timer som billige; farven gives døgn for døgn, så en grøn aftentime kunne koste det dobbelte af nattens.)

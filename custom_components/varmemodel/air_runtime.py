@@ -1013,7 +1013,7 @@ class AirControl:
         # trinnets egne målinger (``w_own``) – blæserne trækker op til 300 W forskelligt ved samme temperatur
         own = {*fans, "quiet"}
         fo = lambda x: (x.preset or x.fan or "", level(x.setpoint))  # noqa: E731
-        wl3 = [w_own(w_l, w_n, x.preset or x.fan or "", x.setpoint, b) for x in ladder]
+        wl3 = [w_own(w_l, w_n, x.preset or x.fan or "", level(x.setpoint), b) for x in ladder]
         wl = [(v, src) for v, src, _n in wl3]
         lw = [v for v, _src in wl]
         # Det laveste, stigen kan køre på (målt): planens mindste el pr. time (0.72.0)
@@ -1243,8 +1243,11 @@ class AirControl:
                 act = f"{nm} +{_lvl(round((sp_a - ref) / stp) * stp):.1f}"  # sat af andre: setpunktets afstand til føleren nu
             else:
                 act = rel(nm, sp_a if sp_a is not None else sp_min)
-            if nm and sp_a is not None:
-                wk = w_key(str(nm), sp_a)  # forbruget læres pr. blæser og setpunkt – det, varmepumpen faktisk står på (0.52.0)
+            if nm and sp_a is not None and (sl_w := split_label(act)) is not None:
+                # (0.89.1) forbruget læres pr. blæser og trinnets niveau – setpunktets afstand til føleren ved enheden, som
+                # stigens trin selv er navngivet efter. Stigen flytter setpunkterne med føleren, så et fast setpunkt er ikke
+                # det samme trin fra time til time (før: pr. blæser og setpunkt, 0.52.0)
+                wk = w_key(str(nm), sl_w[1])
         if act != (a.get("act") or [None])[0]:
             a["act"] = [act, now]
         if wk != (a.get("wk") or [None])[0]:
@@ -1861,17 +1864,27 @@ class AirControl:
         await self._save()
         self._notify()
 
-    def _air_backfill_sync(self, clim: str, peid: str, start: float, end: float) -> dict[str, list[float]]:
+    def _air_backfill_sync(self, clim: str, peid: str, start: float, end: float, ref_eid: str | None = None,
+                           stp: float = 0.5) -> dict[str, list[float]]:
         """Forbrug pr. trin fra historikken (0.52.0): klimaentitetens blæser/forudindstilling og setpunkt og 5-minutters
-        effekt. Trin navngives som stigens forbrug (``w_key``: blæser + setpunkt); de første 15 min. efter et skift af
-        indstillingen tæller ikke (varmepumpen finder sin effekt). Også den første time efter en start tæller – som i driften."""
-        res = history.get_significant_states(self.hass, dt_util.utc_from_timestamp(start), dt_util.utc_from_timestamp(end), [clim],
+        effekt. Trin navngives som stigens forbrug (``w_key``: blæser + niveau – setpunktets afstand til føleren ved enheden,
+        ``ref_eid``, ellers klimaentitetens egen temperatur; 0.89.1); de første 15 min. efter et skift af indstillingen tæller
+        ikke (varmepumpen finder sin effekt). Også den første time efter en start tæller – som i driften."""
+        import bisect
+
+        ents = [clim] + ([ref_eid] if ref_eid else [])
+        res = history.get_significant_states(self.hass, dt_util.utc_from_timestamp(start), dt_util.utc_from_timestamp(end), ents,
                                              include_start_time_state=True, significant_changes_only=False)
+        refs = [(z.last_updated.timestamp(), v) for z in res.get(ref_eid, []) if (v := _num(z.state)) is not None] if ref_eid else []
+        ref_t = [t for t, _ in refs]
+        own: list[tuple[float, float]] = []  # klimaentitetens egen temperatur, når der ikke er en føler ved enheden
         segs: list[tuple[float, float, str, Any, float | None, Any]] = []
         for x in res.get(clim, []):
             at_ = getattr(x, "attributes", {}) or {}
             row = (x.state, at_.get("fan_mode"), _num(at_.get("temperature")), at_.get("preset_mode"))
             ts = x.last_updated.timestamp()
+            if (ct := _num(at_.get("current_temperature"))) is not None:
+                own.append((ts, ct))
             # hvornår indstillingen (tilstand, blæser, setpunkt, forudindstilling) sidst skiftede – ikke hver opdatering
             since = segs[-1][1] if segs and segs[-1][2:6] == row else ts
             segs.append((ts, since, *row))
@@ -1880,6 +1893,7 @@ class AirControl:
         st = statistics_during_period(self.hass, dt_util.utc_from_timestamp(start), dt_util.utc_from_timestamp(end), {peid}, "5minute",
                                       None, {"mean"})
         out: dict[str, list[float]] = {}
+        own_t = [t for t, _ in own]
         k = 0
         for x in st.get(peid, []):
             ts, w = _ts(x["start"]), _num(x.get("mean"))
@@ -1891,8 +1905,10 @@ class AirControl:
             if sta != "heat" or sp is None or ts < since + W_SETTLE:
                 continue
             name = "quiet" if pre == "quiet" else POWERFUL if pre == POWERFUL else fan
-            if name:
-                out.setdefault(w_key(str(name), sp), []).append(w)
+            src, src_t = (refs, ref_t) if ref_eid else (own, own_t)
+            j = bisect.bisect_right(src_t, ts) - 1
+            if name and j >= 0:
+                out.setdefault(w_key(str(name), _lvl(round((sp - src[j][1]) / stp) * stp)), []).append(w)
         return out
 
     def _air_calls_sync(self, s: SourceState, days: int = 14) -> dict[str, Any] | None:
@@ -2182,11 +2198,13 @@ class AirControl:
                     # i driften (mindst W_MIN_N målinger), beholder sit tal
                     try:
                         bf = await get_instance(self.hass).async_add_executor_job(
-                            self._air_backfill_sync, clim, peid, now - AIR_EFF_BACKFILL_DAYS * 86400, now)
+                            self._air_backfill_sync, clim, peid, now - AIR_EFF_BACKFILL_DAYS * 86400, now,
+                            self._air_ref(s)[2], float((cst.attributes if cst else {}).get("target_temp_step") or 0.5))
                     except Exception:  # noqa: BLE001 – historikken er kun en hjælp: stigen kører og lærer uden den
                         _LOGGER.exception("%s: forbrug pr. trin kunne ikke læses fra historikken", s.name)
                         bf = {}
-                    wsp, wn = dict(a.get("wsp") or {}), dict(a.get("wsp_n") or {})
+                    # (metoden er ændret: tallene fra den forrige metode har andre nøgler og kasseres)
+                    wsp, wn = ({}, {}) if a.get("bf_w") is not None else (dict(a.get("wsp") or {}), dict(a.get("wsp_n") or {}))
                     for k_, v_ in bf.items():
                         if len(v_) >= W_MIN_N and int(wn.get(k_) or 0) < W_MIN_N:
                             wsp[k_], wn[k_] = round(median(v_)), len(v_) + int(wn.get(k_) or 0)

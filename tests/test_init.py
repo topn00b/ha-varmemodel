@@ -810,11 +810,20 @@ async def test_air_learns_own_stops_and_lift_from_history(ha: HomeAssistant, mon
     # Planens mindste el pr. time: det, stigens laveste trin er målt til (før: kvartilen af de seneste timers forbrug,
     # som også tæller timer, hvor varmepumpen kun kørte en del af tiden)
     assert c.air[air]["low_w"] is None and c.plans[air]["e_min"] == 0.3  # intet målt endnu: standarden
-    c.air[air]["wsp"], c.air[air]["wsp_n"] = {"Mid|20.5": 410, "High|20.5": 450, "Mid|21.5": 520}, {"Mid|20.5": 5, "High|20.5": 5, "Mid|21.5": 5}
+    tl = c.air[air]["view"]["trin_liste"]
+    c.air[air]["wsp"] = _w_by_level(tl, {"Mid|20.5": 410, "High|20.5": 450, "Mid|21.5": 520})
+    c.air[air]["wsp_n"] = {k: 5 for k in c.air[air]["wsp"]}
     await c.async_replan()  # stigen regner sit laveste trin …
     await c.async_replan()  # … og næste plan bruger det
     await ha.async_block_till_done()
     assert c.air[air]["low_w"] == 410 and c.plans[air]["e_min"] == 0.41 and c.plans[air]["e_max"] >= 0.61
+
+
+def _w_by_level(steps: list, d: dict) -> dict:
+    """Forbrug pr. trin skrevet som »blæser|setpunkt« lagt om til stigens nøgler (0.89.1): blæser og niveau – setpunktets
+    afstand til føleren ved enheden, som det står i stigens trin (``trin_liste``)."""
+    lv = {float(x["setpunkt"]): float(x["niveau"]) for x in steps}
+    return {f"{k.split('|')[0]}|{lv[float(k.split('|')[1])]:.1f}": v for k, v in d.items()}
 
 
 async def test_air_ladder_shadow_and_control(ha: HomeAssistant) -> None:
@@ -3536,7 +3545,8 @@ async def test_air_priority_min_fan_and_shared_steps(ha: HomeAssistant) -> None:
     assert len(lst) == 2 * 4 and step().attributes["min_blæser"] == "Mid"
     # det, der er lært med en anden blæser, deles: virkningen på samme setpunkt over gulvet – og starttrinnet. Forbruget
     # deles ikke (0.52.0): det er trinnets egne målinger pr. blæser og setpunkt
-    c.air[air]["wsp"], c.air[air]["wsp_n"] = {"Mid|20.5": 300, "Mid|22.5": 600}, {"Mid|20.5": 5, "Mid|22.5": 5}
+    c.air[air]["wsp"] = _w_by_level(lst, {"Mid|20.5": 300, "Mid|22.5": 600})
+    c.air[air]["wsp_n"] = {k: 5 for k in c.air[air]["wsp"]}
     c.air[air]["eff"] = {"Mid +1.0": [5.0, 10.0, 12], "Mid +3.0": [3.0, 10.0, 12]}
     c.air[air]["start"] = {"0": "Mid +1.0"}
     c.air[air]["on"], c.air[air]["step"] = False, None
@@ -4289,7 +4299,8 @@ async def test_air_history_names_steps_by_distance_to_the_sensor(ha: HomeAssista
         own = c._air_backfill_sync("climate.ll", "sensor.ll_w", t0, t0 + 14400)  # noqa: SLF001
     # forbruget pr. blæser og setpunkt (0.52.0); de første 15 min. efter et skift af indstillingen tæller ikke – men den
     # første time efter starten gør (som i driften)
-    assert sorted(own) == ["HighMid|20.0", "High|21.0"] and len(own["High|21.0"]) == 21 and set(own["HighMid|20.0"]) == {320.0}
+    # (0.89.1: pr. blæser og niveau – her uden føler ved enheden, så afstanden til klimaentitetens egen temperatur)
+    assert sorted(own) == ["HighMid|-2.0", "High|0.0"] and len(own["High|0.0"]) == 21 and set(own["HighMid|-2.0"]) == {320.0}
     # virkningen: samme navne (her uden rum med model – så ingen målinger, men trinene findes)
     with patch.object(co.history, "get_significant_states", return_value={"climate.ll": clim, "sensor.rum_3": room}), \
             patch.object(co, "statistics_during_period", return_value=stats):
@@ -5278,7 +5289,7 @@ async def test_air_ladder_by_data_chooses_powerful_on_a_lower_setpoint(ha: HomeA
     # uden målinger: den faste stige – og kortet siger, hvad der mangles
     assert a["view"]["efter_data"] is None and len(a["view"]["trin_liste"]) == 12 and "venter på data" in a["view"]["venter_på_data"]
     ws = {"Mid": (300, 350, 400, 450), "High": (320, 380, 430, 480), "powerful": (600, 620, 650, 700)}
-    a["wsp"] = {f"{f}|{sp:.1f}": w for f, row in ws.items() for sp, w in zip((19.5, 20.5, 21.5, 22.5), row)}
+    a["wsp"] = _w_by_level(a["view"]["trin_liste"], {f"{f}|{sp:.1f}": w for f, row in ws.items() for sp, w in zip((19.5, 20.5, 21.5, 22.5), row)})
     a["wsp_n"] = {k: 10 for k in a["wsp"]}
     a["eff"] = {f"{f} +{lv:.1f}": [3.0, 10.0, 10] for f in ws for lv in (-1.5, -0.5, 0.5, 1.5)}
 
@@ -5340,7 +5351,7 @@ async def test_air_ladder_by_data_with_ventilation_rooms(ha: HomeAssistant) -> N
     c._air_step(s, "climate.ll", p, [vent, unit], True, False, t)  # noqa: SLF001
     a = c.air[air]
     ws = {"Mid": (300, 350, 400, 450), "High": (320, 380, 430, 480), "powerful": (600, 620, 650, 700)}
-    a["wsp"] = {f"{f}|{sp:.1f}": w for f, row in ws.items() for sp, w in zip((19.5, 20.5, 21.5, 22.5), row)}
+    a["wsp"] = _w_by_level(a["view"]["trin_liste"], {f"{f}|{sp:.1f}": w for f, row in ws.items() for sp, w in zip((19.5, 20.5, 21.5, 22.5), row)})
     a["wsp_n"] = {k: 10 for k in a["wsp"]}
     a["eff"] = {f"{f} +{lv:.1f}": [3.0, 10.0, 10] for f in ws for lv in (-1.5, -0.5, 0.5, 1.5)}
     st: dict = {}
@@ -5396,8 +5407,9 @@ async def test_air_ladder_learns_power_per_fan_and_setpoint_also_right_after_a_s
         ha.states.async_set("climate.ll", "heat", {**attrs, "current_temperature": 21.0, "temperature": 20.5, "fan_mode": "High",
                                                    "preset_mode": "powerful"})
     # første måling: efter 15 min. på indstillingen + et kvarters måling; så hvert kvarter – også i den første time
-    assert a["wsp_n"]["powerful|20.5"] == 4 and a["wsp_n"]["powerful|20.5@0"] == 4
-    assert 660 <= a["wsp"]["powerful|20.5"] <= 700 and a["run_since"] == t
+    wk = next(iter(_w_by_level(a["view"]["trin_liste"], {"powerful|20.5": 0})))  # (0.89.1) nøglen: blæser og niveau
+    assert a["wsp_n"][wk] == 4 and a["wsp_n"][f"{wk}@0"] == 4
+    assert 660 <= a["wsp"][wk] <= 700 and a["run_since"] == t
     lst = {(x["blæser"], x["setpunkt"]): x for x in a["view"]["trin_liste"]}
     assert lst[("powerful", 20.5)]["w_kilde"] == "trin" and lst[("powerful", 20.5)]["w_målinger"] >= W_MIN_N
     # de andre trin er ikke målt: intet lånes, og stigen siger, hvad der mangler
