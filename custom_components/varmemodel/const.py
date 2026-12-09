@@ -243,6 +243,8 @@ EXP_UNDER_K = 0.1  # under grænsen = mere end så meget under (følernes opløs
 # fremløbet skyder over målet + varmepumpens egen margen, og kompressoren stopper efter få minutter. Løftet over returen,
 # som starten skal have, læres af de korte kørsler (målet − returen ved kompressorstart + 1 K)
 START_PHASE_S = 1200  # et stop inden for så mange sekunder efter kompressorstart er en kort kørsel (opstarten)
+START_WAIT_S = 600  # startvagt: så længe efter bestilt varme uden kompressor, før målet hæves (målt: den starter ellers inden for 2 min.)
+START_WAIT_STEP_S = 300  # … og så længe mellem hver grad
 START_K_MAX = 10.0  # højst så meget lært startløft over returen
 START_K_DECAY = 0.25  # en start, der kommer igennem opstarten, sænker det lærte løft så meget (prøver lavere igen)
 # Varmemodel bestemmer start og stop – varmepumpens egen termostat skal ikke nå at stoppe kompressoren (start/stop slider)

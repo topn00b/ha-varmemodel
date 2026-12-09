@@ -1735,6 +1735,28 @@ async def test_guard_start_lift_and_anti_stop(ha: HomeAssistant) -> None:
     ha.states.async_set("climate.vp_flow", "heat", {"temperature": 24, "min_temp": 20, "max_temp": 45})
     await c._flow_refresh(s.sid)
     assert calls[-1] == 27.0 and s.sid not in c._refresh_pending  # noqa: SLF001
+    # Startvagt (0.89.3): varme bestilt, men kompressoren er ikke startet efter 10 min. (vandet er for tæt på målet) – målet
+    # hæves 1 °C ad gangen, også over søgningens loft, til den starter. Inden for de 10 min. sker intet
+    hs.update(low_loft=27.0, comp_off_t=time.time() - 7200)
+    ha.states.async_set("climate.vp_flow", "heat", {"temperature": 27, "min_temp": 20, "max_temp": 45})
+    c._heat_since = lambda _st: time.time() - 300  # noqa: SLF001
+    n0 = len(calls)
+    await c._flow_apply(s, [{"flow": 30.0, "blocked": False}], False)
+    assert len(calls) == n0 and "start_wait" not in hs
+    c._heat_since = lambda _st: time.time() - 1300  # noqa: SLF001
+    await c._flow_apply(s, [{"flow": 30.0, "blocked": False}], False)
+    assert calls[-1] == 28.0 and hs["guard"] == {"mål": 28.0, "grund": "kompressoren er ikke startet"}
+    ha.states.async_set("climate.vp_flow", "heat", {"temperature": 28, "min_temp": 20, "max_temp": 45})
+    await c._flow_apply(s, [{"flow": 30.0, "blocked": False}], False)
+    assert calls[-1] == 28.0  # højst 1 °C pr. 5 min.
+    hs["start_wait"]["t"] -= 400
+    await c._flow_apply(s, [{"flow": 30.0, "blocked": False}], False)
+    assert calls[-1] == 29.0
+    # kompressoren starter: vagten slipper, og de almindelige værn gælder igen
+    ha.states.async_set("binary_sensor.komp", "on")
+    hs["comp_on_t"] = time.time()
+    await c._flow_apply(s, [{"flow": 30.0, "blocked": False}], False)
+    assert "start_wait" not in hs
 
 
 def test_next_replan() -> None:

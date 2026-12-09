@@ -127,6 +127,8 @@ from .const import (
     START_K_DECAY,
     START_K_MAX,
     START_PHASE_S,
+    START_WAIT_S,
+    START_WAIT_STEP_S,
     WATER_KJ_PER_L_K,
 )
 from .planner import FLOW_MAX as FLOW_MAX_C, PRIORITY_NAMES, PlanHour, SourceModel
@@ -427,6 +429,44 @@ class HydroControl:
             return None, None
         return max(vals)
 
+    @staticmethod
+    def _heat_since(st: Any) -> float:
+        """Hvornår varmepumpen sidst blev sat i varme (fremløbsmålets entitet skiftede tilstand)."""
+        return st.last_changed.timestamp()
+
+    def _start_wait(self, s: SourceState, hs: dict[str, Any], st: Any, dom: str, want: float, pre_start: bool) -> float:
+        """Startvagt (0.89.3): er der bestilt varme, og er kompressoren ikke startet efter ``START_WAIT_S``, hæves målet
+        1 °C ad gangen, til den starter – uanset søgningens mål og loftet over returen.
+
+        Varmepumpen starter først kompressoren, når vandet er et stykke under målet. Efter en lang pause kan retur +
+        startløftet ligge for tæt på vandets temperatur: så cirkulerer pumpen, og de billige timer går uden varme (målt
+        9/12-2026: tændt kl. 00:02 med mål 24 °C og vand på 21,6 °C – kompressoren startede kl. 02:02, da vandet var faldet
+        til 20,8 °C; i de 43 andre starter på 12 døgn startede den inden for 2 min., én gang efter 14). Varmt vand, afrimning
+        og tiden lige efter tæller ikke som ventetid. Når kompressoren kører, gælder opstartsløft og stopværn som før."""
+        now = time.time()
+        comp = self.hass.states.get(s.eid(CONF_COMPRESSOR) or "")
+        busy = any((x := self.hass.states.get(s.eid(k) or "")) is not None and x.state == "on" for k in (CONF_DHW, CONF_DEFROST))
+        heat = st.state == "heat" if dom == "climate" else bool((self.commands.get(s.sid) or {}).get("on"))
+        if pre_start or not heat or busy or comp is None or comp.state != "off":
+            hs.pop("start_wait", None)
+            return want
+        since = max(self._heat_since(st) if dom == "climate" else float((self.commands.get(s.sid) or {}).get("since_onoff") or now),
+                    *(_num(hs.get(k)) or 0.0 for k in ("comp_off_t", "dhw_off_t", "df_off_t")))
+        w = hs.get("start_wait") or {}
+        if now - since < START_WAIT_S:
+            hs.pop("start_wait", None)
+            return want
+        cur = self._target_now(s)
+        if not w:
+            w = {"fra": round(since), "mål": float(cur if cur is not None else want), "t": 0.0}
+        if now - float(w["t"]) >= START_WAIT_STEP_S:
+            w["mål"], w["t"] = min(self._flow_max(s), max(float(w["mål"]), float(cur if cur is not None else want)) + 1.0), now
+        hs["start_wait"] = w
+        if w["mål"] > want:
+            hs["guard"] = {"mål": w["mål"], "grund": "kompressoren er ikke startet"}
+            return float(w["mål"])
+        return want
+
     async def _flow_apply(self, s: SourceState, hours: list[dict[str, Any]], blocked: bool, pre_start: bool = False) -> None:
         """Skriv planens fremløbsmål til varmepumpen (P1: Varmemodel styrer kun fremløbet; tænd/sluk og termostater
         styres stadig andetsteds). Kun når varmepumpen står i varme-tilstand, aldrig i blokerede timer, kun ved en
@@ -520,6 +560,7 @@ class HydroControl:
             hs.pop("appr", None)
             hs.pop("low_part", None)
             hs.pop("plan_kw", None)
+        want = self._start_wait(s, hs, st, dom, want, pre_start)
         a = st.attributes
         lo, hi = _num(a.get("min_temp", a.get("min"))), _num(a.get("max_temp", a.get("max")))
         # Entitetens trin (fx hele grader – nogle varmepumper runder ellers et halvt fremløbsmål ned); uden trin: hele grader
