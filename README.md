@@ -208,6 +208,8 @@ Attributten `flow_search` viser `værn` (opstart/stopværn og målet), `startlø
 
 **0.85.0:** Supplerende udefølere. Har huset ældre udefølere med timestatistik fra før den valgte udeføler, kan de vælges under huset. Timer uden udeføleren får deres temperatur plus den middelforskel, der er målt i de fælles timer (mindst 168); den føler, der følger udeføleren bedst (mindst spredning), bruges først. Så kan rummene afprøve ældre vintre i valget af historik (0.83.0). Forskel, spredning og antal timer brugt står i kalibreringens attribut `følere`.
 
+**0.86.0:** De billige timer bruges helt, før et rum går koldt ind i de dyre. På økonomi må et rum gå under gulvet i de dyre timer (tallet for blokerede timer), og varmen købes i periodens billigste tredjedel. Var de timer fyldt til den rolige effekt, blev rummet under gulvet – også på vej ind i de dyre timer. Nu får de billige timer mere effekt, når det fjerner mindst 0,5 gradtimer under gulvet; planen siger det og viser gradtimerne og prisen for begge.
+
 **0.82.0:** Ny valgliste for en luft-luft-kilde: **»Varmest ved enheden«** – hvor varmt der højst må blive ved føleren ved enheden, i rummets egne grader. Stigens højeste setpunkt regnes ud af valget (minus den lærte dybde), så varmepumpen kan holde rummet ved enheden varmt nok til at forsyne de rum, den varmer for gennem ventilationen – uden at brugeren skal oversætte det til et setpunkt. Uden valg gælder »Højeste setpunkt« som før.
 
 **0.81.1:** De billige timer på økonomi er periodens billigste tredjedel af de frie timer – og aldrig en gul. (0.81.0 regnede alle grønne timer som billige; farven gives døgn for døgn, så en grøn aftentime kunne koste det dobbelte af nattens.)

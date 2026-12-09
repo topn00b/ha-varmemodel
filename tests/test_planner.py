@@ -1703,6 +1703,23 @@ def test_plan_runs_where_the_houses_cop_curve_is_best() -> None:
     assert make_plan(hours(), replace(M, cop_curve=()), [], 20.5).hours == p0.hours
 
 
+def test_cheap_hours_take_more_power_before_a_room_enters_the_dear_hours_cold() -> None:
+    """0.86.0 (brugeren 9/12-2026): et rum må gå under gulvet i de dyre timer – men først når de billige timer er brugt
+    helt. Er de fyldt til den rolige effekt, og rummet alligevel kommer under gulvet, får de billige timer mere effekt.
+    Uden lov til at gå under gulvet ændres intet (så købes varmen som før)."""
+    room = PlanRoom("Stue", t_now=20.0, t_min=20.0, heat_now=0.05, heat_delayed=0.05, cool_per_hk=0.08, margin=0.2)
+    hs = hours(9, price=lambda i: 2.0 if i < 3 else 2.6 + 0.01 * i, t_out=lambda i: 18.5)
+    p = make_plan(hs, SLAB, [room], 20.5, **{**SLAB_KW, "calm_kw": 2.6, "red_allowance": 1.0})
+    pw = p.power
+    assert pw["valg"] == "fuld" and pw["holder"] and pw["under_gulv"]["fuld"] < pw["under_gulv"]["rolig"] - 0.5
+    assert sum(x["heat_kw"] for x in p.hours[3:]) == 0 and max(x["heat_kw"] for x in p.hours[:3]) > 2.6
+    assert sum(x["heat_kw"] for x in p.hours) > pw["rolig"]["kwh"] and "før de dyre timer kommer" in p.reason
+    calm = make_plan(hs, replace(SLAB, p_max=2.6), [room], 20.5, **{**SLAB_KW, "red_allowance": 1.0})
+    assert min(p.rooms["Stue"]) > min(calm.rooms["Stue"]) + 0.1
+    same = make_plan(hs, SLAB, [room], 20.5, **{**SLAB_KW, "calm_kw": 2.6})
+    assert not same.power.get("holder") and "under_gulv" not in same.power
+
+
 def test_the_margin_is_only_bought_in_the_cheap_hours() -> None:
     """0.79.0 (brugeren 7/12-2026: »ja, byg det«): rummodellens usikkerhed er en forsikring. På økonomi købes den kun i
     periodens billigste tredjedel af de frie timer – selve gulvet holdes i enhver time. Balance og komfort er uændrede."""

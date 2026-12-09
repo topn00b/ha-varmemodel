@@ -3985,7 +3985,7 @@ async def test_control_follows_the_plan_in_hours_with_full_power(ha: HomeAssista
     assert a["løft"] == 7.0 and a["løft_nu"] == 7.0 and a["kw"] == 5.2 and a["fuld"] and a["v"] == 35.0
     assert calls[-1] == 35.0 and a["aktiv"] and hs["low"] == 32.0
     v = c.flow_search(s)
-    assert "Økonomi: planen har valgt 5,2 kW i timen, fordi det er billigere end rolig drift: højst 38 °C" in v["tekst"]
+    assert "Økonomi: planen har valgt 5,2 kW i timen (mere effekt i de billige timer): højst 38 °C" in v["tekst"]
     assert v["tekst"].startswith("Opvarmning (økonomi): retur + 7 °C ≈ 5,2 kW, op mod 38 °C.") and v["opvarmning"]["fuld_nu"]
     # returen følger med op: målet når planens fremløb og går ikke over
     ha.states.async_set("sensor.retur", "32.0")

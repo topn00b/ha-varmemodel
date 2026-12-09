@@ -277,6 +277,8 @@ WAIT_GAIN_KR, WAIT_GAIN_SHARE = 1.0, 0.10
 # skifter planen frem og tilbage om småpenge – men den kører heller ikke hårdere for ingenting)
 FULL_GAIN_KR, FULL_GAIN_SHARE = 1.0, 0.05
 FULL_KEEP = 0.5
+# Mere effekt i de billige timer vælges for rummenes skyld, når den fjerner mindst så mange gradtimer under gulvet (0.86.0)
+SHORT_GAIN = 0.5
 # Når søgningen efter en billigere fordeling sammenligner to planer, ses rummene så mange timer længere frem end planens
 # egne timer (0.73.0): gulvets forsinkede varme fra de sidste timer virker først efter planens slutning – uden det ser
 # varme sidst i planen gratis ud at flytte frem, og en plan, der tømmer sine sidste timer, ser billigere ud, end den er
@@ -1171,13 +1173,14 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
         j = min(i, n - 1)
         return limit(r, j) + pre[j]
 
-    def fill_rooms() -> None:
+    def fill_rooms(hard_only: bool = False) -> None:
+        """``hard_only``: kun selve gulvet (uden usikkerheden) – brugt, når de billige timer får mere effekt (0.86.0)."""
         for _ in range(1500):
             sim = simulate_rooms(rooms, hours, q, past_q, cr)
             worst: tuple[int, PlanRoom] | None = None
             for r in rooms:
                 for i, t in enumerate(sim[r.name]):
-                    if t < limit(r, i) + _mg(r, i) + pre[i] and (r.name, i) not in skip:
+                    if t < limit(r, i) + (0.0 if hard_only else _mg(r, i)) + pre[i] - (1e-9 if hard_only else 0.0) and (r.name, i) not in skip:
                         if worst is None or i < worst[0]:
                             worst = (i, r)
                         break
@@ -1415,8 +1418,31 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
 
             calm_kr = improve()
             q_calm, pcap_calm, lim_calm, calm_row = list(q), list(pcap), list(lim), row(calm_kr)
+            dips_calm = set(dips)
             p_top[0], pcap[:], lim[:] = full_kw, [full_kw] * n, [top] * n
+
+            def short() -> float:
+                """Gradtimer under selve gulvet (uden usikkerheden) i planens timer."""
+                sim = simulate_rooms(rooms, hours, q, past_q, cr)
+                return sum(max(0.0, hard_at(r, i) - t) for r in rooms for i, t in enumerate(sim[r.name]))
+
+            # (0.86.0, brugeren 9/12-2026: »i nat har der været billige timer … men temperaturen er koldere allerede på vej
+            # ind i de dyrere«) Rum, der venter under gulvet på de billige timer, fordi de billige timer er fyldt op til den
+            # rolige effekt, får her mere effekt i de billige timer. At gå under gulvet er kun for de dyre timer – de billige
+            # skal bruges helt, før et rum sendes koldt ind i de dyre.
+            short_calm = short_full = short() if dips else 0.0
+            if dips:
+                was = set(dips)
+                skip.difference_update({x for x in skip if x[0] in was})
+                dips.clear()
+                if gated:
+                    gate[:] = floors(simulate_rooms(rooms, hours, q, past_q, cr))
+                fill_rooms(hard_only=True)
+                short_full = short()
             full_kr = improve()
+            if dips:
+                short_full = short()
+            holds = short_calm - short_full >= SHORT_GAIN
 
             def calm_cap(i: int) -> float:
                 """Så meget må timen rumme i den rolige plan (kW), som kredsene står nu."""
@@ -1434,9 +1460,17 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
             need_kr = max(FULL_GAIN_KR, FULL_GAIN_SHARE * calm_kr) * (FULL_KEEP if full_prev else 1.0)
             power = {"kw": round(model.p_max, 2), "rolig": calm_row, "spar": round(spar, 1),
                      "fuld": {**row(full_kr), "timer_fuld": len(over), "kw": round(max(over.values(), default=0.0), 2)}}
-            if over and spar >= max(need_kr, 0.05):
+            if dips or holds:
+                power["under_gulv"] = {"rolig": round(short_calm, 1), "fuld": round(short_full, 1)}
+            if over and holds:
+                # mere effekt i de billige timer holder rummene tættere på gulvet: det er kravet, ikke en besparelse
+                power["valg"], power["holder"] = "fuld", True
+            elif over and spar >= max(need_kr, 0.05):
                 power["valg"] = "fuld"
             else:
+                if holds or short_full > short_calm + 1e-6:
+                    dips.clear()
+                    dips.update(dips_calm)
                 power["valg"] = "rolig"
                 power["grund"] = ("mere effekt i billigere timer gør ikke planen billigere" if not over or spar < 0.05
                                   else f"mere effekt i {len(over)} {'time' if len(over) == 1 else 'timer'} ville kun spare "
@@ -1601,7 +1635,11 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
                      "under gulvet")
     if power:
         k = power["fuld"]["timer_fuld"]
-        notes.append(f"økonomi: mere effekt i {k} {'time' if k == 1 else 'timer'} (op til {power['fuld']['kw']:.1f} kW) er "
+        notes.append(f"økonomi: mere effekt i {k} {'time' if k == 1 else 'timer'} (op til {power['fuld']['kw']:.1f} kW), så rummene "
+                     f"er varme, før de dyre timer kommer: {power['under_gulv']['fuld']:.1f} gradtimer under gulvet mod "
+                     f"{power['under_gulv']['rolig']:.1f} med rolig drift (højst {power['kw']:.1f} kW: {power['rolig']['kr']} kr mod "
+                     f"{power['fuld']['kr']} kr)" if power.get("holder")
+                     else f"økonomi: mere effekt i {k} {'time' if k == 1 else 'timer'} (op til {power['fuld']['kw']:.1f} kW) er "
                      f"{power['spar']:.1f} kr billigere end rolig drift (højst {power['kw']:.1f} kW i {power['rolig']['timer']} timer: "
                      f"{power['rolig']['kr']} kr)" if power["valg"] == "fuld"
                      else f"økonomi: rolig drift (højst {power['kw']:.1f} kW) er billigst: {power['grund']}")

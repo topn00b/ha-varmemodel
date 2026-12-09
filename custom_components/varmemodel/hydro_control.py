@@ -1529,7 +1529,7 @@ class HydroControl:
             text = (f"Kun {round(100 * float(lp.get('åben') or 0))} % af gulvet er åbent: {f(goal_full)} °C "
                     f"(søgningens {f(low)} °C gælder hele gulvet og lærer ikke imens). ") + text
         elif part_on:
-            text = (f"Økonomi: planen har valgt {_k_txt(lp.get('fuld') or 0)} kW i timen, fordi det er billigere end rolig drift: højst "
+            text = (f"Økonomi: planen har valgt {_k_txt(lp.get('fuld') or 0)} kW i timen (mere effekt i de billige timer): højst "
                     f"{f(goal_full)} °C (søgningens {f(low)} °C lærer ikke imens). ") + text
         if ap_on and text.startswith("Holder "):
             # opvarmningen holder det skrevne mål lavere: »Holder 35 °C« passer ikke, mens varmepumpen kører 30 (gennemgang 1/12-2026)
