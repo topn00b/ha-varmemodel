@@ -2146,8 +2146,10 @@ class AirControl:
         blocked_now = bool(cur and cur["blocked"]) or self.live_blocked()
         # Balance og komfort: et rum mere end »røde timer«-tallet under gulvet → varm i blokeringen, til rummene er oppe igen
         hold = self._red_hold(s, [(seen_now(r, show), r.t_min) for r in show if r.t_min > -50 and not r.held], blocked_now, now)
-        blocked_now = blocked_now and not hold
-        want = bool(cur and cur["heat_kw"] > 0 and not cur["blocked"])
+        # Nødtime (0.91.0): planens nødvarme i en blokeret time udføres – også på økonomi og over prisloftet
+        em_hold = bool(cur and cur.get("nød") and cur["heat_kw"] > 0 and self.emergency_now(now))
+        blocked_now = blocked_now and not hold and not em_hold
+        want = bool(cur and cur["heat_kw"] > 0 and (not cur["blocked"] or em_hold))
         # Pause i stedet for varmepumpens egne stop (se ``rest_at_top``): er der så varmt ved enheden, at den selv ville
         # stoppe på stigens højeste setpunkt, slukker styringen og starter først, når der er plads til en lang kørsel
         rest, rest_txt, rest_view = False, None, None

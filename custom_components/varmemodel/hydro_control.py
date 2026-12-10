@@ -279,7 +279,8 @@ class HydroControl:
         st = self.air.setdefault(f"redhold:{s.sid}", {})
         prio = self.air_setting(s, AIR_PRIORITY) if s.kind != SOURCE_HYDRONIC else self.priority()
         capped = int(now // 900 * 900) in self.over_cap_q
-        if not blocked or prio == "economy" or capped or not rooms:
+        # Nødtime (0.91.0): efter den længste tid uden varme gælder reglen også på økonomi og over prisloftet
+        if not blocked or not rooms or ((prio == "economy" or capped) and not self.emergency_now(now)):
             st.clear()
             return False
         allow = self.setting(CONF_RED_ALLOWANCE)
@@ -328,8 +329,13 @@ class HydroControl:
         balance og komfort og aldrig i et kvarter over prisloftet. Gulvet er langsomt, så planen begynder, før et rum når
         grænsen; den målte regel (``_red_hold``) er stadig med som reserve."""
         now = time.time() if now is None else now
-        return bool(cur and cur.get("hold") and (cur.get("heat_kw") or 0) > 0 and self.priority() != "economy"
-                    and int(now // 900 * 900) not in self.over_cap_q)
+        return bool(cur and cur.get("hold") and (cur.get("heat_kw") or 0) > 0
+                    and (self.emergency_now(now) or (self.priority() != "economy" and int(now // 900 * 900) not in self.over_cap_q)))
+
+    def emergency_now(self, now: float | None = None) -> bool:
+        """Timen nu er en nødtime (se ``common.emergency_hours``)."""
+        now = time.time() if now is None else now
+        return int(now // 3600 * 3600) in self.emergency_h
 
     def _blocked_now(self, cur: dict[str, Any] | None, now: float | None = None) -> bool:
         """Blokeret lige nu for en vandbåren kilde: timen er blokeret i planen, »Blokering lige nu« siger det, eller klokken

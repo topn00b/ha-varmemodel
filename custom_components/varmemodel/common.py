@@ -189,6 +189,20 @@ def after_red(ts: float, spans: list[tuple[int, int]]) -> float:
     return ts
 
 
+def emergency_hours(blocked: set[int], after_h: float) -> set[int]:
+    """Nødtimerne (0.91.0): de blokerede timer (timens start, unix-sekunder), der ligger efter ``after_h`` timer i en
+    sammenhængende blokering. De første ``after_h`` timer fravælger huset varmen på grund af prisen; derefter må der
+    varmes, lige nok til nødgulvet. 0 = aldrig (ingen nødvarme)."""
+    out: set[int] = set()
+    run, prev = 0, None
+    for ts in sorted(blocked):
+        run = run + 1 if prev is not None and ts - prev == 3600 else 1
+        prev = ts
+        if after_h > 0 and run > after_h:
+            out.add(ts)
+    return out
+
+
 def over_cap_quarters(qprices: dict[int, float], cap: float) -> set[int]:
     """Kvarterer (start i unix-sekunder), hvor prisen ligger over prisloftet – strengt over, som brugerens egen regel."""
     return {int(q) // 900 * 900 for q, p in qprices.items() if p is not None and p > cap}

@@ -170,6 +170,22 @@ class Messages:
                 "blokeret": [{"fra": _ts_local_iso(a), "til": _ts_local_iso(b)} for a, b in spans],
             })
 
+    def _emergency_msg(self, plans: dict[str, dict[str, Any]]) -> None:
+        """Nødvarme (0.91.0): én besked, når en plan lægger varme i nødtimer – det er usædvanligt. Ny besked først, når
+        nødvarmen har været væk af planerne igen."""
+        rows = [(self.sources[sid].name, x) for sid, pl in plans.items() if sid in self.sources
+                for x in pl.get("hours") or [] if x.get("nød") and (x.get("heat_kw") or 0) > 0]
+        if not rows:
+            self._drift_clear("nød")
+            return
+        first = min(x["ts"] for _n, x in rows)
+        names = " og ".join(dict.fromkeys(n for n, _x in rows))
+        kr = sum(float(x.get("cost") or 0.0) for _n, x in rows)
+        self._drift_msg("nød", "Varme: nødvarme i blokerede timer", _dk_txt(f"{names}: nødvarme fra {_clock(first)}."),
+                        _dk_txt(f"Blokeringen varer længere end den længste tid uden varme. {names} varmer i {len(rows)} af de "
+                                f"blokerede timer fra {_clock(first)} – kun nok til at holde rummene på gulvet minus det, de må "
+                                f"gå under i røde timer, og i de billigste af timerne. Ventet pris: ca. {kr:.1f} kr."))
+
     def _drift_msg(self, key: str, titel: str, kort: str, tekst: str) -> None:
         """Én driftsbesked pr. hændelse: samme nøgle sender først igen, når fejlen har været væk (``_drift_clear``)."""
         g = self.air.setdefault("varsel", {}).setdefault("drift", {})

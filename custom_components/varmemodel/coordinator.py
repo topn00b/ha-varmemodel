@@ -54,6 +54,7 @@ from .common import (
     day_health,
     flow_cap_note,
     learn_start_k,
+    emergency_hours,
     over_cap_quarters,
     partial_hour,
     quarter_block_counts,
@@ -117,6 +118,7 @@ from .const import (
     CONF_PRICE_ENTITY,
     CONF_PUMP_RUNNING,
     CONF_DEAR_ALLOWANCE,
+    CONF_NO_HEAT_MAX_H,
     CONF_RED_ALLOWANCE,
     CONF_ROOM_ALWAYS_OPEN,
     CONF_ROOM_EXTRA_SOURCES,
@@ -234,6 +236,7 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
         # Kvarterer over prisloftet (unix-sekunder) og hvor de kom fra: »entitet« (blokerede kvarterer) eller »elprisen«
         # (Varmemodel regner dem selv ud fra prisentitetens kvarterspriser og prisloftet) – til fanen
         self.over_cap_q: set[int] = set()
+        self.emergency_h: set[int] = set()  # nødtimerne (timens start): blokerede timer efter den længste tid uden varme
         # Rød, gul og grøn regnet af Varmemodel selv (0.47.0): zonen pr. time ('g'/'y'/'r') i dag og i morgen
         self.zone_codes: dict[int, str] = {}
         self.zones_used = False  # planen blokerer efter Varmemodels egne zoner (ingen tidsplan-entitet valgt)
@@ -1310,6 +1313,13 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
                         "minutter": round((now - float(lk[1])) / 60) if lk else None, "forudsagt": t_now,
                         "bruger": "vejrudsigten" if t_now is not None else "5 °C (ingen vejrudsigt)"}
         hours, safety = build_hours(h0, prices, fc, blocks, t_now, PLAN_HORIZON_H)
+        # Nødtimer (0.91.0): blokeringens længde tælles hen over »nu« – de forløbne timer fra lageret (og de røde kvarterer)
+        past_b = {int(t) for t, row in (self.ledger.get("h") or {}).items()
+                  if int(t) < h0 and any((x or {}).get("b") for x in (row.get("s") or {}).values())}
+        past_b |= {k for k, c in quarter_counts({q for q in self._red_q if q < h0}).items() if c >= 4}
+        self.emergency_h = emergency_hours(past_b | {h.ts for h in hours if h.blocked}, self.setting(CONF_NO_HEAT_MAX_H))
+        for h in hours:
+            h.emergency = h.blocked and h.ts in self.emergency_h
         for h in hours:  # timens farve (0.81.0): på økonomi købes varmen i de grønne timer
             h.zone = self.zone_codes.get(h.ts, "")
         try:
@@ -1719,6 +1729,7 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
                     _LOGGER.debug("%s: det sædvanlige kunne ikke regnes", src.name, exc_info=True)
         try:
             self._red_day_msg(plans, now)  # først: døgnets besked markerer sine rum, så der ikke følger en nødbesked
+            self._emergency_msg(plans)
             self._varsel_all(plans, now)
         except Exception:  # noqa: BLE001
             _LOGGER.debug("Besked forud kunne ikke laves", exc_info=True)

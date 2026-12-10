@@ -946,6 +946,7 @@ class PlanNowSensor(SourceEntity, SensorEntity):
                       **({"setpoint": x["setpoint"]} if x.get("setpoint") is not None else {}),
                       **({"preload": x["preload"]} if x.get("preload") else {}),
                       **({"est": True} if x.get("est") else {}), **({"hold": True} if x.get("hold") else {}),
+                      **({"nød": True} if x.get("nød") else {}),
                       **{k: x[k] for k in ("wind", "loss", "sun", "sun_kw", "ude_faktor") if x.get(k) is not None}} for x in hrs],
             # timer med anslået pris (samme time dagen før), til de rigtige priser kommer (0.47.0)
             "est_from": _ts_local(next((x["ts"] for x in hrs if x.get("est")), None)),

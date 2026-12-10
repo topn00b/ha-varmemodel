@@ -1779,3 +1779,48 @@ def test_economy_buys_the_heat_in_the_green_hours() -> None:
     for i, h in enumerate(late):
         h.zone = "g" if i < 5 else "y"
     assert cheap_hours(late, list(range(9))) == {2, 3, 4}
+
+
+def test_emergency_hours_come_after_the_longest_time_without_heat() -> None:
+    """0.91.0: de første timer af en blokering fravælger huset varmen; resten er nødtimer. Talt hen over forløbne timer."""
+    from custom_components.varmemodel.common import emergency_hours
+
+    t0 = 1_800_000_000 // 3600 * 3600
+    run = {t0 + k * 3600 for k in range(16)} | {t0 + 20 * 3600, t0 + 21 * 3600}
+    em = emergency_hours(run, 12)
+    assert em == {t0 + k * 3600 for k in range(12, 16)}  # time 13–16; den korte blokering bagefter er ikke med
+    assert emergency_hours(run, 0) == set() and emergency_hours(run, 16) == set()
+
+
+def test_floor_plan_emergency_heat_only_to_the_emergency_floor_in_the_cheapest_hours() -> None:
+    """0.91.0 (brugeren 10/12-2026): på økonomi varmes der ikke i blokerede timer – heller ikke i en lang blokering. Efter
+    den længste tid uden varme må der varmes i nødtimerne: kun nok til nødgulvet (gulv − »røde timer«), billigste først."""
+    price = lambda i: 9.0 if i < 13 else (6.0 if i == 13 else 8.0)  # noqa: E731 – den første nødtime er den billigste
+    hs = hours(18, t_out=lambda i: -8.0, blocked=lambda i: 1 <= i <= 16, price=price)
+    room = PlanRoom("Stue", t_now=20.1, t_min=20.0, heat_now=0.05, heat_delayed=0.05, cool_per_hk=0.004, margin=0.1)
+    eco = make_plan(hs, M, [room], 20.5, red_allowance=1.0)
+    assert all(h["heat_kw"] == 0 for h in eco.hours if h["blocked"]) and min(eco.rooms["Stue"]) < 19.0 - 0.05
+    em = [replace(h, emergency=h.blocked and i >= 13) for i, h in enumerate(hs)]
+    nod = make_plan(em, M, [room], 20.5, red_allowance=1.0)
+    held = [h for h in nod.hours if h.get("nød")]
+    assert held and all(h["blocked"] and h["heat_kw"] > 0 for h in held)
+    assert all(h["heat_kw"] == 0 for i, h in enumerate(nod.hours) if h["blocked"] and i < 13)  # de første 12 timer: ingen varme
+    assert held[0]["ts"] == hs[13].ts  # den billigste nødtime bruges først
+    tail = nod.rooms["Stue"][13:17]
+    assert min(tail) >= 19.0 - 0.05 - 1e-6 and min(tail) < 19.6  # ved nødgulvet, ikke ved gulvet
+    assert "nødvarme" in nod.reason
+    # økonomiens større tal flytter ikke nødgulvet: det er gulvet minus »røde timer«
+    deep = make_plan(em, M, [room], 20.5, red_allowance=1.0, economy=2.0)
+    assert min(deep.rooms["Stue"][14:17]) >= 19.0 - 0.05 - 1e-6  # den første nødtime nås ikke (gulvet er langsomt)
+
+
+def test_air_plan_emergency_heat_on_economy() -> None:
+    """0.91.0: luft-luft-planen har samme nødtimer – uden ``hold_hours`` (økonomi) og kun til nødgulvet."""
+    hs = hours(16, t_out=lambda i: -5.0, blocked=lambda i: i >= 1)
+    room = PlanRoom(name="Værelse", t_now=19.6, t_min=19.5, heat_now=1.0, heat_delayed=0.0, cool_per_hk=0.008, margin=0.1)
+    em = [replace(h, emergency=h.blocked and i >= 13) for i, h in enumerate(hs)]
+    nod = make_air_plan(em, [room], e_min=0.3, e_max=1.0, red_allowance=1.0)
+    held = [h for h in nod.hours if h.get("nød")]
+    assert held and all(i >= 13 for i, h in enumerate(nod.hours) if h["heat_kw"] > 0 and h["blocked"])
+    assert min(nod.rooms["Værelse"][14:]) >= 18.5 - 0.05 - 1e-6 and min(nod.rooms["Værelse"][14:]) < 19.0
+    assert "nødvarme" in nod.reason

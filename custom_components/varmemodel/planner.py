@@ -54,6 +54,10 @@ class PlanHour:
     # Anslået time (0.47.0): prisen er endnu ikke kendt (morgendagens kommer først ved middagstid) og er sat til samme time
     # dagen før – så planen ser hen over midnat, også om formiddagen
     est: bool = False
+    # Nødtime (0.91.0): en blokeret time, der ligger efter »Længst uden varme i blokerede timer« i en sammenhængende
+    # blokering – også over prisloftet og på økonomi. Her må planen varme, men kun for at holde nødgulvet: rummets gulv
+    # minus »må gå under gulvet i røde timer«, uden margen. Varmen lægges i de billigste nødtimer før behovet.
+    emergency: bool = False
 
 
 @dataclass
@@ -376,6 +380,39 @@ def allowance(economy: float, red_allowance: float, blocked: bool) -> float:
     steder). Mens der må varmes, er grænsen gulvet (0.49.2 – brugeren 30/11-2026: »Imens der må varmes skal gulvet rammes i
     alle rum«; økonomiens tal er en afvejning, så planen ikke forvarmer for meget før en lang rød periode)."""
     return max(economy, red_allowance) if blocked else 0.0
+
+
+def emergency_floor(t_min: float, red_allowance: float) -> float:
+    """Nødgulvet (brugeren 10/12-2026): rummets gulv minus »må gå under gulvet i røde timer« – uden økonomiens større tal,
+    uden usikkerhed og uden det, rummet ellers må svinge over gulvet. Nødvarmen sigter præcis herpå."""
+    return t_min - max(0.0, red_allowance)
+
+
+def hold_pick(hours: list[PlanHour], bad: int, cands: list[int]) -> int | None:
+    """Timen, varmen lægges i, når et rum ventes under grænsen i den blokerede time ``bad``: blandt ``cands`` (tilladte
+    timer, der ikke er fulde) i samme sammenhængende blokering. I en nødtime den billigste (ved samme pris den nærmeste):
+    alle nødtimer er dyre, så prisen bestemmer. Ellers den nærmeste før – som hidtil på balance og komfort."""
+    first = bad
+    while first > 0 and hours[first - 1].blocked:
+        first -= 1
+    run = [k for k in cands if first <= k <= bad]
+    if not run:
+        return None
+    if hours[bad].emergency:
+        return min(run, key=lambda k: (hours[k].price, bad - k))
+    return max(run)
+
+
+def hold_note(hours: list[PlanHour], held: set[int], allow: float, red_allowance: float) -> str:
+    """Planens tekst om varme i blokerede timer – nødvarme (efter den længste tid uden varme) nævnes for sig."""
+    em = sum(1 for i in held if hours[i].emergency)
+    out = []
+    if len(held) > em:
+        out.append(f"varmer i {len(held) - em} blokerede timer, så rummene højst går {allow:.1f} °C under gulvet")
+    if em:
+        out.append(f"nødvarme i {em} blokerede timer efter den længste tid uden varme: kun nok til at holde rummene "
+                   f"{max(0.0, red_allowance):.1f} °C under gulvet, i de billigste af timerne")
+    return " – ".join(out)
 
 
 def blocks_of(hours: list[PlanHour]) -> list[tuple[int, int]]:
@@ -1514,28 +1551,43 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
     #     rum under grænsen (gulvet minus »røde timer«) i en blokeret time, hvor der må varmes, lægges varmepumpens laveste
     #     effekt i timen selv – eller i den nærmeste tilladte blokerede time før den, så gulvet når at give varmen. Det kommer
     #     efter forvarmningen: varme før en blokering er billigere end varme i den.
+    #     Nødtimer (0.91.0, ``PlanHour.emergency``): efter den længste tid uden varme må der varmes i resten af blokeringen –
+    #     også over prisloftet og på økonomi – men kun til nødgulvet, og i de billigste nødtimer før behovet.
     held: set[int] = set()
-    if hold_hours and rooms:
+
+    def may_hold(j: int) -> bool:
+        return hours[j].blocked and (hours[j].emergency or bool(hold_hours and hours[j].ts in hold_hours))
+
+    def hold_lim(r: PlanRoom, i: int) -> float:
+        return emergency_floor(r.t_min, red_allowance) + (boost if i < boost_hours else 0.0) if hours[i].emergency else limit(r, i)
+
+    if rooms and any(may_hold(i) for i in range(n)):
         sim = simulate_rooms(rooms, hours, q, past_q, cr)
+        dead: set[tuple[int, int]] = set()
+        lost: set[int] = set()
         for _ in range(12 * n):
             bad = min((i for r in rooms for i, t in enumerate(sim[r.name])
-                       if hours[i].blocked and hours[i].ts in hold_hours and t < limit(r, i)), default=None)
+                       if may_hold(i) and i not in lost and t < hold_lim(r, i)), default=None)
             if bad is None:
                 break
-            j = bad
-            while j >= 0 and hours[j].blocked and (hours[j].ts not in hold_hours or q[j] >= model.p_max - 1e-9):
-                j -= 1
-            if j < 0 or not hours[j].blocked:
-                break
+            j = hold_pick(hours, bad, [k for k in range(bad + 1) if may_hold(k) and q[k] < model.p_max - 1e-9 and (bad, k) not in dead])
+            if j is None:
+                if not hours[bad].emergency:
+                    break
+                lost.add(bad)  # nødtimen kan ikke nås (for sent eller fuldt): de senere timer skal stadig holdes
+                continue
             old, old_fr, old_av = q[j], fr[j], av[j]
             if old <= 0:
                 fr[j] = 1.0
                 av[j] = 1.0 - min(0.9, max(0.0, busy[j])) if busy and j < len(busy) else 1.0
             q[j] = min(model.p_max, old + (max(STEP, model.p_min) if old <= 0 else 2 * STEP))
             sim2 = simulate_rooms(rooms, hours, q, past_q, cr)
-            if min(sim2[r.name][bad] - sim[r.name][bad] for r in rooms if sim[r.name][bad] < limit(r, bad)) < 0.005:
+            if min(sim2[r.name][bad] - sim[r.name][bad] for r in rooms if sim[r.name][bad] < hold_lim(r, bad)) < 0.005:
                 q[j], fr[j], av[j] = old, old_fr, old_av  # varmen når ikke rummet: intet at hente i rød
-                break
+                if not hours[bad].emergency:
+                    break
+                dead.add((bad, j))  # nødtime: prøv den næstbilligste
+                continue
             sim = sim2
             held.add(j)
 
@@ -1585,7 +1637,8 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
                            "preload": round(pq[i], 2), **({"free": round(fr[i], 2)} if 0 < fr[i] < 1 else {}),
                            **({"dhw": round(1 - av[i] / fr[i], 2)} if fr[i] > 0 and av[i] < fr[i] - 1e-9 else {}),
                            **({"frost": round(fg[i], 3)} if abs(fg[i] - 1) >= 0.005 else {}),
-                           **({"hold": True} if i in held else {}), **({"fuld": round(pw, 2)} if i in over and p > 0 else {}),
+                           **({"hold": True} if i in held else {}), **({"nød": True} if i in held and h.emergency else {}),
+                           **({"fuld": round(pw, 2)} if i in over and p > 0 else {}),
                            # effekten, mens der varmes (0.73.0): den, styringen holder varmepumpen på i timen
                            **({"effekt": round(max(pw, model.p_min), 2)} if p > 0 else {}),
                            **({"åben": round(fp[i], 2)} if p > 0 and part < 1.0 else {}),
@@ -1637,8 +1690,7 @@ def _plan_once(hours: list[PlanHour], model: SourceModel, rooms: list[PlanRoom],
         # (0.79.0) sig det, når et rum står tættere på gulvet end usikkerheden, fordi der ikke var en billig time i tide
         notes.append(f"{' og '.join(sorted(unins - dips))} holdes på gulvet uden sikkerhedsmargen: den købes kun i de billigste timer")
     if held:
-        notes.append(f"varmer i {len(held)} blokerede timer, så rummene højst går {allowance(economy, red_allowance, True):.1f} °C "
-                     "under gulvet")
+        notes.append(hold_note(hours, held, allowance(economy, red_allowance, True), red_allowance))
     if power:
         k = power["fuld"]["timer_fuld"]
         notes.append(f"økonomi: mere effekt i {k} {'time' if k == 1 else 'timer'} (op til {power['fuld']['kw']:.1f} kW), så rummene "
@@ -2103,25 +2155,39 @@ def _air_plan_once(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 
 
     # Hold i blokerede timer (balance og komfort): falder et rum under grænsen i en blokeret time, lægges det nødvendige i
     # timen selv – ellers i den nærmeste tilladte blokerede time før den
+    # Nødtimer (0.91.0, ``PlanHour.emergency``): som i den vandbårne plan – kun til nødgulvet, billigste nødtimer først.
     held: set[int] = set()
-    if hold_hours:
+
+    def may_hold(j: int) -> bool:
+        return hours[j].blocked and (hours[j].emergency or bool(hold_hours and hours[j].ts in hold_hours))
+
+    def hold_lim(r: PlanRoom, i: int) -> float:
+        return emergency_floor(r.t_min, red_allowance) if hours[i].emergency else floor_at(r, i)
+
+    if any(may_hold(i) for i in range(n)):
+        dead: set[tuple[int, int]] = set()
+        lost: set[int] = set()
         for _ in range(4 * n):
             view = seen(sim)
             bad = min((i for r in planned for i, t in enumerate(view[r.name])
-                       if hours[i].blocked and hours[i].ts in hold_hours and t < floor_at(r, i) - 0.05), default=None)
+                       if may_hold(i) and i not in lost and t < hold_lim(r, i) - 0.05), default=None)
             if bad is None:
                 break
-            j = bad
-            while j >= 0 and hours[j].blocked and (hours[j].ts not in hold_hours or q[j] >= e_max - 1e-9):
-                j -= 1
-            if j < 0 or not hours[j].blocked:
-                break
+            j = hold_pick(hours, bad, [k for k in range(bad + 1) if may_hold(k) and q[k] < e_max - 1e-9 and (bad, k) not in dead])
+            if j is None:
+                if not hours[bad].emergency:
+                    break
+                lost.add(bad)
+                continue
             a = e_min if q[j] == 0 else min(AIR_STEP, e_max - q[j])
             q[j] += a
             sim2 = sim_q()
             if capped and new_over_cap(sim2, sim):
                 q[j] -= a
-                break
+                if not hours[bad].emergency:
+                    break
+                dead.add((bad, j))
+                continue
             sim = sim2
             held.add(j)
     plan.rooms = sim  # rummenes egne forudsigelser, som de er
@@ -2184,7 +2250,8 @@ def _air_plan_once(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 
         plan.hours.append({"ts": h.ts, "heat_kw": e, "el_kw": e, "flow": None, "setpoint": setpoint,
                            "price": round(h.price, 3), "t_out": round(h.t_out, 1), "blocked": h.blocked, "cop": None, **({"est": True} if h.est else {}),
                            **({"dyr": True} if dear(i) else {}),
-                           "cost": round(e * h.price, 2), "preload": round(pq[i], 2), "hold": i in held, **_wind_out(h),
+                           "cost": round(e * h.price, 2), "preload": round(pq[i], 2), "hold": i in held,
+                           **({"nød": True} if i in held and h.emergency else {}), **_wind_out(h),
                            **({"ude_faktor": round(fo[i], 2)} if og else {})})
         plan.el_kwh += e
         plan.cost_kr += e * h.price
@@ -2195,7 +2262,7 @@ def _air_plan_once(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 
     if pre_txt:
         notes.insert(0, pre_txt)
     if held:
-        notes.append(f"varmer i {len(held)} blokerede timer, så rummene højst går {red_allowance:.1f} °C under gulvet")
+        notes.append(hold_note(hours, held, red_allowance, red_allowance))
     plan.reason = (f"{on} timer, {plan.el_kwh} kWh el for ca. {plan.cost_kr} kr" + "".join(" – " + x for x in notes)
                    + (" – " + "; ".join(plan.warnings) if plan.warnings else ""))
     return plan
@@ -2207,14 +2274,16 @@ def _hours_dump(hours: list[PlanHour]) -> list[dict[str, Any]]:
              **({"free": h.free, "free_end": h.free_end} if h.free < 1 else {}),
              **({"loss": h.loss} if h.loss != 1 else {}), **({"wind": h.wind} if h.wind is not None else {}),
              **({"sun": h.sun} if h.sun is not None else {}), **({"sun_kw": h.sun_kw} if h.sun_kw else {}),
-             **({"zone": h.zone} if h.zone else {}), **({"est": True} if h.est else {})} for h in hours]
+             **({"zone": h.zone} if h.zone else {}), **({"est": True} if h.est else {}),
+             **({"emergency": True} if h.emergency else {})} for h in hours]
 
 
 def _hours_load(rows: list[dict[str, Any]]) -> list[PlanHour]:
     return [PlanHour(ts=int(x["h"]) * 3600, price=x["price"], t_out=x["t_out"], blocked=bool(x["blocked"]),
                      free=float(x.get("free", 1.0)), free_end=bool(x.get("free_end", False)),
                      loss=float(x.get("loss", 1.0)), wind=x.get("wind"), sun=x.get("sun"),
-                     sun_kw=float(x.get("sun_kw", 0.0)), zone=str(x.get("zone", ""))) for x in rows]
+                     sun_kw=float(x.get("sun_kw", 0.0)), zone=str(x.get("zone", "")),
+                     emergency=bool(x.get("emergency", False))) for x in rows]
 
 
 def _rooms_dump(rooms: list[PlanRoom]) -> list[dict[str, Any]]:

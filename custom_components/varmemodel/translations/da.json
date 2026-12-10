@@ -457,6 +457,9 @@
       "dear_allowance": {
         "name": "Økonomi: må gå under gulvet i dyre timer med"
       },
+      "no_heat_max_h": {
+        "name": "Længst uden varme i blokerede timer"
+      },
       "dhw_min": {
         "name": "Varmt vand: mindst"
       },
