@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.92.1';
+  const VERSION = '0.93.0';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -1916,6 +1916,11 @@
       for (const u of f.units || []) { if (!u.entity) continue; const hit = (f.rooms || []).find((rr) => inside(rr, u.x, u.y)); if (hit) unitRoom[hit.room || hit.name] = u; }
       const ds = named.map((rr) => room(h, vm, vm.rooms.find((x) => x.name === rr.name)));
       const hist = this.hist(h, ds.map((d) => d.tE).filter(Boolean));
+      // (0.93.0) som rummene på LV-tegningen: ◆ ved det rum i planen, der er tættest på sit gulv
+      const gvOf = (d) => (d.a.min_entitet ? sv(h, d.a.min_entitet) : num(d.a.gulv));
+      let bind = null, bindM = Infinity;
+      const inPlan = (d) => (o.heatFor ? o.heatFor.includes(d.r.name) : d.a.i_plan !== false);
+      for (const d of ds) { const g0 = gvOf(d); if (inPlan(d) && g0 !== null && d.t !== null && d.t - g0 < bindM) { bindM = d.t - g0; bind = d.r.name; } }
       const UT = { heat: 'on', idle: 'pause', defrost: 'afrimer', off: 'off' };
       const tiles = named.map((rr, i) => {
         const d = ds[i], a = d.a, b = bx[i];
@@ -1940,17 +1945,28 @@
             + (ms.length > 1 ? `<path d="${line(ms)}" class="spm" style="stroke:${col}"/>` : '')
             + (fs.length > 1 ? `<path d="${line(fs)}" class="spc" style="stroke:${col}"/>` : '') + '</svg>';
         }
-        const gE = a.min_entitet || d.r.model; const gv = a.min_entitet ? sv(h, a.min_entitet) : lo;
-        const f3 = d.fc && d.fc.length > 2 ? d.fc[2] : null; const tr = f3 !== null && d.t !== null ? (f3 - d.t > 0.15 ? '↗' : f3 - d.t < -0.15 ? '↘' : '→') : '';
+        const gE = a.min_entitet || d.r.model; const gv = gvOf(d);
+        const f3 = d.f3, f6 = d.f6;
+        // målt tendens de sidste 2 timer (°C pr. time), som pilen ved rummene på LV-tegningen
+        const m2 = ms.filter((x) => x[0] >= now - 2 * 3600e3);
+        const tend = m2.length > 1 && m2[m2.length - 1][0] - m2[0][0] >= 3600e3 ? (m2[m2.length - 1][1] - m2[0][1]) / ((m2[m2.length - 1][0] - m2[0][0]) / 3600e3) : null;
+        const tr = tend === null ? '' : `${tend >= 0.05 ? '↗' : tend <= -0.05 ? '↘' : '→'} ${tend >= 0 ? '+' : ''}${fmt(tend, 2)}/t`;
+        const scol = d.cls === 'blue' ? BL : d.cls === 'orange' ? ORT : '';
+        const chk = d.chk ? `ventet ${fmt(d.chk.ventet)} · ${statusTxt(d)}` : statusTxt(d);
+        const flag = d.chk && d.chk.flag ? '<span class="flag" title="Afviger mere end dobbelt så meget som normalt">!</span>' : '';
+        const dia = bind === d.r.name ? `<span title="Tættest på gulvet – det rum, der bestemmer" style="color:${OR}">◆</span>` : '';
+        // gulvet vises altid, når rummet har et; et rum, der ikke er valgt i »Varmer for«, står med gråt
+        const gTxt = gv === null ? '<span></span>' : `<span class="gl2${inPlan(d) ? '' : ' mut'}" data-e="${esc(gE)}"${inPlan(d) ? '' : ` title="${o.heatFor ? 'Rummet er ikke valgt i »Varmer for« – gulvet gælder, når det vælges' : 'Rummet styrer ikke varmen – gulvet vises kun'}"`}>gulv ${fmt(gv)} ✎</span>`;
         const u = unitRoom[rr.name]; const live = u && o.unitEntity === u.entity ? o.unit : null;
         const chip = u ? `<span class="uchip ${live || ''}" data-e="${esc(u.entity)}"><span class="fan${live === 'heat' ? ' spin' : ''}">✻</span>${esc(o.unitName || u.name || '')} · ${UT[live] || '–'}</span>` : '';
         const ci = X.indexOf(b[0]) + 1, ce = X.indexOf(b[2]) + 1, ri = Y.indexOf(b[1]) + 1, re = Y.indexOf(b[3]) + 1;
         return `<div class="bt" style="grid-column:${ci}/${ce};grid-row:${ri}/${re};--c:${col}">`
-          + `<div class="bh"><span class="bn" data-e="${esc(d.tE || d.r.model)}">${esc(rr.label || rr.name)}</span>${chip}</div>`
+          + `<div class="bh"><span class="bn" data-e="${esc(d.r.model)}">${esc(rr.label || rr.name)}${flag}${dia ? ' ' + dia : ''}</span>${chip}</div>`
           + `<div class="bv" data-e="${esc(d.tE || d.r.model)}">${t === null ? '–' : `${k === 0 && d.est ? '≈' : ''}${fmt(t)}°`}${k ? `<span class="mut sm"> om ${k} t</span>` : ''}</div>`
+          + `<div class="sm"${scol ? ` style="color:${scol}"` : ''}>${esc(chk)}${tr ? ` <span class="mut">· ${tr}</span>` : ''}</div>`
           + spark
-          + `<div class="bf">${a.i_plan !== false && gv !== null ? `<span class="gl2" data-e="${esc(gE)}">gulv ${fmt(gv)} ✎</span>` : '<span></span>'}`
-          + `${f3 !== null ? `<span>${tr} ${fmt(f3)}° om 3 t</span>` : ''}</div></div>`;
+          + `<div class="bf">${gTxt}`
+          + `${f3 !== null ? `<span data-e="${esc(d.r.model)}">om 3 t ${fmt(f3)}°${f6 !== null ? ` · 6 t ${fmt(f6)}°` : ''}</span>` : ''}</div></div>`;
       }).join('');
       return `<div class="bento" style="grid-template-columns:${cols}">${tiles}</div>`;
     }
@@ -2149,8 +2165,8 @@
       }
       L += settingsPanel(h, s);
       const R = `<div class="sm" style="margin-bottom:6px">${(c.hours || [0, 3, 6, 12]).map((x) => `<span class="pill${x === k ? ' on' : ''}" data-k="${x}">${x === 0 ? 'nu' : `om ${x} t`}</span>`).join(' ')}</div>`
-        + this.bento(h, vm, c.floor, k, { unit, unitEntity: sc.climate, unitName: s.name })
-        + `<div class="sm mut bleg" style="margin-top:8px"><span class="grad"></span><span>under gulvet</span><span>godt</span><span>loftet</span> · kurve: 12 t målt, stiplet = forudsigelse · ✎ ret gulvet</div>`;
+        + this.bento(h, vm, c.floor, k, { unit, unitEntity: sc.climate, unitName: s.name, heatFor: (() => { const r0 = st(h, s.e('air_rooms')); return r0 ? (r0.state === 'none' ? [] : String(r0.state).split(' + ')) : null; })() })
+        + `<div class="sm mut bleg" style="margin-top:8px"><span class="grad"></span><span>under gulvet</span><span>godt</span><span>loftet</span> · kurve: 12 t målt, stiplet = forudsigelse · ✎ ret gulvet · ventet = forudsagt for 6 t siden (<span class="orange">over</span>/<span class="blue">under</span>) · <span class="flag">!</span> afviger mere end normalt · <span style="color:${OR}">◆</span> tættest på gulvet · tryk på rummets navn for detaljer</div>`;
       // Venstre: varmepumpen, ventilationen og indstillingerne. Højre: etagen og under den kWh og stigen side om side
       return `<div class="pv"><div class="pvl">${L}</div><div class="pvr">${R}<div class="pv2">${K}${S}</div></div></div>`;
     }
