@@ -228,6 +228,8 @@ Attributten `flow_search` viser `værn` (opstart/stopværn og målet), `startlø
 
 **0.90.0:** Måletavle (på fanen Hus og i den nye entitet »Måletavle«): hvert døgn regnes fem tal – kroner og fanget pris-timing pr. varmekilde, timer og gradtimer under gulvet pr. rum (frie og blokerede timer hver for sig), bestilt mod leveret pr. varmekilde, rummodellens fejl 6 timer frem og starter og skrivninger. Tallene kommer fra et nyt lager, der time for time gemmer det, planen lovede ved timens start, det målte og rummenes afstand til gulvet (timerne i 14 døgn, døgnets tal i et år). Lageret og måletavlen er rene regnestykker uden kendskab til Home Assistant og ændrer ingen styring; de er første skridt i en opdeling af integrationen i dele med hver sin opgave.
 
+**0.90.1:** Måletavlens »fanget« kan ikke længere vise over 100 %: det billigst mulige er nu døgnets eget timeforbrug med den største time lagt i den billigste time (før: snittet af lige så mange billige timer, som varmekilden kørte i).
+
 **0.82.0:** Ny valgliste for en luft-luft-kilde: **»Varmest ved enheden«** – hvor varmt der højst må blive ved føleren ved enheden, i rummets egne grader. Stigens højeste setpunkt regnes ud af valget (minus den lærte dybde), så varmepumpen kan holde rummet ved enheden varmt nok til at forsyne de rum, den varmer for gennem ventilationen – uden at brugeren skal oversætte det til et setpunkt. Uden valg gælder »Højeste setpunkt« som før.
 
 **0.81.1:** De billige timer på økonomi er periodens billigste tredjedel af de frie timer – og aldrig en gul. (0.81.0 regnede alle grønne timer som billige; farven gives døgn for døgn, så en grøn aftentime kunne koste det dobbelte af nattens.)

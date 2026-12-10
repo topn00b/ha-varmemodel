@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.90.0';
+  const VERSION = '0.90.1';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -1171,7 +1171,7 @@
     let o = `<div class="h2">Måletavle${y ? ` · i går ${dm(y.dato)}` : ''}</div>`;
     o += y ? tabs(y) : '<div class="sm mut">Måletavlen samler data. Det første hele døgn vises i morgen.</div>';
     if (u) o += `<details id="mtUge"><summary class="sm">Seneste døgn samlet</summary><div class="sm mut" style="margin:4px 0">${u['døgn']} døgn, ${dm(u.fra)}–${dm(u.til)}</div>${tabs(u)}</details>`;
-    o += how('mtHow', 'Sådan er måletavlen regnet', 'Kr er målt el gange timens pris. »Fanget« er den del af afstanden fra døgnets gennemsnitspris til døgnets billigste timer (lige så mange, som varmekilden kørte i), der er hentet: 100 % er kun de billigste timer, 0 % er som jævnt over døgnet. '
+    o += how('mtHow', 'Sådan er måletavlen regnet', 'Kr er målt el gange timens pris. »Fanget« er den del af afstanden fra døgnets gennemsnitspris til det billigst mulige, der er hentet. Det billigst mulige er døgnets eget timeforbrug med den største time lagt i den billigste time og så fremdeles: 100 % er, at timerne ikke kunne ligge bedre, 0 % er som jævnt over døgnet. '
       + '»Bestilt« er det, planen lovede ved hver times start, »leveret« det målte i de samme timer (varme til rummene uden varmt vand, eller el for luft-luft). '
       + '»Under gulvet« er timer og gradtimer under rummets gulv, delt på timer, hvor der måtte varmes, og blokerede (røde) timer. '
       + '»Forudsigelse 6 t« er rummodellens gennemsnitlige fejl 6 timer frem med den varme, der faktisk kom. Måletavlen måler kun – den styrer intet.');

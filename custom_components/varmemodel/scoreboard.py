@@ -3,8 +3,9 @@
 1. Kroner og fanget pris-timing pr. varmekilde · 2. gradtimer under gulvet pr. rum (frie og blokerede timer hver for sig) ·
 3. bestilt mod leveret pr. varmekilde · 4. forudsagt mod målt pr. rum (6 timer frem) · 5. starter og skrivninger.
 
-»Fanget« er den del af afstanden fra døgnets gennemsnitspris til de billigste timer (lige så mange, som kilden kørte i),
-der er hentet: 100 % = kilden kørte kun i døgnets billigste timer, 0 % = som jævnt over døgnet.
+»Fanget« er den del af afstanden fra døgnets gennemsnitspris til det billigst mulige, der er hentet. Det billigst mulige
+er døgnets eget timeforbrug lagt om, så den største time ligger i den billigste time, den næststørste i den næstbilligste
+og så videre: 100 % = bedre kunne de samme timer ikke ligge, 0 % = som jævnt over døgnet. Aldrig over 100 %.
 """
 
 from __future__ import annotations
@@ -13,22 +14,22 @@ from collections.abc import Callable
 from typing import Any
 
 MIN_HOURS = 20  # et døgn tæller, når så mange timer har pris og målt el
-ON_SHARE = 0.25  # en time »kørte«, når den brugte mindst så stor en del af døgnets største time
 MIN_EL = 0.2  # kWh el – under det giver pris pr. kWh ingen mening
 MIN_SPREAD = 0.01  # kr – døgnets snit minus de billigste timer; under det er der intet at fange
 
 
 def capture(rows: list[tuple[float, float]]) -> dict[str, float] | None:
-    """Døgnets el og pris-timing af (kWh el, kr pr. kWh el) pr. time. None for et ufuldstændigt døgn."""
+    """Døgnets el og pris-timing af (kWh el, kr pr. kWh el) pr. time: el, kr, og hvad samme el havde kostet til døgnets
+    gennemsnitspris og lagt billigst muligt. None for et ufuldstændigt døgn."""
     if len(rows) < MIN_HOURS:
         return None
     el = sum(e for e, _ in rows)
     kr = sum(e * p for e, p in rows)
     avg = sum(p for _, p in rows) / len(rows)
-    top = max(e for e, _ in rows)
-    n = sum(1 for e, _ in rows if e > ON_SHARE * top) if top > 0 else 0
-    best = sum(sorted(p for _, p in rows)[:n]) / n if n else avg
-    return {"el": el, "kr": kr, "el_snit": el * avg, "el_billigst": el * best}
+    # 0.90.1: det billigst mulige med samme timeforbrug – største time i billigste time (før: snittet af lige så mange
+    # billige timer, som kilden kørte i; det kunne slås, når de største timer lå i de allerbilligste, og gav over 100 %)
+    best = sum(e * p for e, p in zip(sorted((e for e, _ in rows), reverse=True), sorted(p for _, p in rows)))
+    return {"el": el, "kr": kr, "el_snit": el * avg, "el_billigst": best}
 
 
 def _money(c: dict[str, float]) -> dict[str, Any]:

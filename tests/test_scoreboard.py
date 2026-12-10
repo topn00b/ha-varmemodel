@@ -63,6 +63,12 @@ def test_capture_is_100_pct_in_the_cheapest_hours_and_half_when_half_are_cheap()
     _fill(even, cheap=range(0, 24))
     # kører kilden i alle døgnets timer, er der ingen billigere timer at fange – tallet er tomt, ikke 0
     assert scoreboard.show(scoreboard.day_raw(even, "2026-01-05", _day, SRC))["kilder"]["Gulvvarme"]["fanget_pct"] is None
+    # de største timer i de billigste timer kan ikke slås: aldrig over 100 %
+    big = ledger.new()
+    for i in range(24):
+        ledger.note_order(big, DAY0 + i * 3600, "a", 1.0, 1.0, 1.0 + i, False)
+        ledger.note_delivered(big, DAY0 + i * 3600, "a", 1.0, 3.0 if i == 0 else (1.0 if i < 4 else 0.0))
+    assert scoreboard.show(scoreboard.day_raw(big, "2026-01-05", _day, SRC))["kilder"]["Gulvvarme"]["fanget_pct"] == 100
     half = ledger.new()
     _fill(half, cheap=range(3, 9))  # tre billige og tre dyre timer: betalt 2,0 mod snit 2,5 og billigst 1,0 – en tredjedel hentet
     assert scoreboard.show(scoreboard.day_raw(half, "2026-01-05", _day, SRC))["kilder"]["Gulvvarme"]["fanget_pct"] == 33
