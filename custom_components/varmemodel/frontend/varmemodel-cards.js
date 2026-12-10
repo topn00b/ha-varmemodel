@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.91.1';
+  const VERSION = '0.92.0';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -1090,6 +1090,24 @@
       o += '<div class="h2">Før og efter tiltag</div>';
       if (!ma['kalender']) o += '<div class="mut">Vælg en kalender med tiltag under Varmemodels <i>Konfigurer</i>.</div>';
       else {
+        // (0.92.0) før/efter på måletavlens tal: kroner og el pr. graddag, timer under gulvet, leveret mod bestilt
+        const pr = (p, nd, u) => (p ? `${fmt(p['før'], nd)} → ${fmt(p.efter, nd)}${u || ''}` : '–');
+        const pc = (p) => (p && p.pct != null ? `<span class="${p.pct < 0 ? 'green' : p.pct > 0 ? 'red' : ''}">${sgn(p.pct, 0)} %</span>` : '');
+        const got = list.filter((m) => m.tavle && m.tavle.status !== 'for få døgn');
+        o += `<div class="wrap"><table><tr><th>Tiltag</th><th>Varmekilde</th><th>Dato</th><th class="n">Kr pr. graddag</th><th class="n">kWh el pr. graddag</th><th class="n">Leveret</th><th>Timer under gulvet pr. døgn</th><th>Data</th></tr>`;
+        for (const m of got) {
+          const t = m.tavle;
+          const rum = Object.entries(t.rum || {}).filter(([, r]) => r.under_t && (r.under_t['før'] > 0.05 || r.under_t.efter > 0.05))
+            .map(([n, r]) => `${esc(n)} ${pr(r.under_t, 1)}`).join(' · ') || 'ingen';
+          o += `<tr><td>${esc(m.navn)}</td><td>${esc(m.kilde || '')}</td><td>${esc(m.dato)}</td><td class="n">${pr(t.kr_gd, 2)} ${pc(t.kr_gd)}</td><td class="n">${pr(t.el_gd, 2)} ${pc(t.el_gd)}</td>`
+            + `<td class="n">${pr(t.leveret, 0, ' %')}</td><td>${rum}</td>`
+            + `<td class="mut sm">${t['døgn_før']} døgn før · ${t.døgn_efter} efter${t.status === 'foreløbig' ? ' · foreløbig' : ''}${t.samtidig ? ` · ${t.samtidig} andre tiltag inden for 3 døgn` : ''}</td></tr>`;
+        }
+        if (!list.length) o += '<tr><td colspan="8" class="mut">Ingen tiltag i kalenderen endnu.</td></tr>';
+        else if (!got.length) o += '<tr><td colspan="8" class="mut">Ingen tiltag har døgn nok på begge sider endnu.</td></tr>';
+        o += '</table></div>';
+        if (list.length > got.length) o += `<div class="mut sm">${list.length - got.length} tiltag venter på mindst 3 døgn på hver side.</div>`;
+        o += '<details id="tlOld"><summary>Varmetab før og efter (W/K)</summary>';
         o += `<div class="wrap"><table><tr><th>Tiltag</th><th>Varmekilde</th><th>Dato</th><th class="n">Før</th><th class="n">Efter</th><th class="n">Ændring</th><th>Data</th></tr>`;
         for (const m of list) {
           const u = m.enhed || 'W/K';
@@ -1097,8 +1115,8 @@
             + `<td class="n ${m['ændring_pct'] < 0 ? 'green' : m['ændring_pct'] > 0 ? 'red' : ''}">${m['ændring_pct'] == null ? '–' : sgn(m['ændring_pct']) + ' %'}</td>`
             + `<td class="mut sm">${m.dage_før} døgn før · ${m.dage_efter} efter${m.note ? ' · ' + esc(m.note) : ''}</td></tr>`;
         }
-        if (!list.length) o += '<tr><td colspan="7" class="mut">Ingen tiltag i kalenderen endnu.</td></tr>';
-        o += `</table></div><div class="leg"><button class="lnk" data-nav="/calendar">Tilføj et tiltag i kalenderen</button></div>` + how('tlCal', 'Sådan måles et tiltag', `Skriv varmekildens navn, et rums navn eller »1. sal« i titel eller beskrivelse, så måles tiltaget på den etage – ellers på den vandbårne. Varmetabet (vandbåren: W/K varme; luft-luft: W el/K) regnes for sig før og efter datoen (kræver ca. 16 døgn på hver side) ved næste nats kalibrering.`);
+                o += '</table></div></details>';
+        o += `<div class="leg"><button class="lnk" data-nav="/calendar">Tilføj et tiltag i kalenderen</button></div>` + how('tlCal', 'Sådan måles et tiltag', `Skriv varmekildens navn, et rums navn eller »1. sal« i titel eller beskrivelse, så måles tiltaget på den etage – ellers på den vandbårne. Tallene er måletavlens: kroner og kWh el pr. graddag for varmekilden, timer under gulvet pr. døgn for dens rum og leveret mod bestilt – op til 14 døgn før og 14 døgn efter datoen, selve dagen ikke med. Mindst 3 døgn på hver side, foreløbig under 7. Graddage retter for udetemperaturen, ikke for vind og sol. Døgn før måletavlen begyndte er regnet af statistikken: uden bestilling, og med rummenes nuværende gulve. Tiltag tæt på hinanden kan ikke skilles ad. Varmetabet (vandbåren: W/K varme; luft-luft: W el/K) står i fold-ud-afsnittet og kræver ca. 16 døgn på hver side.`);
       }
       o += vm.sources.filter((x) => x.kind === 'hydronic').map((s) => loopBox(h, s)).join('');
       o += vm.sources.filter((x) => x.kind !== 'hydronic').map((s) => callsBox(h, s)).join('');

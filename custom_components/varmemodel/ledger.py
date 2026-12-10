@@ -85,6 +85,13 @@ def note_room(led: dict[str, Any], now: float, name: str, t: float, floor: float
         r["ut"] = round(float(r["ut"]) + w, 4)
 
 
+def note_out(led: dict[str, Any], ts: int, t_out: float | None) -> None:
+    """Timens udetemperatur (til graddagene) – kun for timer, lageret allerede har."""
+    h = led["h"].get(str(int(ts)))
+    if h is not None and t_out is not None:
+        h["o"] = round(float(t_out), 2)
+
+
 def note_check(led: dict[str, Any], ts: int, name: str, dev: float | None, dev_plan: float | None) -> None:
     """Forudsagt mod målt for et rum, 6 timer frem (én gang i timen)."""
     r = ((led["h"].get(str(int(ts))) or {}).get("r") or {}).get(name)

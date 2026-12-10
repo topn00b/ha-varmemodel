@@ -15,6 +15,7 @@ from typing import Any
 
 MIN_HOURS = 20  # et døgn tæller, når så mange timer har pris og målt el
 MIN_EL = 0.2  # kWh el – under det giver pris pr. kWh ingen mening
+GD_BASE = 17.0  # graddage: så mange °C under denne udetemperatur, i snit over døgnet
 MIN_SPREAD = 0.01  # kr – døgnets snit minus de billigste timer; under det er der intet at fange
 
 
@@ -85,7 +86,10 @@ def day_raw(led: dict[str, Any], day: str, day_of: Callable[[int], str], sources
                                  "starter": (cnt.get(sid) or {}).get("st"), "skrivninger": (cnt.get(sid) or {}).get("w"), "døgn": 1}
     names = sorted({n for h in hrs for n in (h.get("r") or {})})
     rooms = {n: _room_day([h["r"][n] for h in hrs if n in (h.get("r") or {})]) for n in names}
-    return {"dato": day, "kilder": src, "rum": {n: r for n, r in rooms.items() if r["timer"] or r["n6"]}}
+    out = [float(h["o"]) for h in hrs if h.get("o") is not None]
+    return {"dato": day, "kilder": src, "rum": {n: r for n, r in rooms.items() if r["timer"] or r["n6"]},
+            # døgnets graddage (0.92.0) – til »pr. graddag« i før/efter for tiltag; ``gd_n``: timer med udetemperatur
+            "gd": round(sum(max(0.0, GD_BASE - t) for t in out) / 24, 3), "gd_n": len(out)}
 
 
 def add(a: dict[str, Any] | None, b: dict[str, Any]) -> dict[str, Any]:
@@ -98,7 +102,7 @@ def add(a: dict[str, Any] | None, b: dict[str, Any]) -> dict[str, Any]:
             a["kilder"][name] = dict(s)
             continue
         if s["c"] is not None:
-            t["c"] = {k: (t["c"] or {}).get(k, 0.0) + v for k, v in s["c"].items()}
+            t["c"] = {k: (t["c"] or {}).get(k, 0.0) + v for k, v in s["c"].items() if k != "priced"}
         for k in ("bestilt", "leveret", "timer", "døgn"):
             t[k] += s[k]
         for k in ("starter", "skrivninger"):
@@ -121,7 +125,9 @@ def show(raw: dict[str, Any]) -> dict[str, Any]:
     """Rå summer til visning: afrundede tal pr. kilde og pr. rum."""
     src = {}
     for name, s in raw["kilder"].items():
-        x: dict[str, Any] = {**(_money(s["c"]) if s["c"] is not None else {}), "enhed": "kWh varme" if s["heat"] else "kWh el",
+        # et døgn regnet af statistikken uden pris (``priced`` False): kun el
+        money = {} if s["c"] is None else (_money(s["c"]) if s["c"].get("priced", True) else {"el_kwh": round(s["c"]["el"], 2)})
+        x: dict[str, Any] = {**money, "enhed": "kWh varme" if s["heat"] else "kWh el",
                              "timer": s["timer"], "starter": s["starter"], "skrivninger": s["skrivninger"]}
         if s["timer"]:
             x.update(bestilt=round(s["bestilt"], 1), leveret=round(s["leveret"], 1),

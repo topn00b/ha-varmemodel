@@ -122,3 +122,38 @@ def test_board_sums_the_days_and_keeps_scores_after_the_hours_are_pruned():
 def test_tidy_repairs_a_missing_or_broken_store():
     assert ledger.tidy(None) == {"h": {}, "d": {}, "on": {}}
     assert ledger.tidy({"h": {"1": {}}, "d": 3}) == {"h": {"1": {}}, "d": {}, "on": {}}
+
+
+def test_before_after_on_scoreboard_numbers() -> None:
+    """0.92.0: et tiltag måles på måletavlens tal – el og kroner pr. graddag og timer under gulvet pr. døgn."""
+    from custom_components.varmemodel import beforeafter
+
+    def raw(el: float, under: float, gd: float = 10.0, priced: bool = True) -> dict:
+        c = {"el": el, "kr": el * 2.0, "el_snit": el * 2.5, "el_billigst": el * 1.5, **({} if priced else {"priced": False})}
+        return {"kilder": {"Gulvvarme": {"c": c, "bestilt": 40.0, "leveret": 36.0, "timer": 24}},
+                "rum": {"Bad": {"timer": 24, "t_fri": under, "t_rød": 0.0, "lo": 19.0}}, "gd": gd, "gd_n": 24}
+
+    days = {f"2026-01-{d:02d}": raw(12.0, 6.0) for d in range(1, 11)}
+    days.update({f"2026-01-{d:02d}": raw(9.0, 1.5) for d in range(12, 20)})
+    r = beforeafter.compare(days, "2026-01-11", "Gulvvarme", ["Bad", "Stue"])
+    assert r["status"] == "ok" and r["døgn_før"] == 10 and r["døgn_efter"] == 8
+    assert r["el_gd"] == {"før": 1.2, "efter": 0.9, "pct": -25} and r["kr_gd"]["pct"] == -25
+    assert r["rum"]["Bad"]["under_t"] == {"før": 6.0, "efter": 1.5, "pct": -75} and "Stue" not in r["rum"]
+    assert r["leveret"]["før"] == 90 and r["fanget"]["efter"] == 50
+    # for få døgn på den ene side: ingen tal; døgn uden pris tæller kun i el pr. graddag
+    assert beforeafter.compare(days, "2026-01-18", "Gulvvarme", ["Bad"]) == {"døgn_før": 13, "døgn_efter": 1, "status": "for få døgn"}
+    old = {**days, **{f"2026-01-{d:02d}": raw(12.0, 6.0, priced=False) for d in range(1, 11)}}
+    r = beforeafter.compare(old, "2026-01-11", "Gulvvarme", ["Bad"])
+    assert r["el_gd"]["pct"] == -25 and r["kr_gd"] is None
+    short = {k: v for k, v in days.items() if k >= "2026-01-06"}
+    assert beforeafter.compare(short, "2026-01-11", "Gulvvarme", ["Bad"])["status"] == "foreløbig"
+
+
+def test_day_raw_has_degree_days() -> None:
+    led = ledger.new()
+    for i in range(24):
+        ledger.note_order(led, DAY0 + i * 3600, "a", 1.0, 1.0, 2.0, False)
+        ledger.note_out(led, DAY0 + i * 3600, 5.0)
+    ledger.note_out(led, DAY0 + 99 * 3600, 5.0)  # en time, lageret ikke har: lægges ikke til
+    raw = scoreboard.day_raw(led, "2026-01-05", _day, SRC)
+    assert raw["gd"] == 12.0 and raw["gd_n"] == 24 and len(led["h"]) == 24

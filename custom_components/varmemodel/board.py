@@ -16,6 +16,7 @@ from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.util import dt as dt_util
 
 from . import ledger, scoreboard
+from .const import CONF_OUTDOOR, CONF_PRICE_ENTITY
 from .common import _num, _ts
 from .const import CONF_ELECTRICITY, CONF_ELECTRICITY_BACKUP, CONF_HEAT, SOURCE_HYDRONIC
 
@@ -23,6 +24,7 @@ _LOGGER = logging.getLogger(__name__)
 
 WEEK_DAYS = 7
 DELIVERED_DAYS = 4  # så langt tilbage hentes de målte timer hver time (planloggen rækker 3 døgn)
+BACKFILL_DAYS = 45  # døgn før lagerets begyndelse, der regnes af timestatistikken (til før/efter for ældre tiltag)
 
 
 class Board:
@@ -72,6 +74,61 @@ class Board:
             self.board_view = self.board_view or {}
             self.hass.async_create_task(self.async_ledger_hours())
 
+    def _outdoor_sync(self) -> dict[int, float]:
+        """Udetemperaturen pr. time de seneste døgn (timestatistikkens middel) – til døgnets graddage."""
+        eid = self._id(CONF_OUTDOOR)
+        if not eid:
+            return {}
+        end = dt_util.utcnow().replace(minute=0, second=0, microsecond=0)
+        stats = statistics_during_period(self.hass, end - timedelta(days=DELIVERED_DAYS), end, {eid}, "hour", None, {"mean"})
+        return {int(_ts(x["start"])): v for x in stats.get(eid) or [] if (v := _num(x.get("mean"))) is not None}
+
+    def _backfill_sync(self, first_day: str) -> dict[str, dict[str, Any]]:
+        """Døgnene før lagerets begyndelse, regnet af timestatistikken (0.92.0): el og pris pr. varmekilde, rummene mod deres
+        nuværende gulve og udetemperaturen. Uden bestilling (ingen »leveret mod bestilt«) og uden blokeringer (alle timer
+        under gulvet tælles som frie). Giver dato → døgnets rå summer, mærket ``bf``."""
+        end = dt_util.utcnow().replace(minute=0, second=0, microsecond=0)
+        start = end - timedelta(days=BACKFILL_DAYS)
+        price, out = self._id(CONF_PRICE_ENTITY), self._id(CONF_OUTDOOR)
+        rooms = [(r, s) for r in self.rooms_cfg if (s := self.room_source(r)) is not None and self.room_floor(r) is not None]
+        e_ids = {s.eid(k) for s in self.sources.values() for k in (CONF_ELECTRICITY, CONF_ELECTRICITY_BACKUP)} - {None}
+        m_ids = {x for x in (price, out) if x} | {r["key"] for r, _s in rooms}
+        chg = statistics_during_period(self.hass, start, end, e_ids, "hour", {"energy": "kWh"}, {"change"})
+        mean = statistics_during_period(self.hass, start, end, m_ids, "hour", None, {"mean"})
+        col = lambda st, eid, k: {int(_ts(x["start"])): v for x in st.get(eid or "") or [] if (v := _num(x.get(k))) is not None}  # noqa: E731
+        pr, ot = col(mean, price, "mean"), col(mean, out, "mean")
+        tmp = ledger.new()
+        for sid, s in self.sources.items():
+            el, bak = col(chg, s.eid(CONF_ELECTRICITY), "change"), col(chg, s.eid(CONF_ELECTRICITY_BACKUP), "change")
+            factor = float((s.el_backup or {}).get("factor") or 1.0)
+            for ts in sorted(set(el) | set(bak)):
+                e = el.get(ts, bak[ts] * factor if ts in bak else None)
+                if e is None or not 0 <= e <= 8 or self._local_day(ts) >= first_day:
+                    continue
+                # uden pris (før prisentiteten havde statistik): prisen 0 og mærket, så kun el pr. graddag bruges
+                ledger._hour(tmp, ts)["s"][sid] = {"m": round(e, 3), "pr": pr.get(ts, 0.0), "np": ts not in pr}
+        for r, _s in rooms:
+            floor = float(self.room_floor(r))
+            for ts, t in col(mean, r["key"], "mean").items():
+                if self._local_day(ts) < first_day:
+                    ledger._hour(tmp, ts)["r"][r["name"] or r["key"]] = {
+                        "n": 1.0, "u": round(max(0.0, floor - t), 3), "ut": 1.0 if t < floor else 0.0, "lo": round(t, 2), "f": floor, "b": False}
+        for ts, t in ot.items():
+            ledger.note_out(tmp, ts, t)
+        res: dict[str, dict[str, Any]] = {}
+        srcs = self._board_sources()
+        for day in sorted({self._local_day(int(k)) for k in tmp["h"]}):
+            raw = scoreboard.day_raw(tmp, day, self._local_day, srcs)
+            if raw is None:
+                continue
+            hrs = [h for k, h in tmp["h"].items() if self._local_day(int(k)) == day]
+            for sid, info in srcs.items():
+                c = (raw["kilder"].get(info["name"]) or {}).get("c")
+                if c is not None and any((h["s"].get(sid) or {}).get("np") for h in hrs):
+                    c["priced"] = False
+            res[day] = {**raw, "bf": True}
+        return res
+
     def _delivered_sync(self) -> dict[str, dict[int, tuple[float | None, float | None]]]:
         """Det leverede de seneste døgn pr. kilde og time: (kWh varme til rummene, kWh el) – af timestatistikken og de
         opsamlede timer, på samme måde som kalibreringens timer (rørfølernes varme går forud for varmemåleren)."""
@@ -110,7 +167,16 @@ class Board:
             for sid, rows in got.items():
                 for ts, (q, e) in rows.items():
                     ledger.note_delivered(led, ts, sid, q, e)
+            for ts, t in (await get_instance(self.hass).async_add_executor_job(self._outdoor_sync)).items():
+                ledger.note_out(led, ts, t)
             today = dt_util.now().date()
+            # Døgnene før lagerets begyndelse regnes én gang i døgnet af statistikken – de overskriver aldrig lagerets egne
+            if led["h"] and led.get("bf") != today.isoformat():
+                first = min(self._local_day(int(k)) for k in led["h"])
+                for day, raw in (await get_instance(self.hass).async_add_executor_job(self._backfill_sync, first)).items():
+                    if not ((led["d"].get(day) or {}).get("sc") or {}).get("kilder") or (led["d"][day]["sc"].get("bf")):
+                        led["d"].setdefault(day, {})["sc"] = raw
+                led["bf"] = today.isoformat()
             self.board_view = scoreboard.board(
                 led, today.isoformat(), (today - timedelta(days=1)).isoformat(),
                 [(today - timedelta(days=i)).isoformat() for i in range(WEEK_DAYS, 0, -1)], self._local_day, self._board_sources())

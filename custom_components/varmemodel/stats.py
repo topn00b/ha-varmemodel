@@ -18,6 +18,7 @@ from homeassistant.core import State
 from homeassistant.util import dt as dt_util
 
 from . import aggregate as agg
+from . import beforeafter
 from .calibration import Fit, Hour, cop_today, fit_heat_loss
 from .common import SourceState, _num, _ts, _ts_local_iso, day_health
 from .const import (
@@ -231,6 +232,10 @@ class Stats:
         events = ((resp or {}).get(cal) or {}).get("events") or []
         zh: dict[str, list[Hour]] = {}
         out = []
+        # Måletavlens døgn (0.92.0): før/efter på de tal, huset styres efter – kroner pr. graddag, timer under gulvet, leveret
+        today = end.date().isoformat()
+        score_days = {d: x["sc"] for d, x in (self.ledger.get("d") or {}).items() if x.get("sc") and d < today}
+        ev_days: list[tuple[str, str]] = []
         for ev in events:
             if any(w in f"{ev.get('summary') or ''} {ev.get('description') or ''}".lower() for w in LEARN_IGNORE_WORDS):
                 continue  # en periode, der skal ignoreres i læringen – ikke et energitiltag
@@ -256,5 +261,13 @@ class Stats:
                         "efter_w_k": fa.value and round(fa.value, 1), "ændring_pct": chg,
                         "dage_før": round(len(before) / 24), "dage_efter": round(len(after) / 24),
                         "forklaringsgrad_før": fb.r2 and round(fb.r2, 2), "forklaringsgrad_efter": fa.r2 and round(fa.r2, 2),
-                        "note": None if chg is not None else "for lidt data"})  # kravet (ca. 16 døgn på hver side) står i kortets forklaring
+                        "note": None if chg is not None else "for lidt data",  # kravet (ca. 16 døgn på hver side) står i kortets forklaring
+                        "tavle": beforeafter.compare(score_days, d.date().isoformat(), src.name,
+                                                     [r["name"] or r["key"] for r in self.rooms_cfg if self.room_source(r) is src])})
+            ev_days.append((d.date().isoformat(), str(ev.get("summary") or "")))
+        # Tiltag tæt på hinanden kan ikke skilles ad: nævn de andre inden for tre døgn
+        for row, (day, name) in zip(out, ev_days):
+            near = [n for dd, n in ev_days if n != name and abs((datetime.fromisoformat(dd) - datetime.fromisoformat(day)).days) <= 3]
+            if near:
+                row["tavle"]["samtidig"] = len(near)
         return out

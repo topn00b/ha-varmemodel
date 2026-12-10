@@ -234,6 +234,8 @@ Attributten `flow_search` viser `værn` (opstart/stopværn og målet), `startlø
 
 **0.91.1:** Ét tal i stedet for to: »Længst uden varme i blokerede timer« fra 0.91.0 er fjernet igen, og »Maks. pause uden gulvvarme« hedder nu »Længst uden varme« og bestemmer begge dele – hvornår en lang pause i frie timer brydes, og hvornår en lang blokering får nødtimer. 0 = ingen grænse (og ingen nødvarme).
 
+**0.92.0:** Før og efter tiltag måles nu på måletavlens tal (fanen Energitiltag): kroner og kWh el pr. graddag for tiltagets varmekilde, timer under gulvet pr. døgn for dens rum og leveret mod bestilt – op til 14 døgn før og efter datoen, mindst 3 døgn på hver side (foreløbig under 7). Døgn før måletavlen begyndte regnes af timestatistikken (op til 45 døgn tilbage; uden bestilling og med rummenes nuværende gulve). Tiltag inden for tre døgn af hinanden mærkes, fordi de ikke kan skilles ad. Det gamle varmetab før og efter (W/K) står i et fold-ud-afsnit.
+
 **0.82.0:** Ny valgliste for en luft-luft-kilde: **»Varmest ved enheden«** – hvor varmt der højst må blive ved føleren ved enheden, i rummets egne grader. Stigens højeste setpunkt regnes ud af valget (minus den lærte dybde), så varmepumpen kan holde rummet ved enheden varmt nok til at forsyne de rum, den varmer for gennem ventilationen – uden at brugeren skal oversætte det til et setpunkt. Uden valg gælder »Højeste setpunkt« som før.
 
 **0.81.1:** De billige timer på økonomi er periodens billigste tredjedel af de frie timer – og aldrig en gul. (0.81.0 regnede alle grønne timer som billige; farven gives døgn for døgn, så en grøn aftentime kunne koste det dobbelte af nattens.)

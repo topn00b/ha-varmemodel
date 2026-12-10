@@ -1135,7 +1135,7 @@ class MeasuresSensor(VarmemodelEntity, SensorEntity):
 
     @property
     def native_value(self) -> int:
-        return sum(1 for m in self.coordinator.measures if m.get("ændring_pct") is not None)
+        return sum(1 for m in self.coordinator.measures if (m.get("tavle") or {}).get("status") in ("ok", "foreløbig"))
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
