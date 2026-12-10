@@ -22,8 +22,9 @@ from homeassistant.helpers.storage import Store
 from homeassistant.loader import async_get_integration
 from homeassistant.util import dt as dt_util
 
-from . import aggregate as agg
+from . import aggregate as agg, ledger
 from .air_runtime import AirControl
+from .board import Board
 from .calibration import plan_cop, plan_curve, wind_terms
 from .common import (
     EST_MARGIN_MAX,
@@ -192,7 +193,7 @@ from .zones import parse_schedule, schedule_string, zone_codes
 _LOGGER = logging.getLogger(__name__)
 
 
-class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learning, Stats, Messages, DhwControl, HydroControl, AirControl,
+class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learning, Stats, Board, Messages, DhwControl, HydroControl, AirControl,
                             Derived):
     """Huset: varmekilder, rum, opsamlede timer og de godkendte tal."""
 
@@ -221,6 +222,8 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
         self.settings: dict[str, float] = {}
         self.plan_log: dict[str, dict[str, dict[str, Any]]] = {}  # kilde -> timens start -> det planlagte ved timens start
         self.fc_log: dict[str, dict[str, list[float]]] = {}  # timens start -> rum -> forudsigelse lavet da
+        self.ledger: dict[str, Any] = ledger.new()  # måletavlens lager (0.90.0): bestilt, leveret, målt og forudsagt time for time
+        self.board_view: dict[str, Any] | None = None  # måletavlen til visning
         # Rummenes seneste forudsigelse (rum -> (timens start, temperatur ved slutningen af hver time)): naborum i en anden
         # varmekildes plan læses herfra, så et rum ved siden af følger naboens forudsigelse og ikke dens temperatur nu (0.45.0)
         self._room_fc: dict[str, tuple[int, list[float]]] = {}
@@ -394,6 +397,7 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
             self.settings.pop(old_key, None)  # 0.37.0: »Fremløb efter start« følger prioriteten (flow_mode)
         self.plan_log = data.get("plan_log", {})
         self.fc_log = data.get("fc_log", {})
+        self.ledger = ledger.tidy(data.get("ledger"))
         self.yesterday = data.get("yesterday", {})
         self.measures = data.get("measures", [])
         self.commands = data.get("commands", {})
@@ -549,7 +553,7 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
                 "sources": {sid: {**s.as_store(), "collected": new(s.collected), "slots": new(s.slots)} for sid, s in self.sources.items()},
                 "runs": self.runs[-30:], "mode": self.mode, "calib_version": CALIB_VERSION, "sw": getattr(self, "_sw_cal", getattr(self, "_sw", "")),
                 "rooms": self.rooms, "room_heat": self.room_heat, "settings": self.settings, "plan_log": self.plan_log,
-                "fc_log": self.fc_log, "yesterday": self.yesterday, "measures": self.measures,
+                "fc_log": self.fc_log, "ledger": self.ledger, "yesterday": self.yesterday, "measures": self.measures,
                 "commands": self.commands, "plan_stats": self.plan_stats, "last_known": self.last_known, "air": self.air,
                 "plant_week": self.plant_week, "waiting": self.waiting}
 
@@ -745,6 +749,7 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
 
     async def _on_hour(self, _now: datetime) -> None:
         await self.async_collect()
+        await self.async_ledger_hours()
         self.store.async_delay_save(self._data, 300)
 
     async def _on_today(self, _now: datetime | None) -> None:
@@ -1730,5 +1735,6 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
         self.plan_stats = ps
         self.plan_meta = {"updated": now, "inputs_ok": not missing, "missing": missing, "horizon_h": len(hours),
                           "blocked_known": bool(blocks), "fresh_pct_today": ps["pct"], "safety": safety, "price_hold": price_hold}
+        self.ledger_round(now, h0)  # måletavlens lager: rundens øjebliksbillede (ændrer ingen styring)
         self.store.async_delay_save(self._data, 600)
         self._notify()

@@ -23,8 +23,11 @@
  ],
  "custom:varmemodel-hus-card": [
   "Huset",
+  "Måletavle",
   "Plan",
-  "Planens indstillinger"
+  "Planens indstillinger",
+  "Seneste døgn samlet",
+  "Sådan er måletavlen regnet"
  ],
  "custom:varmemodel-kilde-card": [
   "Anlæg",

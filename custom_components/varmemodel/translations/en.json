@@ -186,6 +186,9 @@
       "measures": {
         "name": "Energy measures"
       },
+      "scoreboard": {
+        "name": "Scoreboard"
+      },
       "room_forecast_device": {
         "name": "Forecast for now"
       },

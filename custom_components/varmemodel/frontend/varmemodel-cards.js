@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.89.4';
+  const VERSION = '0.90.0';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -1139,6 +1139,45 @@
   // ------------------------------------------------------------------ hus
   const STATUS = { waiting: 'venter', ok: 'ok', partial: 'delvis', insufficient: 'for lidt data', frozen: 'frosset', error: 'fejl' };
   const PS = { heat: 'on', off: 'off', blocked: 'blokeret', unknown: 'ingen plan' };
+  // Måletavlen (0.90.0): døgnets fem tal pr. varmekilde og rum – i går og de seneste døgn samlet
+  const scoreBoard = (h, vm) => {
+    const e = vm.e('scoreboard'); if (!st(h, e)) return '';
+    const a = at(h, e); const dm = (iso) => { const p = String(iso || '').split('-'); return p.length === 3 ? `${+p[2]}/${+p[1]}` : '–'; };
+    const under = (t, g) => (t > 0 ? `<span class="amber">${fmt(t, 1)} t · ${fmt(g, 1)} °C·t</span>` : '0');
+    const tabs = (x) => {
+      const ks = Object.entries(x.kilder || {}); const rs = Object.entries(x.rum || {});
+      let t = '';
+      if (ks.length) {
+        t += '<div class="wrap"><table><tr><th>varmekilde</th><th class="n">kr</th><th class="n">kWh el</th><th class="n">kr pr. kWh el</th><th class="n">døgnets snit</th><th class="n">fanget</th><th class="n">bestilt</th><th class="n">leveret</th><th class="n">starter</th><th class="n">skrivninger</th></tr>';
+        for (const [n, k] of ks) {
+          const pct = k.leveret_pct; const off = pct != null && Math.abs(pct - 100) > 20;
+          t += `<tr><td>${esc(n)}</td><td class="n">${fmt(k.kr, 1)}</td><td class="n">${fmt(k.el_kwh, 1)}</td><td class="n">${fmt(k.betalt, 2)}</td><td class="n">${fmt(k.snit, 2)}</td><td class="n">${k.fanget_pct == null ? '–' : fmt(k.fanget_pct, 0) + ' %'}</td>`
+            + `<td class="n">${k.bestilt == null ? '–' : fmt(k.bestilt, 1) + ' ' + esc(k.enhed)}</td><td class="n">${k.leveret == null ? '–' : `<span${off ? ' class="amber"' : ''}>${fmt(k.leveret, 1)}${pct == null ? '' : ` (${fmt(pct, 0)} %)`}</span>`}</td>`
+            + `<td class="n">${k.starter ?? '–'}</td><td class="n">${k.skrivninger ?? '–'}</td></tr>`;
+        }
+        t += '</table></div>';
+      }
+      if (rs.length) {
+        t += '<div class="wrap" style="margin-top:6px"><table><tr><th>rum</th><th class="n">gulv</th><th class="n">under gulvet, frie timer</th><th class="n">under gulvet, røde timer</th><th class="n">laveste mod gulv</th><th class="n">forudsigelse 6 t</th></tr>';
+        for (const [n, r] of rs) {
+          t += `<tr><td>${esc(n)}</td><td class="n">${r.gulv == null ? '–' : fmt(r.gulv, 1) + ' °C'}</td><td class="n">${r.timer ? under(r.under_fri_t, r.under_fri_gt) : '–'}</td><td class="n">${r.timer ? under(r.under_rød_t, r.under_rød_gt) : '–'}</td>`
+            + `<td class="n">${r.laveste == null ? '–' : (r.laveste > 0 ? '+' : '') + fmt(r.laveste, 1) + ' °C'}</td><td class="n">${r.fejl_6t == null ? '–' : '± ' + fmt(r.fejl_6t, 2) + ' °C'}</td></tr>`;
+        }
+        t += '</table></div>';
+      }
+      return t;
+    };
+    const y = a['i_går']; const u = a.uge;
+    let o = `<div class="h2">Måletavle${y ? ` · i går ${dm(y.dato)}` : ''}</div>`;
+    o += y ? tabs(y) : '<div class="sm mut">Måletavlen samler data. Det første hele døgn vises i morgen.</div>';
+    if (u) o += `<details id="mtUge"><summary class="sm">Seneste døgn samlet</summary><div class="sm mut" style="margin:4px 0">${u['døgn']} døgn, ${dm(u.fra)}–${dm(u.til)}</div>${tabs(u)}</details>`;
+    o += how('mtHow', 'Sådan er måletavlen regnet', 'Kr er målt el gange timens pris. »Fanget« er den del af afstanden fra døgnets gennemsnitspris til døgnets billigste timer (lige så mange, som varmekilden kørte i), der er hentet: 100 % er kun de billigste timer, 0 % er som jævnt over døgnet. '
+      + '»Bestilt« er det, planen lovede ved hver times start, »leveret« det målte i de samme timer (varme til rummene uden varmt vand, eller el for luft-luft). '
+      + '»Under gulvet« er timer og gradtimer under rummets gulv, delt på timer, hvor der måtte varmes, og blokerede (røde) timer. '
+      + '»Forudsigelse 6 t« er rummodellens gennemsnitlige fejl 6 timer frem med den varme, der faktisk kom. Måletavlen måler kun – den styrer intet.');
+    return o;
+  };
+
   class HusCard extends Base {
     static getStubConfig() { return {}; }
     body(h, vm) {
@@ -1151,6 +1190,7 @@
       o += row('Holdt tilbage af vagten', esc((sa['begrænsede_tal'] || []).join(', ') || 'intet'));
       o += row('Ude nu', M(h, (sa['følere'] || {}).ude, 1, '°C'));
       o += '</div>';
+      o += scoreBoard(h, vm);
       for (const s of vm.sources.filter((x) => x.kind === 'hydronic')) {
         const pa = at(h, s.plan); const ps = (st(h, s.plan) || {}).state;
         const up = pa.updated ? Math.round((Date.now() - Date.parse(pa.updated)) / 60000) : null;

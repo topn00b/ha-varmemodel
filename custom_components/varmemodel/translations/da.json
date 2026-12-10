@@ -186,6 +186,9 @@
       "measures": {
         "name": "Energitiltag"
       },
+      "scoreboard": {
+        "name": "Måletavle"
+      },
       "room_forecast_device": {
         "name": "Forudsagt for nu"
       },

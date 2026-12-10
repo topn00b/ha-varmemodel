@@ -53,7 +53,7 @@ def _ts_local(ts: float | None) -> str | None:
 
 async def async_setup_entry(hass: HomeAssistant, entry: VarmemodelConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback) -> None:
     c = entry.runtime_data
-    async_add_entities([StatusSensor(c), MeasuresSensor(c)])
+    async_add_entities([StatusSensor(c), MeasuresSensor(c), ScoreboardSensor(c)])
     if c.conf.get(CONF_PRICE_ENTITY):
         async_add_entities([PriceZoneSensor(c)])
     async_add_entities([SeasonSensor(c), OutdoorMeanSensor(c)])
@@ -1141,6 +1141,31 @@ class MeasuresSensor(VarmemodelEntity, SensorEntity):
         from .const import CONF_MEASURES_CALENDAR
 
         return {"kalender": self.coordinator.conf.get(CONF_MEASURES_CALENDAR), "tiltag": self.coordinator.measures or None}
+
+
+class ScoreboardSensor(VarmemodelEntity, SensorEntity):
+    """Måletavlen (0.90.0): gårsdagens kroner til varme – og døgnets fem tal pr. varmekilde og rum som attributter."""
+
+    _attr_native_unit_of_measurement = "kr"
+    _attr_suggested_display_precision = 1
+
+    def __init__(self, coordinator: VarmemodelCoordinator) -> None:
+        super().__init__(coordinator, "scoreboard")
+
+    @property
+    def native_value(self) -> float | None:
+        y = (self.coordinator.board_view or {}).get("i_går") or {}
+        kr = [x["kr"] for x in (y.get("kilder") or {}).values() if x.get("kr") is not None]
+        return round(sum(kr), 1) if kr else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        v = self.coordinator.board_view or {}
+        return {"i_går": v.get("i_går"), "uge": v.get("uge"),
+                # døgnene enkeltvis: kun varmekilderne og rummenes samlede gradtimer under gulvet (rummene står i »i_går« og »uge«)
+                "døgn": [{"dato": d["dato"], "kilder": d["kilder"],
+                          "under_gt": round(sum(r["under_fri_gt"] + r["under_rød_gt"] for r in d["rum"].values()), 1)}
+                         for d in v.get("døgn") or []]}
 
 
 class RoomForecastSensor(RoomEntity, SensorEntity):
