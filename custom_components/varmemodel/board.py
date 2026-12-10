@@ -94,9 +94,10 @@ class Board:
         e_ids = {s.eid(k) for s in self.sources.values() for k in (CONF_ELECTRICITY, CONF_ELECTRICITY_BACKUP)} - {None}
         m_ids = {x for x in (price, out) if x} | {r["key"] for r, _s in rooms}
         chg = statistics_during_period(self.hass, start, end, e_ids, "hour", {"energy": "kWh"}, {"change"})
-        mean = statistics_during_period(self.hass, start, end, m_ids, "hour", None, {"mean"})
+        mean = statistics_during_period(self.hass, start, end, m_ids, "hour", None, {"mean", "state"})
         col = lambda st, eid, k: {int(_ts(x["start"])): v for x in st.get(eid or "") or [] if (v := _num(x.get(k))) is not None}  # noqa: E731
-        pr, ot = col(mean, price, "mean"), col(mean, out, "mean")
+        # en prisentitet uden middel i statistikken (tæller-statistik): timens sidste værdi – det sidste kvarters pris (0.92.1)
+        pr, ot = col(mean, price, "mean") or col(mean, price, "state"), col(mean, out, "mean")
         tmp = ledger.new()
         for sid, s in self.sources.items():
             el, bak = col(chg, s.eid(CONF_ELECTRICITY), "change"), col(chg, s.eid(CONF_ELECTRICITY_BACKUP), "change")
@@ -171,12 +172,12 @@ class Board:
                 ledger.note_out(led, ts, t)
             today = dt_util.now().date()
             # Døgnene før lagerets begyndelse regnes én gang i døgnet af statistikken – de overskriver aldrig lagerets egne
-            if led["h"] and led.get("bf") != today.isoformat():
+            if led["h"] and led.get("bf") != f"{today.isoformat()}:2":
                 first = min(self._local_day(int(k)) for k in led["h"])
                 for day, raw in (await get_instance(self.hass).async_add_executor_job(self._backfill_sync, first)).items():
                     if not ((led["d"].get(day) or {}).get("sc") or {}).get("kilder") or (led["d"][day]["sc"].get("bf")):
                         led["d"].setdefault(day, {})["sc"] = raw
-                led["bf"] = today.isoformat()
+                led["bf"] = f"{today.isoformat()}:2"
             self.board_view = scoreboard.board(
                 led, today.isoformat(), (today - timedelta(days=1)).isoformat(),
                 [(today - timedelta(days=i)).isoformat() for i in range(WEEK_DAYS, 0, -1)], self._local_day, self._board_sources())
