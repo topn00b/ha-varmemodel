@@ -232,6 +232,8 @@ Attributten `flow_search` viser `værn` (opstart/stopværn og målet), `startlø
 
 **0.91.0:** Nødvarme i lange blokeringer. Nyt tal »Længst uden varme i blokerede timer« (standard 12 timer, 0 = aldrig): de første timer af en sammenhængende blokering fravælger huset varmen på grund af prisen, som hidtil. Varer blokeringen længere, er resten nødtimer – også over prisloftet og på økonomi: planen må varme dér, men kun nok til at holde nødgulvet (rummets gulv minus »må gå under gulvet i røde timer«, uden margen), og i de billigste nødtimer før behovet. Gælder både den vandbårne plan og luft-luft-planen, styringen følger planens nødtimer, og der sendes én besked, når nødvarme kommer i planen. Forvarmningen før blokeringen er uændret og kommer stadig først.
 
+**0.91.1:** Ét tal i stedet for to: »Længst uden varme i blokerede timer« fra 0.91.0 er fjernet igen, og »Maks. pause uden gulvvarme« hedder nu »Længst uden varme« og bestemmer begge dele – hvornår en lang pause i frie timer brydes, og hvornår en lang blokering får nødtimer. 0 = ingen grænse (og ingen nødvarme).
+
 **0.82.0:** Ny valgliste for en luft-luft-kilde: **»Varmest ved enheden«** – hvor varmt der højst må blive ved føleren ved enheden, i rummets egne grader. Stigens højeste setpunkt regnes ud af valget (minus den lærte dybde), så varmepumpen kan holde rummet ved enheden varmt nok til at forsyne de rum, den varmer for gennem ventilationen – uden at brugeren skal oversætte det til et setpunkt. Uden valg gælder »Højeste setpunkt« som før.
 
 **0.81.1:** De billige timer på økonomi er periodens billigste tredjedel af de frie timer – og aldrig en gul. (0.81.0 regnede alle grønne timer som billige; farven gives døgn for døgn, så en grøn aftentime kunne koste det dobbelte af nattens.)

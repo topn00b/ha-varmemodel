@@ -284,7 +284,6 @@ CONF_BOOST_HOURS = "boost_hours"
 CONF_RED_ALLOWANCE = "red_allowance"
 CONF_ECONOMY = "economy"
 CONF_DEAR_ALLOWANCE = "dear_allowance"
-CONF_NO_HEAT_MAX_H = "no_heat_max_h"
 CONF_COLD_CAUTION = "cold_caution"
 PRIORITY = "priority"  # husets prioritet: økonomi – balance – komfort (valg-entitet; trinnene står i planner.PRIORITIES)
 PRIORITY_DEFAULT = "balance"
@@ -319,6 +318,8 @@ DEFAULT_PLANT_LOSS = 30.0
 DEFAULT_GROUND_TEMP = 9.0
 # Planens indstillinger (tal-entiteter): nøgle, min, maks, trin, enhed, standard
 SETTINGS = (
+    # Længst uden varme (timer, 0 = ingen grænse): en længere pause i frie timer brydes med pausens billigste time – og en
+    # blokering, der varer længere, får nødtimer (0.91.1, brugeren 10/12-2026: ét tal, ikke to): kun nok varme til nødgulvet
     ("max_pause", 0, 24, 1, "h", 0),
     ("comfort_offset", 0, 3, 0.5, "°C", 1.0),
     ("boost_delta", 0, 5, 0.5, "°C", 1.0),
@@ -329,9 +330,6 @@ SETTINGS = (
     # Økonomi (0.87.0): i dyre timer, hvor der må varmes, må rummene gå så meget under gulvet, mens planen venter på de
     # billige timer. 0 = gulvet holdes i alle timer, hvor der må varmes (0.80.0–0.86.1 brugte tallet for røde timer)
     ("dear_allowance", 0, 3, 0.1, "°C", 0.0),
-    # Længst uden varme i blokerede timer (0.91.0, brugeren 10/12-2026: »accepterer op mod 12 timer uden varme«): varer en
-    # blokering længere, er resten nødtimer – også over prisloftet og på økonomi: kun nok varme til nødgulvet. 0 = aldrig
-    ("no_heat_max_h", 0, 48, 1, "h", 12),
     # Koldere end varmetabet er målt ved: + så mange % varmetab (og +0,2 °C margen i rummene); 0 = slået fra
     ("cold_caution", 0, 30, 1, "%", 10),
     # Prisloftet (0.47.0: Varmemodels eget tal – før en hjælper i Home Assistant): kvarterer over det er røde; 0 = intet loft

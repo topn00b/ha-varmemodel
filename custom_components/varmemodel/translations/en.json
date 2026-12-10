@@ -434,7 +434,7 @@
     },
     "number": {
       "max_pause": {
-        "name": "Max pause without floor heating"
+        "name": "Longest without heating"
       },
       "comfort_offset": {
         "name": "Rooms may vary above the floor by"
@@ -456,9 +456,6 @@
       },
       "dear_allowance": {
         "name": "Economy: rooms may drop below the floor in dear hours by"
-      },
-      "no_heat_max_h": {
-        "name": "Longest without heating in blocked hours"
       },
       "dhw_min": {
         "name": "Hot water: minimum"

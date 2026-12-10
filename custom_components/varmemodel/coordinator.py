@@ -118,7 +118,6 @@ from .const import (
     CONF_PRICE_ENTITY,
     CONF_PUMP_RUNNING,
     CONF_DEAR_ALLOWANCE,
-    CONF_NO_HEAT_MAX_H,
     CONF_RED_ALLOWANCE,
     CONF_ROOM_ALWAYS_OPEN,
     CONF_ROOM_EXTRA_SOURCES,
@@ -1313,11 +1312,12 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
                         "minutter": round((now - float(lk[1])) / 60) if lk else None, "forudsagt": t_now,
                         "bruger": "vejrudsigten" if t_now is not None else "5 °C (ingen vejrudsigt)"}
         hours, safety = build_hours(h0, prices, fc, blocks, t_now, PLAN_HORIZON_H)
-        # Nødtimer (0.91.0): blokeringens længde tælles hen over »nu« – de forløbne timer fra lageret (og de røde kvarterer)
+        # Nødtimer (0.91.0): blokeringens længde tælles hen over »nu« – de forløbne timer fra lageret (og de røde kvarterer).
+        # Grænsen er husets ene tal for »længst uden varme« (0.91.1): det samme, som bryder lange pauser i frie timer
         past_b = {int(t) for t, row in (self.ledger.get("h") or {}).items()
                   if int(t) < h0 and any((x or {}).get("b") for x in (row.get("s") or {}).values())}
         past_b |= {k for k, c in quarter_counts({q for q in self._red_q if q < h0}).items() if c >= 4}
-        self.emergency_h = emergency_hours(past_b | {h.ts for h in hours if h.blocked}, self.setting(CONF_NO_HEAT_MAX_H))
+        self.emergency_h = emergency_hours(past_b | {h.ts for h in hours if h.blocked}, self.setting(CONF_MAX_PAUSE))
         for h in hours:
             h.emergency = h.blocked and h.ts in self.emergency_h
         for h in hours:  # timens farve (0.81.0): på økonomi købes varmen i de grønne timer

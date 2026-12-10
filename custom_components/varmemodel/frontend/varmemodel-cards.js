@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.91.0';
+  const VERSION = '0.91.1';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -1230,8 +1230,8 @@
       o += '</div>';
       o += '<div class="h2">Planens indstillinger</div><div class="grid">';
       const pe = vm.e('priority'); if (st(h, pe)) o += row('Prioritet', `<select data-svc="select.select_option" data-eid="${esc(pe)}">${((st(h, pe).attributes || {}).options || []).map((x) => `<option value="${esc(x)}"${x === st(h, pe).state ? ' selected' : ''}>${esc(OPT_NAMES[x] || x)}</option>`).join('')}</select>`);
-      for (const [k, n, u] of [['max_pause', 'Maks. pause uden gulvvarme', 't'], ['comfort_offset', 'Rum må svinge over gulvet med', '°C'], ['boost_delta', 'Jeg fryser hæver med', '°C'],
-        ['boost_hours', 'Jeg fryser gælder højst', 't'], ['red_allowance', 'Må gå under gulvet i røde timer med', '°C'], ['economy', 'Økonomi: må gå under gulvet i røde timer med', '°C'], ['dear_allowance', 'Økonomi: må gå under gulvet i dyre timer med', '°C'], ['no_heat_max_h', 'Længst uden varme i blokerede timer (derefter nødvarme)', 't'], ['cold_caution', 'Ekstra varmetab, når det er koldere end målt', '%']]) {
+      for (const [k, n, u] of [['max_pause', 'Længst uden varme (derefter nødvarme)', 't'], ['comfort_offset', 'Rum må svinge over gulvet med', '°C'], ['boost_delta', 'Jeg fryser hæver med', '°C'],
+        ['boost_hours', 'Jeg fryser gælder højst', 't'], ['red_allowance', 'Må gå under gulvet i røde timer med', '°C'], ['economy', 'Økonomi: må gå under gulvet i røde timer med', '°C'], ['dear_allowance', 'Økonomi: må gå under gulvet i dyre timer med', '°C'], ['cold_caution', 'Ekstra varmetab, når det er koldere end målt', '%']]) {
         const e = vm.e(k); o += row(n, e ? numSel(h, e, u) : '–');
       }
       // Hvad de to tal for »under gulvet« giver tilsammen – de lægges ikke sammen (0.45.0)

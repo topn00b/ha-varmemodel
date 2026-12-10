@@ -434,7 +434,7 @@
     },
     "number": {
       "max_pause": {
-        "name": "Maks. pause uden gulvvarme"
+        "name": "Længst uden varme"
       },
       "comfort_offset": {
         "name": "Rum må svinge over gulvet med"
@@ -456,9 +456,6 @@
       },
       "dear_allowance": {
         "name": "Økonomi: må gå under gulvet i dyre timer med"
-      },
-      "no_heat_max_h": {
-        "name": "Længst uden varme i blokerede timer"
       },
       "dhw_min": {
         "name": "Varmt vand: mindst"
