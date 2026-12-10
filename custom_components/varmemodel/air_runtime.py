@@ -40,7 +40,7 @@ from .air_control import (
     eff_update,
     efficient_step,
     fan_options,
-    fan_facts,
+    fact_weights,
     is_night,
     jet_lift,
     jet_share,
@@ -48,7 +48,6 @@ from .air_control import (
     learn_w,
     locate,
     monotone,
-    need_weights,
     power_defrosts,
     preload_per_room,
     block_too_close,
@@ -1033,10 +1032,9 @@ class AirControl:
         # mellem blæserne, der er større end usikkerheden (``fan_facts``). Forbruget på samme blæser regnes stigende med
         # temperaturen (målinger, der siger andet – fx fra opvarmningen efter et stop – puljes)
         room_stats = a.get("room_stats") or {}
-        weights = need_weights(margins)
         fan_of = [x.preset or x.fan or "" for x in ladder]
         fans_l = list(dict.fromkeys(fan_of))
-        facts = {r: fan_facts(room_stats, fans_l, r) for r in weights}
+        weights, facts = fact_weights(margins, room_stats, fans_l)
         mw: list[float | None] = list(lw)
         for f_ in fans_l:
             ks = sorted((k for k in range(len(ladder)) if fan_of[k] == f_ and lw[k] is not None), key=lambda k: ladder[k].setpoint)

@@ -362,6 +362,26 @@ def fan_facts(stats: dict[str, dict[str, list[float]]], fans: list[str], room: s
     return out
 
 
+def fact_weights(margins: dict[str, float], stats: dict[str, dict[str, list[float]]],
+                 fans: list[str]) -> tuple[dict[str, float], dict[str, dict[str, float] | None]]:
+    """Rummenes vægte og blæsernes fakta til stigens rækkefølge (0.89.4). Først de rum, der mangler mest (``need_weights``).
+    Viser data ingen forskel mellem blæserne dér (fx rummet ved enheden), afgør de øvrige rum, enheden varmer for, og hvor
+    forskellen er målt – så stigens rækkefølge ikke skifter, hver gang et andet rum er tættest på sit mål."""
+    def split(m: dict[str, float]) -> tuple[dict[str, float], dict[str, dict[str, float] | None]]:
+        w = need_weights(m)
+        return w, {r: fan_facts(stats, fans, r) for r in w}
+
+    def differs(f: dict[str, float] | None) -> bool:
+        return bool(f) and max(f.values()) - min(f.values()) > 1e-9
+
+    weights, facts = split(margins)
+    if not any(differs(f) for f in facts.values()):
+        rest = {r: m for r, m in margins.items() if r not in weights and differs(fan_facts(stats, fans, r))}
+        if rest:
+            return split(rest)
+    return weights, facts
+
+
 def monotone(ys: list[float]) -> list[float]:
     """Den nærmeste ikke-faldende række (nabotal, der bryder rækkefølgen, puljes): forbruget på samme blæser stiger med
     temperaturen – en højere temperatur får aldrig varmepumpen til at bruge mindre, så målinger, der siger andet, er taget

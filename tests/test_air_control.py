@@ -621,3 +621,26 @@ def test_ventilation_learning_state_door_and_jump() -> None:
     # gavner den? 0,014 pr. trin × hastighed 7 × 3 °C varmere luft = 0,29 °C på en time: mere end et spring på 0,2, mindre end et på 1,0
     assert vent_helps(0.014, 7, 3.0, -0.2, 1.0) and not vent_helps(0.014, 7, 3.0, -1.0, 1.0)
     assert not vent_helps(0.0, 7, 3.0, -0.2, 1.0) and not vent_helps(0.014, 7, -1.0, -0.2, 1.0)
+
+
+def test_fact_weights_uses_rooms_where_the_fans_differ():
+    from custom_components.varmemodel.air_control import fact_weights, stat_update
+    def st(vals):
+        d = {}
+        for day in range(4):
+            for _ in range(4):
+                for room, g in vals.items():
+                    d = stat_update(d, room, g * 0.1, 0.1, day)
+        return d
+    # Reposen (ved enheden): kun målt ét døgn på hver blæser → ingen fakta. Kvisten: powerful giver klart mest
+    stats = {"High": st({"Kvist": 0.5}), "powerful": st({"Kvist": 0.9})}
+    for f in stats:
+        stats[f] = stat_update(stats[f], "Reposen", 0.06, 0.1, 0)
+    w, facts = fact_weights({"Reposen": 0.6, "Kvist": 1.4}, stats, ["High", "powerful"])
+    assert w == {"Kvist": 1.0} and facts["Kvist"]["powerful"] > facts["Kvist"]["High"]
+    # mangler Kvisten selv varme, er det som før
+    w, _ = fact_weights({"Reposen": 0.6, "Kvist": -0.2}, stats, ["High", "powerful"])
+    assert w == {"Kvist": 1.0}
+    # ingen forskel målt nogen steder: rummet tættest på målet, uden fakta (den faste stige)
+    w, facts = fact_weights({"Reposen": 0.6, "Kvist": 1.4}, {"High": st({"Kvist": 0.5})}, ["High", "powerful"])
+    assert w == {"Reposen": 1.0} and not facts["Reposen"]

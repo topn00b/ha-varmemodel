@@ -224,6 +224,8 @@ Attributten `flow_search` viser `værn` (opstart/stopværn og målet), `startlø
 
 **0.89.3:** Startvagt for den vandbårne varmepumpe. Er der bestilt varme, og er kompressoren ikke startet efter 10 minutter (uden varmt vand eller afrimning), hæves fremløbsmålet 1 °C hvert 5. minut, til den starter. Efter en lang pause kunne retur + startløftet ligge så tæt på vandets temperatur, at varmepumpen kun cirkulerede – målt én gang til to timer uden varme i nattens billige timer.
 
+**0.89.4:** Luft-luft-stigens rækkefølge efter data skifter ikke længere, når et andet rum bliver det, der er tættest på sit mål. Viser målingerne ingen forskel mellem blæserne i det rum (typisk rummet ved enheden), afgør de øvrige rum, enheden varmer for, og hvor forskellen er målt. Før faldt stigen tilbage til den faste rækkefølge.
+
 **0.82.0:** Ny valgliste for en luft-luft-kilde: **»Varmest ved enheden«** – hvor varmt der højst må blive ved føleren ved enheden, i rummets egne grader. Stigens højeste setpunkt regnes ud af valget (minus den lærte dybde), så varmepumpen kan holde rummet ved enheden varmt nok til at forsyne de rum, den varmer for gennem ventilationen – uden at brugeren skal oversætte det til et setpunkt. Uden valg gælder »Højeste setpunkt« som før.
 
 **0.81.1:** De billige timer på økonomi er periodens billigste tredjedel af de frie timer – og aldrig en gul. (0.81.0 regnede alle grønne timer som billige; farven gives døgn for døgn, så en grøn aftentime kunne koste det dobbelte af nattens.)
