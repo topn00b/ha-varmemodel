@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.93.0';
+  const VERSION = '0.93.1';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -1560,9 +1560,14 @@
         for (const [r, e] of Object.entries(a.rooms_estimated || {})) w.push(['❗', `Mangler data: ${r} har ikke målt siden ${whenM(e['sidste_måling'])} (${e.minutter} min.) – planen bruger forudsigelsen ≈${fmt(e['forudsagt'])} °C. Tjek føleren.`]);
         if ((a.rooms_skipped || []).length) w.push(['❗', `${s.name}: ${a.rooms_skipped.join(', ')} er ikke med i planen (føler eller rummodel mangler)`]);
         const ca = at(h, s.e('command')); if (ca.within_limits === false) w.push(['⚠️', `${s.name}: styringen har i dag ${ca.switches_today} tænd/sluk (grænse 8)`]);
-        // Retningen afgør forklaringen: koldere end ventet = varme der slipper ud; varmere = varme der kommer udefra
-        for (const [r, k] of Object.entries(a.rooms_check || {})) {
-          if (!k.flag) continue;
+      }
+      // Retningen afgør forklaringen: koldere end ventet = varme der slipper ud; varmere = varme der kommer udefra.
+      // (0.93.1) For hver varmekilde kun dens egne rum – planens tjek rummer alle husets rum, så 1. sals rum stod på
+      // luft-vand-fanen og manglede på luft-luft-fanen
+      for (const s of vm.sources) {
+        const own = new Set((s.rooms || []).map((r) => r.name));
+        for (const [r, k] of Object.entries(at(h, s.plan).rooms_check || {})) {
+          if (!k.flag || !own.has(r)) continue;
           const base = `${r}: ${fmt(k['målt'])} °C, ventet ${fmt(k.ventet)} °C`;
           if (k.status === 'under') w.push(['❗', `${base} – koldere end ventet: åben dør eller vindue?`]);
           else w.push(['ℹ️', `${base} – varmere end ventet: ekstra varme fra sol, mennesker, et bad eller en varmekilde uden om planen`]);
@@ -2164,9 +2169,12 @@
             + '• Prioritet: <b>økonomi</b> prøver et trin i 30 min.; <b>balance</b> skruer op under 0,2 °C/t; <b>komfort</b> et trin op hvert kvarter.')}${rft}</div>`;
       }
       L += settingsPanel(h, s);
-      const R = `<div class="sm" style="margin-bottom:6px">${(c.hours || [0, 3, 6, 12]).map((x) => `<span class="pill${x === k ? ' on' : ''}" data-k="${x}">${x === 0 ? 'nu' : `om ${x} t`}</span>`).join(' ')}</div>`
+      const ck = Object.entries(pa.rooms_check || {}).filter(([n]) => (s.rooms || []).some((r) => r.name === n));
+      const ckHit = ck.filter(([, x]) => (x.status || (Math.abs(x['afvigelse']) <= 0.2 ? 'ramt' : '')) === 'ramt').length;
+      const R = `<div class="pvh">${esc(s.name)}${ck.length ? `<span class="mut sm"> · forudsigelse ramt ${ckHit}/${ck.length}</span>` : ''}</div><div class="sm" style="margin-bottom:6px">${(c.hours || [0, 3, 6, 12]).map((x) => `<span class="pill${x === k ? ' on' : ''}" data-k="${x}">${x === 0 ? 'nu' : `om ${x} t`}</span>`).join(' ')}</div>`
         + this.bento(h, vm, c.floor, k, { unit, unitEntity: sc.climate, unitName: s.name, heatFor: (() => { const r0 = st(h, s.e('air_rooms')); return r0 ? (r0.state === 'none' ? [] : String(r0.state).split(' + ')) : null; })() })
-        + `<div class="sm mut bleg" style="margin-top:8px"><span class="grad"></span><span>under gulvet</span><span>godt</span><span>loftet</span> · kurve: 12 t målt, stiplet = forudsigelse · ✎ ret gulvet · ventet = forudsagt for 6 t siden (<span class="orange">over</span>/<span class="blue">under</span>) · <span class="flag">!</span> afviger mere end normalt · <span style="color:${OR}">◆</span> tættest på gulvet · tryk på rummets navn for detaljer</div>`;
+        + `<div class="sm mut bleg" style="margin-top:8px"><span class="grad"></span><span>under gulvet</span><span>godt</span><span>loftet</span></div>`
+        + `<div class="sm mut" style="margin-top:4px;line-height:1.6">Kurve: 12 t målt, stiplet = forudsigelse. Ventet = forudsagt for 6 t siden (<span class="orange">over</span> / <span class="blue">under</span>). <b style="color:${RE}">!</b> = afviger mere end normalt. <span style="color:${OR}">◆</span> = tættest på gulvet. ✎ = ret gulvet. Tryk på et rum for detaljer.</div>`;
       // Venstre: varmepumpen, ventilationen og indstillingerne. Højre: etagen og under den kWh og stigen side om side
       return `<div class="pv"><div class="pvl">${L}</div><div class="pvr">${R}<div class="pv2">${K}${S}</div></div></div>`;
     }
