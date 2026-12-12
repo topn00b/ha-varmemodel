@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.93.1';
+  const VERSION = '0.93.2';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -1106,7 +1106,18 @@
         if (!list.length) o += '<tr><td colspan="8" class="mut">Ingen tiltag i kalenderen endnu.</td></tr>';
         else if (!got.length) o += '<tr><td colspan="8" class="mut">Ingen tiltag har døgn nok på begge sider endnu.</td></tr>';
         o += '</table></div>';
-        if (list.length > got.length) o += `<div class="mut sm">${list.length - got.length} tiltag venter på mindst 3 døgn på hver side.</div>`;
+        // (0.93.2) de ventende tiltag står med navn, så man kan se, at de er med – brugeren 12/12-2026: »jeg kan ikke se det på listen«
+        const wait = list.filter((m) => !got.includes(m));
+        if (wait.length) {
+          o += `<div class="sm" style="margin-top:8px"><b>Venter på data</b> – før/efter vises, når der er mindst 3 døgn på hver side</div><div class="wrap"><table><tr><th>Tiltag</th><th>Varmekilde</th><th>Dato</th><th>Data</th></tr>`;
+          for (const m of wait.slice().reverse()) {
+            const t = m.tavle || {}; const ef = t['døgn_efter'] ?? m.dage_efter ?? 0, fo = t['døgn_før'] ?? m.dage_før ?? 0;
+            const miss = Math.max(0, 3 - ef);
+            o += `<tr><td>${esc(m.navn)}</td><td>${esc(m.kilde || '')}</td><td>${esc(m.dato)}</td><td class="mut sm">${fo} døgn før · ${ef} efter${miss ? ` · mangler ${miss} ${miss === 1 ? 'døgn' : 'døgn'} efter` : ''}</td></tr>`;
+          }
+          o += '</table></div>';
+        }
+        o += `<div class="mut sm" style="margin-top:4px">Listen regnes hver nat ved kalibreringen${ma['beregnet'] ? ` (sidst ${esc(String(ma['beregnet']).slice(0, 16).replace('T', ' kl. '))})` : ''}: nye hændelser i kalenderen kommer med næste nat. Hændelser med »ignorer« er ikke tiltag – de perioder springes over i læringen.</div>`;
         o += '<details id="tlOld"><summary>Varmetab før og efter (W/K)</summary>';
         o += `<div class="wrap"><table><tr><th>Tiltag</th><th>Varmekilde</th><th>Dato</th><th class="n">Før</th><th class="n">Efter</th><th class="n">Ændring</th><th>Data</th></tr>`;
         for (const m of list) {
