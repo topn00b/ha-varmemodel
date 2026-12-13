@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.94.0';
+  const VERSION = '0.94.1';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -1748,9 +1748,10 @@
         if (flag) g += TX(x + 24 + d.r.name.length * 9.5, y + 26, '!', 'flg', nameEx);
         if (sub1) g += TX(x + w - 12, y + 26, sub1.replace('telestat ', ''), 'vt r');
         g += TX(x + 16, y + 58, tTxt(d), 'rt', ` data-e="${esc(d.tE)}"${d.est ? ` style="fill:${YE}"` : col ? ` style="fill:${col}"` : ''}`);
-        if (fc.length) g += TX(x + w - 12, y + 56, tn.length ? tn.map(turnTxt).join(' · ') : `${fmt(d.f3)} → ${fmt(d.f6)}`, 'vt r', nameEx);
+        if (tn.length) tn.forEach((z, i) => { g += TX(x + w - 12, y + 57 + i * 14, `${z.on ? 'on' : 'off'} ${hh(new Date(z.t).getHours())}: ${fmt(z.v)}°`, 'vt r', nameEx + ' style="font-size:12px"'); });
+        else if (fc.length) g += TX(x + w - 12, y + 56, `${fmt(d.f3)} → ${fmt(d.f6)}`, 'vt r', nameEx);
         g += G(x + w - 12, y + 42, 'vt r');
-        g += TX(x + 16, y + 80, sub2, 'vt', col ? ` style="fill:${col}"` : '');
+        g += TX(x + 16, y + (tn.length > 1 ? 84 : 80), sub2, 'vt', col ? ` style="fill:${col}"` : '');
       }
       return g;
     }
