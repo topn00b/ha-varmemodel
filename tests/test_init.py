@@ -6161,3 +6161,31 @@ async def test_supplementary_outdoor_sensors_fill_older_hours(ha: HomeAssistant)
     assert b["sensor.ude_a"]["forskel"] == 0.5 and b["sensor.ude_a"]["spredning"] == 0.0 and b["sensor.ude_a"]["timer_brugt"] == 200
     assert b["sensor.ude_b"]["forskel"] == 1.0 and b["sensor.ude_b"]["spredning"] == 0.8 and b["sensor.ude_b"]["timer_brugt"] == 0
     assert "note" in b["sensor.ude_c"] and b["sensor.ude_c"]["fælles_timer"] == 0
+
+
+async def test_ventilation_only_moves_heat_the_unit_room_can_spare(ha: HomeAssistant) -> None:
+    """0.95.0 (brugeren 13/12-2026: »kun køre, hvis den gør en forskel, og i princippet så lidt som muligt«): uden varme til
+    enheden (blokeret) flytter ventilationen ikke varme fra et rum ved enheden, der selv er under sit gulv – og på højeste
+    hastighed kører den kun, når den målt giver det kolde rum mindst AIR_VENT_MIN_GAIN °C/t."""
+    from types import SimpleNamespace
+
+    c, s, air = await _air_ref_entry(ha, unit={"minimum": 21.5})
+    c.settings[f"{air}.air_ref"] = "Reposen"
+    assert c._air_ref(s)[1] == "Reposen"  # noqa: SLF001
+    c.settings[f"{air}.air_vent_rooms"], c.settings[f"{air}.air_vent_day"] = "Loft", "4"
+    room = [SimpleNamespace(name="Loft", t_now=19.0, t_min=19.5)]
+    now = time.time()
+    # blokeret, rummet ved enheden (21,0) under sit gulv (21,5): intet at flytte
+    v = c._vent_decide(s, {}, room, {}, True, False, False, 21.0, now)  # noqa: SLF001
+    assert not v["til"] and "under sit gulv" in v["grund"]
+    # ikke blokeret og varmepumpen på: varmen kommer – den kører
+    ha.states.async_set("climate.ll", "heat", {**LL_ATTRS, "current_temperature": 21.0, "temperature": 21})
+    assert c._vent_decide(s, {}, room, {}, False, False, False, 21.0, now)["til"]  # noqa: SLF001
+    # jeg fryser: altid
+    assert c._vent_decide(s, {}, room, {}, True, True, False, 21.0, now)["til"]  # noqa: SLF001
+    # over sit gulv: den må flytte det, der er til overs
+    assert c._vent_decide(s, {}, room, {}, True, False, False, 22.0, now)["til"]  # noqa: SLF001
+    # målt næsten uden virkning på højeste hastighed: gør ingen forskel – fra
+    fit = {"rum": {"Loft": {"k": 0.002, "se_k": 0.0005, "l": 0.0, "n": 400, "n_til": 200}}}
+    v = c._vent_decide(s, {"vent_fit": fit}, room, {}, False, False, False, 22.0, now, 2.0)  # noqa: SLF001
+    assert not v["til"] and "gør ingen forskel" in v["grund"], v

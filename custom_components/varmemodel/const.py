@@ -413,6 +413,7 @@ VENT_FC_HOURS = 48  # så mange timer frem regnes ventilationens hastighed time 
 AIR_VENT_SPRING_DV = 0.5
 AIR_VENT_SPRING_MIN = 3  # springet bruges, når det er målt ved mindst så mange start/stop
 VENT_WORDS = ("ventilation", "ventilator")  # en begivenhed i tiltags-kalenderen med et af ordene: ventilationen er ændret
+AIR_VENT_MIN_GAIN = 0.05  # °C/t: ventilationen kører kun, når den giver det koldeste rum, der skal bruge varme, mindst så meget (0.95.0)
 AIR_VENT_HOLD = 300  # sekunder: ventilationen skifter højst så tit (ellers kører den til/fra, når et rum ligger på gulvet)
 AIR_REF = "air_ref"  # føleren ved enheden, som stigens temperaturer måles fra: enhedens egen eller et af kildens rum
 # Varmest ved enheden (0.82.0, brugeren 8/12-2026: »en dropdown, så jeg kan skrue på hvor varmt jeg vil acceptere at gangen

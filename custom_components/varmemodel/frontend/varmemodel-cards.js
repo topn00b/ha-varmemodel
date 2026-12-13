@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.94.1';
+  const VERSION = '0.95.0';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };

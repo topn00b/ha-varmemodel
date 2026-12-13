@@ -130,6 +130,7 @@ from .const import (
     AIR_VENT_FIT_WINDOW,
     AIR_VENT_FIT_WINDOW_MAX,
     AIR_VENT_HOLD,
+    AIR_VENT_MIN_GAIN,
     AIR_VENT_NIGHT,
     AIR_VENT_NOW_MIN_DD,
     AIR_VENT_NOW_MIN_N,
@@ -277,9 +278,37 @@ class AirControl:
             why = f"et rum skal bruge varme ({under:+.1f} °C fra gulvet{' + forvarmning' if forvarm else ''})".replace("-", "−")
             if blocked and not boost:
                 why += " – flytter varmen ved enheden, mens varmepumpen er blokeret"
+        spd = self._vent_speed(s, a, rooms, pre, g, t_out, _num(maks), running, boost)
+        # (0.95.0 – brugeren 13/12-2026: »kun køre, hvis den gør en forskel, og i princippet så lidt som muligt«)
+        # Ventilationen skaber ingen varme, den flytter gangens. Uden varme til enheden (blokeret eller slukket) flytter den kun
+        # det, rummet ved enheden kan undvære – det er selv under sit gulv, er der intet at flytte. Og den kører kun, når den
+        # målt giver det rum, der skal bruge varme, mindst AIR_VENT_MIN_GAIN °C/t ved den valgte hastighed
+        if want and not boost:
+            st = self.hass.states.get(self.air_climate(s) or "")
+            no_heat = blocked or (st is not None and st.state == "off")
+            ref_name = self._air_ref(s)[1]
+            rc = next((x for x in self.rooms_cfg if self.room_source(x) is s and (x["name"] or x["key"]) == ref_name), None)
+            g_floor = self.room_floor(rc) if rc is not None else None
+            fits = (a.get("vent_fit") or {}).get("rum") or {}
+            v = _num(spd.get("hastighed"))
+            gains = {r.name: max(0.0, float(fits[r.name]["k"])) * v * (g - r.t_now) for r in rooms
+                     if v and r.name in fits and vent_state(fits[r.name], AIR_VENT_FIT_MIN_N, AIR_VENT_FIT_SE) in ("sikker", "usikker")
+                     and r.t_now - r.t_min - pre.get(r.name, 0.0) < 0.5}
+            res["giver"] = {n: round(x, 3) for n, x in gains.items()} or None
+            if no_heat and g_floor is not None and g < g_floor:
+                want = False
+                why = (f"ingen varme til enheden, og {ref_name} ({g:.1f} °C) er selv under sit gulv ({g_floor:.1f} °C) – "
+                       f"flytter ikke varme, der ikke er").replace(".", ",")
+            # (efter behov er hastigheden allerede den laveste, der holder rummet – den gør netop forskellen)
+            elif gains and spd.get("hastighed_efter") != "behov" \
+                    and len(gains) == sum(1 for r in rooms if r.t_now - r.t_min - pre.get(r.name, 0.0) < 0.5) \
+                    and max(gains.values()) < AIR_VENT_MIN_GAIN:
+                want = False
+                why = (f"gør ingen forskel: højst +{max(gains.values()):.2f} °C/t ved hastighed {v:.0f} "
+                       f"(kører fra +{AIR_VENT_MIN_GAIN:.2f})").replace(".", ",")
         if want != running and not (blocked and not want) and now - float(vs.get("t", 0.0)) < AIR_VENT_HOLD:
             want, why = running, f"{why} – venter (skifter højst hvert {AIR_VENT_HOLD // 60}. minut)"
-        res.update(til=want, grund=why, under=round(under, 2), **self._vent_speed(s, a, rooms, pre, g, t_out, _num(maks), running, boost))
+        res.update(til=want, grund=why, under=round(under, 2), **spd)
         return res
 
     @staticmethod
