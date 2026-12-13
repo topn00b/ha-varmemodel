@@ -297,8 +297,8 @@ class AirControl:
             res["giver"] = {n: round(x, 3) for n, x in gains.items()} or None
             if no_heat and g_floor is not None and g < g_floor:
                 want = False
-                why = (f"ingen varme til enheden, og {ref_name} ({g:.1f} °C) er selv under sit gulv ({g_floor:.1f} °C) – "
-                       f"flytter ikke varme, der ikke er").replace(".", ",")
+                why = (f"ingen varme til enheden, og {ref_name} ({_dk_txt(f'{g:.1f}')} °C) er selv under sit gulv "
+                       f"({_dk_txt(f'{g_floor:.1f}')} °C) – flytter ikke varme, der ikke er")
             # (efter behov er hastigheden allerede den laveste, der holder rummet – den gør netop forskellen)
             elif gains and spd.get("hastighed_efter") != "behov" \
                     and len(gains) == sum(1 for r in rooms if r.t_now - r.t_min - pre.get(r.name, 0.0) < 0.5) \
