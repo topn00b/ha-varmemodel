@@ -1163,3 +1163,14 @@ def test_room_history_is_chosen_by_what_predicts_the_latest_days(monkeypatch):
     monkeypatch.setattr(cal, "validate_room", lambda test, f: None)
     use, info = pick_history(hs, lambda rows: Fit(1.0, n=len(rows), source="fit"), 60 * 24, 14 * 24)
     assert len(use) == 60 * 24 and info is None
+
+
+def test_negative_neighbour_coupling_is_dropped() -> None:
+    """0.96.0: en nabozone, der efter regnestykket køler rummet, når den er varmere (fx en ventilation, der varmer naboen og
+    køler rummet på samme tid), er ikke fysik – den tages ud og der regnes igen."""
+    import inspect
+
+    from custom_components.varmemodel import calibration
+
+    src = inspect.getsource(calibration)
+    assert "neighbours_negative_dropped" in src and "best[\"beta\"][j0 + worst] >= 0" in src

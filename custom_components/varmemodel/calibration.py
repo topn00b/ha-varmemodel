@@ -1811,11 +1811,26 @@ def fit_room(hours: list[RoomHour], block: int = 6, step: int = 3, min_blocks: i
         if cand["se"][j] > 0 and abs(cand["beta"][j] / cand["se"][j]) >= 2:
             best = cand
             added.append(k)
+    # (0.96.0) En nabozone kan ikke køle rummet, når den er varmere: en negativ kobling er en sammenblanding (fx en ventilation,
+    # der samtidig varmer naboen og køler rummet), ikke fysik. Den tages ud, og der regnes igen – den mest negative først
+    neg_nb: list[str] = []
+    while best is not None and best["nuse"]:
+        j0 = 2 * len(best["use"]) + 2 + (1 if use_sun else 0)
+        worst = min(range(len(best["nuse"])), key=lambda i: best["beta"][j0 + i])
+        if best["beta"][j0 + worst] >= 0:
+            break
+        k = best["nuse"][worst]
+        cand = fit(best["use"], [x for x in best["nuse"] if x != k])
+        if cand is None:
+            break
+        best = cand
+        neg_nb.append(k)
     use = (best or {}).get("use", [])
     nuse = (best or {}).get("nuse", [])
     skipped = [k for k in keys if k not in use]
     # Timer med vejrdata (solen kommer først med, når over halvdelen af rummets timer har dem) – til »hvornår« (0.48.0)
     base_extra = {"aired_blocks_skipped": aired_blocks, "sources_too_little_data": skipped, "sun_hours": n_sun, "room_hours": len(hs),
+                  **({"neighbours_negative_dropped": neg_nb} if neg_nb else {}),
                   **({"sun_gap": True} if sun_gap else {})}
     if best is None:
         return Fit(None, 0, note="for få blokke à 6 timer endnu" if keys else "ingen varmekilde", extra=base_extra)
@@ -1858,7 +1873,7 @@ def fit_room(hours: list[RoomHour], block: int = 6, step: int = 3, min_blocks: i
          "heat_now_k_per_kwh": first["now"], "heat_delayed_k_per_kwh": first["delayed"],
          "sources": per_source,
          "sources_added_recent": added or None,
-         "neighbours": neighbours or None,
+         "neighbours": neighbours or None, **({"neighbours_negative_dropped": neg_nb} if neg_nb else {}),
          "free_heat_k_per_day": round(c * 24 / block, 2),
          "sun_k_per_clear_hour": None if s is None else round(s, 3),
          "sun_se": None if s is None else round(se[n_src + 2], 4),
