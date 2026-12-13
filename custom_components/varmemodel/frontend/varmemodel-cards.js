@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.93.2';
+  const VERSION = '0.94.0';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -183,8 +183,19 @@
     const valve = a.telestat || null;
     const vs = valve === 'altid åben' ? 'on' : valve ? (st(h, valve) || {}).state : null;
     const passive = a.i_plan === false && !valve && r.src.kind === 'hydronic';
-    return { r, a, tE, t, est, fc, f3: fc && fc.length > 2 ? fc[2] : null, f6: fc && fc.length > 5 ? fc[5] : null, low, lowT, chk, status, cls, valve, vs, passive };
+    return { r, a, tE, t, est, fc, pl, f3: fc && fc.length > 2 ? fc[2] : null, f6: fc && fc.length > 5 ? fc[5] : null, low, lowT, chk, status, cls, valve, vs, passive };
   }
+  // Planens næste skift (on/off) inden for forudsigelsen og rummets temperatur i det øjeblik (0.94.0)
+  function turns(d, max = 2) {
+    const fc = d.fc || [], pl = d.pl || [], out = [];
+    const on = (p) => !!p && !p.blocked && (num(p.heat_kw) || 0) > 0.05;
+    for (let i = 1; i < Math.min(pl.length, fc.length + 1) && out.length < max; i++) {
+      if (on(pl[i]) !== on(pl[i - 1]) && fc[i - 1] != null) out.push({ t: pl[i].t, v: fc[i - 1], on: on(pl[i]) });
+    }
+    return out;
+  }
+  const turnTxt = (x) => `${x.on ? 'on' : 'off'} kl. ${hh(new Date(x.t).getHours())}: ${fmt(x.v)}°`;
+  const turnTip = 'Rummets forudsagte temperatur, når planen næste gang tænder (on) eller slukker (off) for varmen';
   // Rummets temperatur nu som tekst: målt, eller »≈« forudsagt, når føleren er væk
   const tTxt = (d) => (d.t === null ? '–' : `${d.est ? '≈' : ''}${fmt(d.t)} °C`);
   const estTip = (d) => (d.est ? `forudsagt – føleren har ikke målt siden ${whenM(d.est['sidste_måling'])}; planen bruger forudsigelsen` : '');
@@ -1717,7 +1728,8 @@
       const arrow = fr ? ` · ${fr.tendens >= 0.05 ? '↗' : fr.tendens <= -0.05 ? '↘' : '→'} ${fr.tendens >= 0 ? '+' : ''}${fmt(fr.tendens, 2)}/t` : '';
       const bindsFlow = !!(this._fs && this._fs.bestemmer === d.r.name);
       const sub2 = d.chk ? `ventet ${fmt(d.chk.ventet)} · ${statusTxt(d)}` : 'ingen forudsigelse endnu';
-      const fc = d.f3 !== null ? [`om 3 t ${fmt(d.f3)}`, `om 6 t ${fmt(d.f6)}`] : [];
+      const tn = turns(d);
+      const fc = tn.length ? tn.map(turnTxt) : d.f3 !== null ? [`om 3 t ${fmt(d.f3)}`, `om 6 t ${fmt(d.f6)}`] : [];
       // Gulvet (rummets mindste temperatur) – klik åbner hjælperen, så det kan justeres
       const gE = d.a.min_entitet || d.r.model; const gv = d.a.min_entitet ? sv(h, d.a.min_entitet) : num(d.a.gulv);
       const G = (gx, gy, cls) => (d.a.i_plan === false || gv === null ? '' : TX(gx, gy, `gulv ${fmt(gv)} °C ✎`, `${cls} gulv`, ` data-e="${esc(gE)}"`));
@@ -1736,7 +1748,7 @@
         if (flag) g += TX(x + 24 + d.r.name.length * 9.5, y + 26, '!', 'flg', nameEx);
         if (sub1) g += TX(x + w - 12, y + 26, sub1.replace('telestat ', ''), 'vt r');
         g += TX(x + 16, y + 58, tTxt(d), 'rt', ` data-e="${esc(d.tE)}"${d.est ? ` style="fill:${YE}"` : col ? ` style="fill:${col}"` : ''}`);
-        if (fc.length) g += TX(x + w - 12, y + 56, `${fmt(d.f3)} → ${fmt(d.f6)}`, 'vt r', nameEx);
+        if (fc.length) g += TX(x + w - 12, y + 56, tn.length ? tn.map(turnTxt).join(' · ') : `${fmt(d.f3)} → ${fmt(d.f6)}`, 'vt r', nameEx);
         g += G(x + w - 12, y + 42, 'vt r');
         g += TX(x + 16, y + 80, sub2, 'vt', col ? ` style="fill:${col}"` : '');
       }
@@ -1962,7 +1974,7 @@
             + (fs.length > 1 ? `<path d="${line(fs)}" class="spc" style="stroke:${col}"/>` : '') + '</svg>';
         }
         const gE = a.min_entitet || d.r.model; const gv = gvOf(d);
-        const f3 = d.f3, f6 = d.f6;
+        const f3 = d.f3, f6 = d.f6, tn = turns(d);
         // målt tendens de sidste 2 timer (°C pr. time), som pilen ved rummene på LV-tegningen
         const m2 = ms.filter((x) => x[0] >= now - 2 * 3600e3);
         const tend = m2.length > 1 && m2[m2.length - 1][0] - m2[0][0] >= 3600e3 ? (m2[m2.length - 1][1] - m2[0][1]) / ((m2[m2.length - 1][0] - m2[0][0]) / 3600e3) : null;
@@ -1982,7 +1994,7 @@
           + `<div class="sm"${scol ? ` style="color:${scol}"` : ''}>${esc(chk)}${tr ? ` <span class="mut">· ${tr}</span>` : ''}</div>`
           + spark
           + `<div class="bf">${gTxt}`
-          + `${f3 !== null ? `<span data-e="${esc(d.r.model)}">om 3 t ${fmt(f3)}°${f6 !== null ? ` · 6 t ${fmt(f6)}°` : ''}</span>` : ''}</div></div>`;
+          + `${tn.length ? `<span data-e="${esc(d.r.model)}" title="${turnTip}">${tn.map(turnTxt).join(' · ')}</span>` : f3 !== null ? `<span data-e="${esc(d.r.model)}">om 3 t ${fmt(f3)}°${f6 !== null ? ` · 6 t ${fmt(f6)}°` : ''}</span>` : ''}</div></div>`;
       }).join('');
       return `<div class="bento" style="grid-template-columns:${cols}">${tiles}</div>`;
     }
