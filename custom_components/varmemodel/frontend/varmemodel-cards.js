@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.100.0';
+  const VERSION = '0.100.1';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -2170,9 +2170,13 @@
       // Samme farve alle dage (orange forveksles med »dyr« i forklaringen; »i dag« står under søjlen)
       const dbar = days.map((x, i) => `<div class="db"><i style="height:${Math.round((48 * (x.v || 0)) / dm)}px"></i><span>${fmt(x.v, 1)}</span><span class="mut">${i === 6 ? 'i dag' : new Date(x.a).toLocaleDateString('da-DK', { weekday: 'short' }).replace('.', '')}</span></div>`).join('');
       let K = '', S = '';
+      // Evnen (0.100.0): det, enheden har brugt i hele driftstimer ved samme udetemperatur – det er det, planen regner med
+      const ev = at(h, s.plan).evne;
+      const evne = ev && ev.nu ? `<div class="sm">Når den kører, bruger den ca. <b>${fmt(ev.nu[0], 2)} kWh el</b> i timen${ev.ude != null ? ` ved ${fmt(Math.round(ev.ude) || 0, 0)} °C ude` : ''}${ev.nu[1] > ev.nu[0] * 1.1 ? ` – op til ${fmt(ev.nu[1], 2)}, når planen beder om mere` : ''} <span class="mut">· lært af ${ev.timer} hele timer</span></div>` : '';
       K += `<div class="b"><div class="pvh">kWh el<span class="mut sm"> · pr. time, 24 t tilbage og planen 12 t frem</span></div>${rows ? svg : '<div class="mut sm">henter …</div>'}`
         + `<div class="sm">${Object.keys(ZN).length ? `<span class="sw" style="background:${GR}"></span>grøn <span class="sw" style="background:${YE}"></span>gul <span class="sw" style="background:${RE}"></span>rød (husets zone)` : `<span class="sw" style="background:${GR}"></span>billig <span class="sw" style="background:${YE}"></span>middel <span class="sw" style="background:${OR}"></span>dyr <span class="sw" style="background:${RE}"></span>rød`} · stiplet = plan</div>`
         + `<div class="sm" style="margin-top:6px">I dag <b>${fmt(today, 1)} kWh el</b> · i går ${M(h, s.e('el_yesterday'), 1, 'kWh el')} · snit 7 døgn ${M(h, s.e('el_week'), 1, 'kWh el')}</div>`
+        + evne
         + `<div class="dbs">${dbar}</div>`;
       { // Planens valg af måde (0.71.0): billigste timer først eller varmen tæt på behovet – begge regnet, den billigste bruges
         const mt = at(h, s.plan).metode;

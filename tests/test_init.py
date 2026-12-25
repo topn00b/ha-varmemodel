@@ -758,7 +758,10 @@ async def test_air_plan_orders_what_the_unit_has_shown_it_can_use(ha: HomeAssist
     a.pop("evne")
     await c.async_replan()
     p = c.plans[air]
-    assert p["evne"] == {"nu": [0.35, 0.35], "timer": 29} and p["e_max"] == 0.35
+    assert p["evne"] == {"nu": [0.35, 0.35], "ude": 7.0, "timer": 29} and p["e_max"] == 0.35
+    await ha.async_block_till_done()
+    now_ = next(x for x in ha.states.async_all("sensor") if x.entity_id.endswith("plan_now") and x.attributes.get("kind") == "air_air")
+    assert now_.attributes["evne"] == p["evne"]  # og det kan ses, hvad planen bygger på
     used = [h["heat_kw"] for h in p["hours"] if h["heat_kw"] > 0]
     assert used and max(used) <= 0.35 + 1e-9
     # læst for nylig: statistikken læses ikke igen ved hver planrunde

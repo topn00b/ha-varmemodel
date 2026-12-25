@@ -951,6 +951,7 @@ class PlanNowSensor(SourceEntity, SensorEntity):
             # timer med anslået pris (samme time dagen før), til de rigtige priser kommer (0.47.0)
             "est_from": _ts_local(next((x["ts"] for x in hrs if x.get("est")), None)),
             "kind": p.get("kind") or "hydronic", "caps": p.get("caps") or None, "e_min": p.get("e_min"), "e_max": p.get("e_max"),
+            "evne": p.get("evne"),
             "rooms_forecast": p.get("rooms"),
             "rooms_check": self.coordinator.rooms_check or None,
             "rooms_planned": p.get("rooms_planned"),

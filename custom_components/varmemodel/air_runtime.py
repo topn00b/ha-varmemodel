@@ -2215,7 +2215,7 @@ class AirControl:
                 "rooms_band": {r.name: round(r.margin, 2) for r in show}, "caps": {r.name: r.t_max for r in show if r.t_max is not None},
                 "e_min": round(e_min, 2), "e_max": round(e_max, 2), "preload_window": p.preload,
                 # (0.100.0) det, kilden kan i timen nu – lært af så mange hele driftstimer
-                "evne": {"nu": [round(x, 2) for x in e_band[0]], "timer": len(cap_rows)} if e_band else None,
+                "evne": {"nu": [round(x, 2) for x in e_band[0]], "ude": round(hours[0].t_out, 1), "timer": len(cap_rows)} if e_band else None,
                 "comfort_offset": self.setting(CONF_COMFORT_OFFSET), "red_allowance": self.setting(CONF_RED_ALLOWANCE),
                 "economy": self.economy_for(s), "metode": p.method,
                 # (0.72.0) det, planen har trukket fra følernes måling: varmepumpens egen luft, mens den kører
