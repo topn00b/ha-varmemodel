@@ -47,17 +47,31 @@ blueprint:
                 - domain: input_text
         count_helper:
           name: Returns today (number helper)
-          description: Counts how many times Varmemodel took over again today (0–10).
+          description: >-
+            Counts how many times Varmemodel took over again today (0–10). Each guard needs its own – with a shared one the
+            heat sources lock each other.
           selector:
             entity:
               filter:
                 - domain: input_number
+        schedule_helper:
+          name: Red hours (text helper, optional)
+          description: >-
+            The guard writes Varmemodel's price zones down here, so it still knows the red hours when Varmemodel is gone.
+            At least 100 characters long. All guards may share one.
+          default: []
+          selector:
+            entity:
+              filter:
+                - domain: input_text
     conditions:
       name: Red hours and heating season
       input:
         zone_sensor:
           name: Price zone (optional)
-          description: Varmemodel's "Price zone". Without it, red is 17–21.
+          description: >-
+            Varmemodel's "Price zone". When it is gone, the hours written down in the red-hours helper are used – without the
+            helper, red is 17–21.
           default: []
           selector:
             entity:
@@ -187,6 +201,7 @@ variables:
   switches: !input control_switches
   state_e: !input state_helper
   count_e: !input count_helper
+  sched_e: !input schedule_helper
   zone_e: !input zone_sensor
   red_state: !input red_state
   season_e: !input season_sensor
@@ -215,8 +230,28 @@ actions:
           value: 0
   - variables:
       zone_ok: "{{ zone_e not in [none, '', []] and has_value(zone_e) }}"
+      # The hours Varmemodel knows (hour index|one code per hour, today and tomorrow) – and the ones written down here
+      hours_now: "{{ state_attr(zone_e, 'schedule') if zone_ok and state_attr(zone_e, 'schedule') is string else '' }}"
+      hours_kept: "{{ states(sched_e) if sched_e not in [none, '', []] and has_value(sched_e) else '' }}"
+  - if:
+      - condition: template
+        value_template: "{{ sched_e not in [none, '', []] and hours_now != '' and hours_now != hours_kept }}"
+    then:
+      - action: input_text.set_value
+        continue_on_error: true
+        target:
+          entity_id: "{{ sched_e }}"
+        data:
+          value: "{{ hours_now }}"
+  - variables:
+      # The code of this hour in the hours written down; empty when they do not reach this far
+      code: >-
+        {% set p = hours_kept.split('|') %}
+        {% set i = (now().timestamp() // 3600) | int - p[0] | int(0) %}
+        {{ p[1][i] if p | length == 2 and 0 <= i < p[1] | length else '' }}
       rod: >-
-        {{ is_state(zone_e, red_state) if zone_ok else now().hour in [17, 18, 19, 20] }}
+        {% if zone_ok %}{{ is_state(zone_e, red_state) }}{% elif code in ['r', 'y', 'g'] %}{{ code == 'r' }}
+        {% else %}{{ now().hour in [17, 18, 19, 20] }}{% endif %}
       season_ok: "{{ season_e not in [none, '', []] and has_value(season_e) }}"
       fyring: >-
         {% if season_ok %}{{ state_attr(season_e, 'varmer') if state_attr(season_e, 'varmer') in [true, false] else is_state(season_e, 'heating') }}

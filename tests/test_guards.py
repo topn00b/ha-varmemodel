@@ -35,6 +35,7 @@ def _instances() -> list[dict]:
             **common, "climates": [CLIMATE[k]], "recommended_sensor": f"sensor.{k}_anbefalet"}}})
         out.append({"id": f"vagt_{k}", "alias": f"Vagt {k}", "use_blueprint": {"path": "varmemodel/guard.yaml", "input": {
             **common, "plan_sensor": f"sensor.{k}_plan", "count_helper": f"input_number.{k}_retur", "season_sensor": "sensor.saeson",
+            "schedule_helper": "input_text.roede_timer",
             "outdoor_sensor": "sensor.ude", "emergency_climate": [CLIMATE[k]], "emergency_temperature": 30}}})
     return out
 
@@ -48,6 +49,8 @@ class House:
         self.want = lambda t, k: False  # planen vil varme
         self.hold = lambda t, k: False  # … og må i rød (»red_hold« på den anbefalede styring)
         self.red = lambda t: False
+        self.schedule: str | None = None  # prissensorens timer: »timeindeks|koder«
+        self.writes: list[str] = []  # det, der blev skrevet til vagternes fælles hjælper
         self.messages: list[str] = []
         self.minutes: dict[str, list[dt.datetime]] = {k: [] for k in SRC}
         for domain, service in (("switch", "turn_on"), ("switch", "turn_off"), ("input_text", "set_value"), ("input_number", "set_value"),
@@ -71,6 +74,8 @@ class House:
                 self.set(e, "on" if call.service == "turn_on" else "off")
             elif call.domain in ("input_text", "input_number"):
                 self.set(e, call.data["value"])
+                if e == "input_text.roede_timer":
+                    self.writes.append(call.data["value"])
             elif call.service == "set_hvac_mode":
                 self.set(e, call.data["hvac_mode"])
             else:
@@ -85,7 +90,7 @@ class House:
     def model(self, t: dt.datetime) -> None:
         if self.state("sensor.zone") == "unavailable":
             return
-        self.set("sensor.zone", "red" if self.red(t) else "green")
+        self.set("sensor.zone", "red" if self.red(t) else "green", **({"schedule": self.schedule} if self.schedule else {}))
         if self.alive and t.minute in (2, 17, 32, 47):
             self.fresh()
         for k in SRC if self.alive and t.minute % 5 == 2 else ():
@@ -130,6 +135,7 @@ async def house(hass: HomeAssistant, freezer, tmp_path):  # noqa: ANN001, ANN201
     freezer.move_to(at(8))
     x = House(hass, freezer)
     x.set("sensor.zone", "green")
+    x.set("input_text.roede_timer", "unknown")
     x.set("sensor.saeson", "heating", varmer=True)
     x.set("sensor.ude", 2.0)
     for k in SRC:
@@ -199,3 +205,31 @@ async def test_without_the_integration_the_guard_heats_but_not_in_the_evening_pe
     assert house.heated("loft", at(15), at(15, 15)) == 0  # det første kvarter kan være en genstart
     assert house.heated("loft", at(15, 25), at(17)) == 95 and house.heated("loft", at(17, 5), at(20, 55)) == 0
     assert house.heated("loft", at(21, 5), at(21, 30)) == 25
+
+
+def _codes(red: set[int], hours: int = 24) -> str:
+    return f"{int(at(0).timestamp() // 3600)}|" + "".join("r" if h in red else "y" for h in range(hours))
+
+
+async def test_the_guard_remembers_the_red_hours_without_the_integration(house: House) -> None:
+    """Er Varmemodel væk, er prissensoren det også. Vagten har selv skrevet timerne ned og varmer ikke i rød – heller ikke uden
+    for kl. 17–21, som den før gik ud fra (halvdelen af de røde timer lå andre steder)."""
+    house.red = lambda t: t.hour in (10, 11)
+    house.schedule = _codes({10, 11})
+    house.want = lambda t, k: True
+    await house.run(at(8, 50), at(13, 0), lambda t: house.gone() if t == at(9, 30) else None)
+    assert house.writes == [_codes({10, 11})]  # skrevet én gang, ikke hvert femte minut
+    for k in SRC:
+        assert house.heated(k, at(9, 50), at(10)) == 10  # nøddriften er i gang
+        assert house.heated(k, at(10, 1), at(12)) == 0, k
+        assert house.heated(k, at(12, 1), at(13)) == 59
+    # kl. 17–21 er ikke rød den dag: der varmes
+    await house.run(at(16, 50), at(18, 0))
+    assert house.heated("gulv", at(17), at(18)) == 60
+
+
+async def test_old_red_hours_are_not_trusted(house: House) -> None:
+    """De nedskrevne timer rækker højst til i morgen. Er de løbet ud, gælder kl. 17–21 igen."""
+    house.set("input_text.roede_timer", f"{int(at(0).timestamp() // 3600) - 48}|" + "y" * 48)
+    await house.run(at(15), at(18, 0), lambda t: house.gone() if t == at(15) else None)
+    assert house.heated("loft", at(15, 25), at(17)) == 95 and house.heated("loft", at(17, 5), at(18)) == 0
