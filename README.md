@@ -127,7 +127,9 @@ For hver vandbåren varmekilde laves en plan for de næste op til 36 timer, hver
 
 **Forsigtighed ved kulde:** er vejrudsigten mere end 1 °C koldere end det laveste, varmetabet er målt ved, regnes der med så mange % større varmetab, og rummenes margen hæves 0,2 °C. Standard er 10 %, og 0 slår det fra.
 
-**Luft-luft i planen:** en luft-luft-varmepumpe får sin egen plan i kWh el pr. time, fordi rummene lærer grader pr. kWh el. Varmen måles ikke, så der er intet husbehov at fordele. Planen varmer kun så meget, at rummene holder gulv + komfort + usikkerhed (+ forvarmning før blokeringer), i de billigste timer før behovet. Der varmes aldrig i blokerede timer, og aldrig så meget, at et rum kommer over sit loft. Loftet sættes pr. rum som *Maks.-temperatur (loft)* i rummets opsætning; er et rum allerede over loftet, varmes der ikke, før det er faldet. Kilden får sensorerne *Plan nu*, *Plan pris* og *Anbefalet styring*. Den anbefalede styring holder mindst 60 min. tændt og 30 min. slukket og viser et setpunkt (loftet minus 0,5 °C), som enheden selv regulerer efter. Laveste og højeste el pr. time lærer planen af kildens egne driftstimer.
+**Luft-luft i planen:** en luft-luft-varmepumpe får sin egen plan i kWh el pr. time, fordi rummene lærer grader pr. kWh el. Varmen måles ikke, så der er intet husbehov at fordele. Planen varmer kun så meget, at rummene holder gulv + komfort + usikkerhed (+ forvarmning før blokeringer), i de billigste timer før behovet. Der varmes aldrig i blokerede timer, og aldrig så meget, at et rum kommer over sit loft. Loftet sættes pr. rum som *Maks.-temperatur (loft)* i rummets opsætning; er et rum allerede over loftet, varmes der ikke, før det er faldet. Kilden får sensorerne *Plan nu*, *Plan pris* og *Anbefalet styring*. Den anbefalede styring holder mindst 60 min. tændt og 30 min. slukket – en time, når planen selv har valgt at stoppe (0.100.0) – og viser et setpunkt (loftet minus 0,5 °C), som enheden selv regulerer efter. Hvor meget el en time kan tage, lærer planen af kildens egne hele driftstimer ved samme udetemperatur (*evnen*, 0.100.0, se nedenfor); indtil der er mindst otte, gælder stigens målte trin.
+
+**Evnen (0.100.0):** en luft-luft-varmepumpe er en termostat. Er luften ved den varm nok, skruer den selv ned, uanset hvilket trin stigen beder om – så »watt pr. trin« siger ikke, hvad der kommer i en bestemt time. Planen regner derfor med det, kilden har brugt i de seneste hele driftstimer ved samme udetemperatur. Om den kan mere, afgør målingerne: bad planen om klart mere (over 25 %), og kom der mere, er det planens højeste; kom der ikke mere, er timen on eller off. Er der aldrig bedt om mere ved den temperatur, prøves det med stigens tal. Timerne læses af timestatistikken (45 døgn, et par gange i døgnet) og kan ses på *Plan nu* (`evne`).
 
 **Varmecentral (valgfri):** vælg rumføleren i et uopvarmet rum (kælder/teknikrum), som kun varmes af tab fra varmeinstallationen. Rummets tab til jorden, *varmetab (W/K)* × (rum − jordtemperatur), er spildvarme, som varmemåleren tæller med. Det trækkes fra, før husets eget varmetab fittes, og planen lægger det til behovet med rummets snit de seneste 7 døgn. Tabet holdes fast (sæt det ud fra U·A for vægge, gulv og dør), fordi det ikke kan skilles fra husets tab med få data. Et frit fit af begge vises som diagnose (`plant_room_free_fit`) og markeres brugbart først ved ≥ 40 blokke, ≥ 3 K spredning og |korrelation| < 0,7. Et varmere teknikrum betyder mere tab; bedre isolerede rør og beholdere sænker det.
 
@@ -259,6 +261,12 @@ Attributten `flow_search` viser `værn` (opstart/stopværn og målet), `startlø
 - **Ændringslog.** En ændret indstilling og en ny udgave noteres med tid, fra og til, uden at du gør noget. Første gang begynder loggen med det, Home Assistants historik husker (normalt de seneste to uger). Den står på fanen Energitiltag.
 - **Før og efter – for alt, der blev ændret.** Tabellen har nu én række pr. dato og varmekilde: tiltagene fra kalenderen, indstillingerne og udgaverne, målt sammen på måletavlens døgn. Det, der blev stillet tilbage samme dag, tæller ikke.
 - **Kan det ses?** Samme regning lagt på husets øvrige datoer giver også udslag, uden at noget blev ændret. Er virkningen ikke større end det dobbelte af deres spredning, står der »kan ikke ses endnu« og hvor stor husets egen støj er. Procenterne får kun farve, når de er større. Før var de røde og grønne fra tredje døgn.
+
+**0.100.0:** Luft-luft: planen bestiller det, varmepumpen kan bruge – og en kort pause er ingen pause.
+
+- **Evnen læres af egne timer.** Planen kunne bestille fire gange så meget el i de billigste timer, som enheden brugte. Så lovede den rummene varme, der ikke kom, og regnede prisen for højt. Genafspillet på 14 gemte døgn rammer bestillingen 91 % mod 80 %, og forudsigelsen for rummet ved enheden bliver bedre (0,50 mod 0,58 °C seks timer frem).
+- **Ingen korte pauser.** Planen regnes om hvert kvarter, og to næsten lige gode timer kan bytte plads. Kører varmepumpen, og er der varme i den næste time, kører den også resten af denne. Vælger planen selv at stoppe, holder pausen mindst en time. Blokeringer, pausen ved toppen, nødvarme og »jeg fryser« er som før.
+- **Nødvarmen kan starte når som helst i timen.** »Ingen start lige før en blokering« gjaldt også midt i en blokering, så nødvarmen ventede til næste time, hvis den kom i den sidste halvdel.
 
 **0.82.0:** Ny valgliste for en luft-luft-kilde: **»Varmest ved enheden«** – hvor varmt der højst må blive ved føleren ved enheden, i rummets egne grader. Stigens højeste setpunkt regnes ud af valget (minus den lærte dybde), så varmepumpen kan holde rummet ved enheden varmt nok til at forsyne de rum, den varmer for gennem ventilationen – uden at brugeren skal oversætte det til et setpunkt. Uden valg gælder »Højeste setpunkt« som før.
 
@@ -635,7 +643,7 @@ Planen bruger stigens lærte virkning pr. trin (°C pr. kWh el): giver de høje 
 
 Reglerne:
 - aldrig varme i blokerede timer; slukker straks
-- mindst 60 min. tændt og 30 min. slukket
+- mindst 60 min. tændt og 30 min. slukket (luft-luft: en time, når planen selv har valgt at stoppe)
 - højst én ændring pr. 15 min.
 - fremløbsmålet holdes mindst 15 minutter og ændres med mindst 1 °C
 

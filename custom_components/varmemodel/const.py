@@ -432,10 +432,13 @@ AIR_ANCHOR_HYST = 0.1  # ankeret flytter først, når føleren er så langt forb
 # følerne, mens den kører (»løftet«), og hvad den trækker på laveste trin (planens mindste el pr. time).
 AIR_MIN_ON = 3600  # en start kører mindst så længe (før 30 min.)
 AIR_MIN_OFF = 1800  # et stop varer mindst så længe (før 15 min.)
+AIR_PLAN_OFF = 3600  # … og har planen selv valgt at stoppe (ikke en blokering, ikke for varmt ved enheden), mindst en time (0.100.0)
 AIR_REST_MIN_ON = 1800  # … men er der varmt nok ved enheden (den ville stoppe selv), må pausen komme efter en halv time
 # En pause ved toppen holder mindst så længe, også når et rum begynder at mangle varme imens (0.78.0): et rum, der vipper om
 # sin grænse, gav ellers pauser på en halv time og korte kørsler. Er føleren faldet til startgrænsen, må den starte før
 AIR_REST_MIN_OFF = 3600
+# Kildens evne (0.100.0, ``capacity``): el pr. hel driftstime læses af timestatistikken så langt tilbage og så tit
+AIR_CAP_DAYS, AIR_CAP_EVERY = 45, 6 * 3600
 # En start så tæt på en blokering springes over (0.78.0): varmepumpen når ikke en rigtig kørsel, før den skal slukkes igen
 AIR_PRE_BLOCK_MIN = 1800
 AIR_STOP_MIN_N = 3  # så mange af varmepumpens egne stop skal være set, før dybden regnes for lært

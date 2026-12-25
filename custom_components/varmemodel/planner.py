@@ -1734,8 +1734,13 @@ def make_air_plan(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 0
                   past_q: list[float] | None = None, label: Callable[[int], str] | None = None,
                   preload: float = 0.0, comfort: float = 0.0, red_allowance: float = 0.0, economy: float = 0.0,
                   eff_curve: list[tuple[float, float]] | None = None, red_spans: list[tuple[int, int]] | None = None,
-                  hold_hours: set[int] | None = None, near_prev: bool = False, running: bool = False) -> Plan:
+                  hold_hours: set[int] | None = None, near_prev: bool = False, running: bool = False,
+                  e_band: list[tuple[float, float]] | None = None) -> Plan:
     """Plan for en luft-luft-varmepumpe: regnet på to måder, og den billigste, der holder rummene, bruges (0.71.0).
+
+    ``e_band`` (0.100.0): kildens evne time for time – (typisk, højeste) kWh el, den har brugt i hele driftstimer ved timens
+    udetemperatur (``capacity``). Med den bestiller planen aldrig mere, end varmepumpen har vist, den kan bruge; uden den
+    gælder ``e_min``/``e_max`` i alle timer.
 
     ``running`` (0.72.0): varmepumpen kører nu. Huller mellem to kørsler i samme frie periode – også fra »kører nu« til
     planens næste kørsel – fyldes med laveste effekt, når det er billigere end at stoppe og starte igen (``_air_join_runs``).
@@ -1748,7 +1753,7 @@ def make_air_plan(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 0
     afhænger af priserne, blokeringerne og vejret – så planen regner begge og vælger (se ``AIR_NEAR_GAIN_KR``).
     ``near_prev``: »tæt på behovet« blev valgt sidst. ``Plan.method`` viser valget med begge planers tal."""
     kw: dict[str, Any] = dict(past_q=past_q, label=label, preload=preload, comfort=comfort, red_allowance=red_allowance,
-                              economy=economy, eff_curve=eff_curve, red_spans=red_spans, hold_hours=hold_hours)
+                              economy=economy, eff_curve=eff_curve, red_spans=red_spans, hold_hours=hold_hours, e_band=e_band)
     a = _air_plan_once(hours, rooms, e_min, e_max, **kw)
     if not a.hours or a.el_kwh <= 0:
         return a
@@ -1772,7 +1777,43 @@ def make_air_plan(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 0
     if pick is b:
         head, _, rest = pick.reason.partition(" – ")
         pick.reason = f"{head} – {grund}" + (f" – {rest}" if rest else "")
-    return _air_join_runs(pick, hours, rooms, e_min, e_max, pick is b, grund if pick is b else None, kw, running)
+    pick, seed = _air_bridge(pick, hours, rooms, e_min, e_max, pick is b, kw, running)
+    return _air_join_runs(pick, hours, rooms, e_min, e_max, bool(pick.method and pick.method["valg"] == "behov"),
+                          grund if (pick.method or {}).get("valg") == "behov" else None, kw, running, seed)
+
+
+def _over_cap(rooms: list[PlanRoom], alt: Plan, pick: Plan) -> bool:
+    """Kommer et rum over sit loft (eller længere over) i ``alt`` end i ``pick``?"""
+    return any(t > r.t_max + 1e-6 and t > b_ + 1e-6 for r in rooms if r.t_max is not None
+               for t, b_ in zip(alt.rooms.get(r.name) or [], pick.rooms.get(r.name) or []))
+
+
+def _air_bridge(pick: Plan, hours: list[PlanHour], rooms: list[PlanRoom], e_min: float, e_max: float, near: bool,
+                kw: dict[str, Any], running: bool) -> tuple[Plan, dict[int, float]]:
+    """En kort pause er ingen pause (0.100.0): kører varmepumpen nu, og har planen varme i den næste time, kører den også
+    resten af denne. Planen regnes om hvert kvarter, og to næsten lige gode timer kan bytte plads fra gang til gang – så blev
+    varmepumpen slukket og tændt igen efter 30–45 minutter. Varmen er ikke spildt: der skal mindre til bagefter.
+
+    Ikke når et rum så kommer over sit loft (der er ikke plads til varmen – så er det en rigtig pause), og ikke hen over en
+    blokering. Giver planen og det el, der ligger fast i den første time (til ``_air_join_runs``)."""
+    if not running or len(hours) < 2 or hours[0].blocked or hours[1].blocked:
+        return pick, {}
+    if pick.hours[0]["heat_kw"] > 0 or pick.hours[1]["heat_kw"] <= 0:
+        return pick, {}
+    seed = {0: _air_low(kw, 0, e_min)}
+    alt = _air_plan_once(hours, rooms, e_min, e_max, near=near, seed=seed, **kw)
+    if _over_cap(rooms, alt, pick):
+        return pick, {}
+    alt.method = {**(pick.method or {}), "bro": round(alt.cost_kr - pick.cost_kr, 1)}
+    head, _, rest = alt.reason.partition(" – ")
+    alt.reason = f"{head} – kører videre til næste time i stedet for en kort pause" + (f" – {rest}" if rest else "")
+    return alt, seed
+
+
+def _air_low(kw: dict[str, Any], i: int, e_min: float) -> float:
+    """Det, varmepumpen typisk bruger i time ``i``, når den kører (evnen, ellers laveste el pr. time)."""
+    e_band = kw.get("e_band")
+    return float(e_band[i][0]) if e_band and i < len(e_band) else e_min
 
 
 def air_starts(q: list[float], hours: list[PlanHour], running: bool = False) -> int:
@@ -1808,7 +1849,7 @@ def _air_gap(q: list[float], hours: list[PlanHour], running: bool) -> tuple[int,
 
 
 def _air_join_runs(pick: Plan, hours: list[PlanHour], rooms: list[PlanRoom], e_min: float, e_max: float, near: bool,
-                   grund: str | None, kw: dict[str, Any], running: bool) -> Plan:
+                   grund: str | None, kw: dict[str, Any], running: bool, base: dict[int, float] | None = None) -> Plan:
     """Sammenhængende drift (0.72.0 – brugeren 7/12-2026: varmepumpen »tænder og slukker hele tiden, det er dårligt for
     den – stigen skal finde et fornuftigt leje at holde den nødvendige temperatur, særligt hvis strømmen er billig«).
 
@@ -1823,27 +1864,27 @@ def _air_join_runs(pick: Plan, hours: list[PlanHour], rooms: list[PlanRoom], e_m
         return pick
     short = lambda p: sum(float(x.get("under") or 0.0) for x in p.problems)  # noqa: E731
     s0, n0 = short(pick), air_starts(q0, hours, running)
-    seed: dict[int, float] = {}
+    seed: dict[int, float] = dict(base or {})
     best: tuple[Plan, float, int, dict[int, float]] | None = None
     cur = q0
     for _ in range(len(q0)):
         gap = _air_gap(cur, hours, running)
         if gap is None:
             break
-        seed = {**seed, **{j: e_min for j in range(gap[0], gap[1])}}
+        seed = {**seed, **{j: _air_low(kw, j, e_min) for j in range(gap[0], gap[1])}}
         alt = _air_plan_once(hours, rooms, e_min, e_max, near=near, seed=seed, **kw)
         cur = [float(h["heat_kw"]) for h in alt.hours]
         extra = round(alt.cost_kr - pick.cost_kr, 1)
         if extra > AIR_START_KR * n0 + 1e-9:
             break  # dyrere end alle planens starter tilsammen: flere fyldte huller kan ikke betale sig
-        over = any(t > r.t_max + 1e-6 and t > b_ + 1e-6 for r in rooms if r.t_max is not None
-                   for t, b_ in zip(alt.rooms.get(r.name) or [], pick.rooms.get(r.name) or []))
+        over = _over_cap(rooms, alt, pick)
         saved = n0 - air_starts(cur, hours, running)
         if saved > 0 and not over and short(alt) <= s0 + 0.05 and extra <= AIR_START_KR * saved + 1e-9:
             best = (alt, extra, saved, dict(seed))
     if best is None:
         return pick
     alt, extra, saved, used = best
+    used = {j: v for j, v in used.items() if j not in (base or {})} or used
     lab = kw.get("label") or (lambda ts: f"om {(ts - hours[0].ts) // 3600} t")
     clk = lambda ts: lab(ts).split("kl. ")[-1]  # noqa: E731
     a_, b_ = min(used), max(used) + 1
@@ -1862,8 +1903,11 @@ def _air_plan_once(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 
                    past_q: list[float] | None = None, label: Callable[[int], str] | None = None,
                    preload: float = 0.0, comfort: float = 0.0, red_allowance: float = 0.0, economy: float = 0.0,
                    eff_curve: list[tuple[float, float]] | None = None, red_spans: list[tuple[int, int]] | None = None,
-                   hold_hours: set[int] | None = None, near: bool = False, seed: dict[int, float] | None = None) -> Plan:
+                   hold_hours: set[int] | None = None, near: bool = False, seed: dict[int, float] | None = None,
+                   e_band: list[tuple[float, float]] | None = None) -> Plan:
     """Plan for en luft-luft-varmepumpe i kWh el pr. time (rummodellerne lærer grader pr. kWh el).
+
+    ``e_band`` (0.100.0): laveste og højeste el for hver time for sig – det, kilden har vist, den kan (se ``make_air_plan``).
 
     ``seed`` (0.72.0): el, der ligger fast i bestemte timer, før planen lægger resten (time → kWh el; blokerede timer springes
     over) – bruges til at regne planen med varmepumpen kørende videre på laveste effekt (``_air_join_runs``).
@@ -1917,10 +1961,14 @@ def _air_plan_once(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 
     for h in hours:
         run = run + 1 if h.blocked else 0
         pre.append(min(PRELOAD_MAX, max(preload, 0.0) * run / 6))
+    known = e_band is not None and len(e_band) == n
+    low = [float(b[0]) for b in e_band] if known and e_band else [e_min] * n
+    top = [max(float(b[0]), float(b[1])) for b in e_band] if known and e_band else [e_max] * n
+    part = lambda j: low[j] if q[j] == 0 else min(AIR_STEP, top[j] - q[j])  # noqa: E731 – den næste portion i timen
     q = [0.0] * n
     for j, v in (seed or {}).items():
         if 0 <= j < n and not hours[j].blocked:
-            q[j] = min(max(float(v), 0.0), e_max)
+            q[j] = min(max(float(v), 0.0), top[j])
     free = [i for i, h in enumerate(hours) if not h.blocked]
     planned = [r for r in rooms if r.t_min > -50]
     capped = [r for r in rooms if r.t_max is not None]
@@ -2044,7 +2092,7 @@ def _air_plan_once(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 
         (0.71.0) og – når stigens virkning er lært – ved det trin, portionen lander på."""
         if not use_eff:
             return hours[j].price / fo[j]
-        a = e_min if q[j] == 0 else min(AIR_STEP, e_max - q[j])
+        a = part(j)
         gain = (qe(q[j] + a) - qe(q[j])) / a if a > 0 else 0.0
         return hours[j].price / max(gain * fo[j], 0.05)
 
@@ -2066,7 +2114,7 @@ def _air_plan_once(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 
         b = after[i_bad]
         lo = b if b is not None and all(view[r.name][j] < need_at(r, j, tg) for j in range(b, i_bad)) else 0
         # Billigste frie time før behovet; ved samme pris den seneste (stabil sortering af en omvendt liste)
-        cands = sorted((j for j in reversed(free) if lo <= j <= i_bad and j not in full and q[j] < e_max - 1e-9), key=mcost)
+        cands = sorted((j for j in reversed(free) if lo <= j <= i_bad and j not in full and q[j] < top[j] - 1e-9), key=mcost)
         if near and len(cands) > 1 and budget[0] > 0:
             # Tæt på behovet: varme lagt længe før behovet er delvist væk, når den skal bruges (rummets afkøling og naboerne
             # afgør hvor meget) – så portionen lægges, hvor den dækker mest af det, rummene mangler, pr. krone. Ved lige
@@ -2074,7 +2122,7 @@ def _air_plan_once(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 
             lack0 = lack(view, tg)
             score: dict[int, float] = {}
             for j in cands:
-                a = e_min if q[j] == 0 else min(AIR_STEP, e_max - q[j])
+                a = part(j)
                 q[j] += a
                 got = lack0 - lack(seen(sim_q()), tg)
                 q[j] -= a
@@ -2092,7 +2140,7 @@ def _air_plan_once(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 
         if by_air and i_bad in cands and q[i_bad] == 0:
             cands = [i_bad, *(j for j in cands if j != i_bad)]
         for j in cands:
-            a = e_min if q[j] == 0 else min(AIR_STEP, e_max - q[j])
+            a = part(j)
             q[j] += a
             sim2 = sim_q()
             if capped and new_over_cap(sim2, sim):
@@ -2129,13 +2177,13 @@ def _air_plan_once(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 
                        if may_hold(i) and i not in lost and t < hold_lim(r, i) - 0.05), default=None)
             if bad is None:
                 break
-            j = hold_pick(hours, bad, [k for k in range(bad + 1) if may_hold(k) and q[k] < e_max - 1e-9 and (bad, k) not in dead])
+            j = hold_pick(hours, bad, [k for k in range(bad + 1) if may_hold(k) and q[k] < top[k] - 1e-9 and (bad, k) not in dead])
             if j is None:
                 if not hours[bad].emergency:
                     break
                 lost.add(bad)
                 continue
-            a = e_min if q[j] == 0 else min(AIR_STEP, e_max - q[j])
+            a = part(j)
             q[j] += a
             sim2 = sim_q()
             if capped and new_over_cap(sim2, sim):
@@ -2289,8 +2337,9 @@ def air_plan_from_dump(d: dict[str, Any], **override: Any) -> Plan:
     kw["red_spans"] = [(a, b) for a, b in spans] if spans else None
     if kw.get("hold_hours"):
         kw["hold_hours"] = set(kw["hold_hours"])
-    if kw.get("eff_curve"):
-        kw["eff_curve"] = [tuple(x) for x in kw["eff_curve"]]
+    for k in ("eff_curve", "e_band"):
+        if kw.get(k):
+            kw[k] = [tuple(x) for x in kw[k]]
     e_min, e_max = (float(override.pop(k, d[k])) for k in ("e_min", "e_max"))
     kw.update(override)
     return make_air_plan(_hours_load(d["hours"]), _rooms_load(d["rooms"]), e_min, e_max, **kw)

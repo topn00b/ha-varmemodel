@@ -20,7 +20,7 @@ from homeassistant.core import State
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
 
-from . import aggregate as agg, ledger
+from . import aggregate as agg, capacity, ledger
 
 from .air_control import (
     AIR_WARMUP_S,
@@ -99,7 +99,10 @@ from .const import (
     AIR_LADDER_VERSION,
     AIR_LIFT_AFTER,
     AIR_LIFT_MIN_RUN,
+    AIR_CAP_DAYS,
+    AIR_CAP_EVERY,
     AIR_MIN_OFF,
+    AIR_PLAN_OFF,
     AIR_MIN_ON,
     AIR_PRIORITY,
     AIR_REF,
@@ -1472,6 +1475,30 @@ class AirControl:
                     ratios.append(on / off)
         return round((sum(ratios) / len(ratios) - 1) * 100) if ratios else None
 
+    def _capacity_sync(self, s: SourceState, start: float, end: float) -> tuple[dict[int, float], dict[int, float]]:
+        """El (kWh) og udetemperatur time for time af timestatistikken: effektmålerens middel, ellers energimålerens stigning
+        (den er ofte for grov til en enkelt time)."""
+        power, energy, out = s.conf.get(CONF_EL_POWER), s.eid(CONF_ELECTRICITY), self._id(CONF_OUTDOOR)
+        a, b = dt_util.utc_from_timestamp(start), dt_util.utc_from_timestamp(end)
+        col = lambda st, eid, k, f: {int(_ts(x["start"])): v / f for x in st.get(eid or "") or [] if (v := _num(x.get(k))) is not None}  # noqa: E731
+        mean = statistics_during_period(self.hass, a, b, {x for x in (power, out) if x}, "hour", {"power": "W", "temperature": "°C"}, {"mean"})
+        el = col(mean, power, "mean", 1000.0)
+        if not el and energy:
+            el = col(statistics_during_period(self.hass, a, b, {energy}, "hour", {"energy": "kWh"}, {"change"}), energy, "change", 1.0)
+        return el, col(mean, out, "mean", 1.0)
+
+    async def _capacity_learn(self, s: SourceState, now: float) -> None:
+        """Kildens hele driftstimer (0.100.0) – læses af statistikken et par gange i døgnet og lægges til de gemte."""
+        a = self.air.setdefault(s.sid, {})
+        had = a.get("evne") or {}
+        if now - float(had.get("t") or 0.0) < AIR_CAP_EVERY:
+            return
+        end = now // 3600 * 3600
+        el, out = await get_instance(self.hass).async_add_executor_job(self._capacity_sync, s, end - AIR_CAP_DAYS * 86400, end)
+        on = {int(k): float(m) for k, v in s.collected.items() if (m := _num((v.get("c") or {}).get("on"))) is not None}
+        asked = {int(k): float(p) for k, v in self.ledger["h"].items() if (p := _num(((v.get("s") or {}).get(s.sid) or {}).get("p"))) is not None}
+        a["evne"] = {"t": round(now), "rows": capacity.merge(had.get("rows") or [], capacity.full_hours(on, el, out, asked))}
+
     def _power_mean_sync(self, eid: str, start: float, end: float) -> float | None:
         """Snit af eleffekten (W) i perioden fra 5-minutters statistik."""
         st = statistics_during_period(self.hass, dt_util.utc_from_timestamp(start), dt_util.utc_from_timestamp(end), {eid}, "5minute",
@@ -2098,12 +2125,21 @@ class AirControl:
         if low_w and (top_w := _num(ast.get("top_w"))):
             e_min = low_w / 1000
             e_max = max(e_min + 0.05, top_w / 1000)
+        # Kildens evne (0.100.0): det, den har brugt i hele driftstimer ved timens udetemperatur – og om den gav mere, når
+        # planen bad om det. Enheden er en termostat: stigens tal pr. trin siger ikke, hvad der kommer i en bestemt time
+        try:
+            await self._capacity_learn(s, now)
+        except Exception:  # noqa: BLE001 – uden historik gælder stigens tal som før
+            _LOGGER.exception("%s: el pr. driftstime kunne ikke læses fra statistikken", s.name)
+        cap_rows = (ast.get("evne") or {}).get("rows") or []
+        if (e_band := capacity.bands(cap_rows, [h.t_out for h in hours], (e_min, e_max))) is not None:
+            e_min, e_max = min(b[0] for b in e_band), max(b[1] for b in e_band)
         # Rolig opstart: planen må højst regne med loft-trinnets lærte forbrug pr. time (så den lægger flere timer med
         # lavere effekt i stedet for at regne med de øverste trin – og forudsigelserne passer med det, stigen kører)
         curve = [tuple(x) for x in (ast.get("eff_curve") or [])]
         cap_w = ast.get("soft_cap_w")
         e_full = e_max
-        capped = self.air_setting(s, AIR_PRIORITY) != "comfort" and bool(cap_w) and len(curve) < 3
+        capped = e_band is None and self.air_setting(s, AIR_PRIORITY) != "comfort" and bool(cap_w) and len(curve) < 3
         if capped:
             # Nødløsning, indtil stigens virkning pr. trin er lært: planen regner med højst midterste trin
             e_max = max(e_min + 0.05, min(e_max, cap_w / 1000))
@@ -2142,7 +2178,7 @@ class AirControl:
                           if r.name == ref_room else r for r in plan_rooms]
         pkw = dict(past_q=past, comfort=self.setting(CONF_COMFORT_OFFSET), red_allowance=self.setting(CONF_RED_ALLOWANCE),
                    economy=self.economy_for(s), eff_curve=curve if len(curve) >= 3 else None, red_spans=self.red_spans,
-                   hold_hours=self._hold_hours(s, hours), near_prev=bool(ast.get("plan_near")),
+                   hold_hours=self._hold_hours(s, hours), near_prev=bool(ast.get("plan_near")), e_band=e_band,
                    # varmepumpen kører nu: huller frem til planens næste kørsel fyldes, når det er billigere end stop og start
                    running=run_on and bool(hours) and not hours[0].blocked)
         mk = lambda em: partial(make_air_plan, hours, plan_rooms, e_min, em, label=_clock, **pkw)  # noqa: E731
@@ -2178,6 +2214,8 @@ class AirControl:
                                     for e in [next((x for x in self.estimates.values() if x["name"] == r.name), None)] if e},
                 "rooms_band": {r.name: round(r.margin, 2) for r in show}, "caps": {r.name: r.t_max for r in show if r.t_max is not None},
                 "e_min": round(e_min, 2), "e_max": round(e_max, 2), "preload_window": p.preload,
+                # (0.100.0) det, kilden kan i timen nu – lært af så mange hele driftstimer
+                "evne": {"nu": [round(x, 2) for x in e_band[0]], "timer": len(cap_rows)} if e_band else None,
                 "comfort_offset": self.setting(CONF_COMFORT_OFFSET), "red_allowance": self.setting(CONF_RED_ALLOWANCE),
                 "economy": self.economy_for(s), "metode": p.method,
                 # (0.72.0) det, planen har trukket fra følernes måling: varmepumpens egen luft, mens den kører
@@ -2219,19 +2257,26 @@ class AirControl:
                                    f"kan starte igen ved {start_t:.1f} °C")
         want_on = (want and not rest) or hold
         # En start lige før en blokering springes over (0.78.0): varmepumpen når ikke en rigtig kørsel, før den skal slukkes
-        # igen – starten slider, og varmen fra de få minutter er lille. Ikke for varme i rød og »jeg fryser«
+        # igen – starten slider, og varmen fra de få minutter er lille. Ikke for varme i rød, nødvarme (den ligger midt i en
+        # blokering, 0.100.0) og »jeg fryser«
         skip_txt = None
-        if want_on and not prev_cmd.on and not urgent:
+        if want_on and not prev_cmd.on and not urgent and not em_hold:
             nb = block_too_close(now, [h["ts"] for h in p.hours if h["blocked"]] + [x for x, _y in self.red_spans])
             if nb is not None:
                 want_on = False
                 skip_txt = _dk_txt(f"starter ikke: blokeringen kl. {_clock_hm(nb)} er under {AIR_PRE_BLOCK_MIN // 60} min. væk")
+        # Planens eget stop holder mindst en time (0.100.0): to næsten lige gode planer kan skiftes til at ville varme nu, og så
+        # blev en pause på en halv time til flere korte kørsler. Nødvarme, varme i rød og »jeg fryser« venter ikke
+        own_stop = bool(ast.get("plan_off")) and not urgent and not em_hold
         cmd = step(prev_cmd, now, dt_util.now().date().isoformat(), want_on, None, blocked_now,
-                   min_on=AIR_REST_MIN_ON if rest else AIR_MIN_ON, min_off=AIR_MIN_OFF, min_gap=900)
+                   min_on=AIR_REST_MIN_ON if rest else AIR_MIN_ON, min_off=AIR_PLAN_OFF if own_stop else AIR_MIN_OFF, min_gap=900)
         if cmd.on:
             ast.pop("rest_on", None)
+            ast.pop("plan_off", None)
         elif rest:
             ast["rest_on"] = True
+        elif prev_cmd.on and not blocked_now:
+            ast["plan_off"] = True
         d = cmd.dump()
         d["red_hold"] = hold or em_hold  # også planens nødvarme er tilladt varme i rød (0.98.0) – ellers slukker en vagt udefra den
         d["rest"] = rest_view

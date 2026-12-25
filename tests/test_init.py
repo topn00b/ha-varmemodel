@@ -716,6 +716,84 @@ async def test_air_source_gets_plan_and_command(ha: HomeAssistant) -> None:
     assert plan_now.state == "heat" and plan_now.attributes["kind"] == "air_air"
 
 
+async def _air_house(ha: HomeAssistant, prices: list[float], room: float = 19.0, climate: str = "off"):  # noqa: ANN202
+    """Et hus med en luft-luft-kilde og ét rum, klar til planrunder. Giver (koordinatoren, kildens id, timens start)."""
+    from datetime import datetime as _dt
+
+    from homeassistant.config_entries import ConfigSubentry
+
+    h0, loc = int(time.time() // 3600 * 3600), dt_util.get_default_time_zone()
+    items = [{"t": _dt.fromtimestamp(h0 + k * 3600, loc).strftime("%Y-%m-%dT%H"), "el": x} for k, x in enumerate(prices)]
+    ha.states.async_set("sensor.pris", str(prices[0]), {"timer": items})
+    ha.states.async_set("sensor.ude", "7.0", {"state_class": "measurement"})
+    ha.states.async_set("sensor.rum_2", str(room), {"state_class": "measurement"})
+    ha.states.async_set("climate.ll", climate, {"fan_modes": ["Auto", "Low", "Mid", "High"], "preset_modes": ["none", "quiet"],
+                                                "swing_modes": ["Auto", "Up"], "temperature": 20, "fan_mode": "Low", "current_temperature": 20.0})
+    e = MockConfigEntry(domain=DOMAIN, title="Hus", version=2, data={**HOUSE, "price_entity": "sensor.pris"},
+                        subentries_data=[_sub(HYD, "source"), _sub({**AIR, "climate": "climate.ll"}, "source")])
+    e.add_to_hass(ha)
+    air = next(sid for sid, x in e.subentries.items() if x.data.get("source_type") == "air_air")
+    ha.config_entries.async_add_subentry(e, ConfigSubentry(data={"name": "Loft", "temperature": "sensor.rum_2", "heat_source": air,
+                                                                 "minimum": 19.5, "maximum": 23.5}, subentry_type="room", title="Loft", unique_id=None))
+    assert await ha.config_entries.async_setup(e.entry_id)
+    await ha.async_block_till_done()
+    c = e.runtime_data
+    c.rooms["sensor.rum_2"] = {"value": 0.4, "r2": 0.6, "extra": {"sources": {"Luft-luft": {"now": 0.7, "delayed": 0.0}}, "accuracy_6h_k": 0.3}}
+    c._recent_sync = lambda s, a, b: ({}, {})
+    return c, air, h0
+
+
+async def test_air_plan_orders_what_the_unit_has_shown_it_can_use(ha: HomeAssistant, monkeypatch) -> None:
+    """0.100.0: planen bad om 1,5 kWh el i timen, og enheden brugte 0,35 – næste gang bestiller den det, der kommer."""
+    c, air, h0 = await _air_house(ha, [0.5] * 5 + [2.0] * 19)
+    s, a = c.sources[air], c.air.setdefault(air, {})
+    a["low_w"], a["top_w"] = 300, 1500  # stigens tal pr. trin: målt på få, kolde timer
+    monkeypatch.setattr(c, "_capacity_sync", lambda s_, x, y: ({}, {}))
+    await c.async_replan()
+    assert max(h["heat_kw"] for h in c.plans[air]["hours"]) > 0.6 and c.plans[air]["evne"] is None  # intet lært: stigens tal
+    past = [h0 - k * 3600 for k in range(30, 0, -1)]
+    s.collected = {t: {"c": {"on": 60.0}} for t in past}
+    c.ledger["h"].update({str(t): {"s": {air: {"p": 1.5}}, "r": {}} for t in past[-6:]})
+    monkeypatch.setattr(c, "_capacity_sync", lambda s_, x, y: ({t: 0.35 for t in past}, {t: 7.0 for t in past}))
+    a.pop("evne")
+    await c.async_replan()
+    p = c.plans[air]
+    assert p["evne"] == {"nu": [0.35, 0.35], "timer": 29} and p["e_max"] == 0.35
+    used = [h["heat_kw"] for h in p["hours"] if h["heat_kw"] > 0]
+    assert used and max(used) <= 0.35 + 1e-9
+    # læst for nylig: statistikken læses ikke igen ved hver planrunde
+    monkeypatch.setattr(c, "_capacity_sync", lambda s_, x, y: pytest.fail("læst igen"))
+    await c.async_replan()
+    assert c.plans[air]["evne"]["timer"] == 29
+
+
+async def test_air_plans_own_stop_lasts_an_hour(ha: HomeAssistant, monkeypatch) -> None:
+    """0.100.0: planen stopper selv, og et kvarter efter vil den varme igen. Pausen holder en time – en blokerings gør ikke."""
+    c, air, _h0 = await _air_house(ha, [1.0] * 24, room=24.0, climate="heat")
+    monkeypatch.setattr(c, "_capacity_sync", lambda s_, x, y: ({}, {}))
+    await c.async_replan()
+    at = lambda s_: c.commands[air].update(since_onoff=time.time() - s_, last_change=time.time() - s_)  # noqa: E731
+
+    async def round_(room: float) -> dict:
+        ha.states.async_set("sensor.rum_2", str(room), {"state_class": "measurement"})
+        await c.async_replan()
+        await ha.async_block_till_done()
+        return c.commands[air]
+
+    c.commands[air]["on"] = True
+    at(7200)
+    assert not (await round_(24.0))["on"] and c.air[air]["plan_off"]  # varmt nok: planen stopper selv
+    at(2400)
+    d = await round_(19.0)
+    assert c.plans[air]["hours"][0]["heat_kw"] > 0 and not d["on"] and "60 min" in d["reason"]
+    at(3700)
+    assert (await round_(19.0))["on"] and "plan_off" not in c.air[air]
+    # et stop, planen ikke selv har valgt, holder 30 min. som før
+    c.commands[air]["on"] = False
+    at(2400)
+    assert (await round_(19.0))["on"]
+
+
 async def test_air_rests_at_the_top_instead_of_the_units_own_stops(ha: HomeAssistant) -> None:
     """Jævn drift (0.72.0): er der så varmt ved enheden, at varmepumpen selv ville stoppe på stigens højeste setpunkt (lært
     af dens egne stop), holder styringen pause og starter først, når der er plads til en lang kørsel. Mangler et rum varme,
@@ -5525,10 +5603,11 @@ async def test_emergency_heat_on_the_air_source_is_announced_too(ha: HomeAssista
     monkeypatch.setattr(air_runtime, "make_air_plan", plan)
     await c._air_plan(s, hours, time.time(), h0)  # noqa: SLF001
     assert not c.commands[air]["on"] and not c.commands[air]["red_hold"]
-    c.commands.pop(air)
     c.emergency_h = {h0}
-    await c._air_plan(s, hours, time.time(), h0)  # noqa: SLF001
-    assert c.commands[air]["on"] and c.commands[air]["red_hold"]
+    for minute in (2, 40):  # også sidst i timen: reglen om ingen start lige før en blokering gælder ikke midt i en (0.100.0)
+        c.commands.pop(air)
+        await c._air_plan(s, hours, h0 + 60 * minute, h0)  # noqa: SLF001
+        assert c.commands[air]["on"] and c.commands[air]["red_hold"], minute
 
 
 async def test_air_ladder_holds_the_floor_on_economy(ha: HomeAssistant) -> None:
