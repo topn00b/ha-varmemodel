@@ -182,6 +182,7 @@ from .planner import (
     estimate_room,
     floor_state,
     flow_boost_step,
+    hour_left,
     make_plan,
     merge_choices,
     simulate_rooms,
@@ -1502,7 +1503,11 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
             # Kører kilden nu? (kommandoen står på tændt, eller kompressoren kører) – en delvist fri første time bruges kun
             # som fortsættelse af en kørsel, aldrig til en ny start lige før de røde kvarterer
             comp_st = self.hass.states.get(s.eid(CONF_COMPRESSOR) or "")
-            running = bool((self.commands.get(sid) or {}).get("on")) or (comp_st is not None and comp_st.state == "on")
+            cmd_on = bool((self.commands.get(sid) or {}).get("on"))
+            running = cmd_on or (comp_st is not None and comp_st.state == "on")
+            # (0.98.0) … og står den stille, er kun resten af den igangværende time tilbage til ny varme
+            since_on = (_num(self.commands[sid].get("since_onoff")) if cmd_on else comp_st.last_changed.timestamp()) if running else None
+            hp = [replace(hh[0], left=hour_left(now, h0, since_on)), *hh[1:]] if hh and hh[0].ts == h0 else hh
             # Varmt vand planlægges først: de timer, varmepumpen laver varmt vand, rummer mindre rumvarme
             busy = None
             try:
@@ -1544,11 +1549,11 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
             eco_prev = prio == "economy" and bool(hs.get("eco_full"))
 
             def _mk(pr: str) -> Any:
-                return partial(make_plan, hh, m_eco if pr == "economy" else model, rooms, target, pause, label=_clock,
+                return partial(make_plan, hp, m_eco if pr == "economy" else model, rooms, target, pause, label=_clock,
                                **{**plan_kw, "priority": pr, "full_prev": eco_prev and pr == prio})
 
             # Planens input gemmes (kun i hukommelsen) til diagnostikken, så planen kan genkøres uden for huset
-            self.plan_inputs[sid] = (hh, m_eco if prio == "economy" else model, rooms, target,
+            self.plan_inputs[sid] = (hp, m_eco if prio == "economy" else model, rooms, target,
                                      {**plan_kw, "max_pause": pause, "full_prev": eco_prev})
             p = await self.hass.async_add_executor_job(_mk(prio))
             if prio == "economy" and p.power is not None:

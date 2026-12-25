@@ -247,6 +247,13 @@ Attributten `flow_search` viser `værn` (opstart/stopværn og målet), `startlø
 - **Elpatronen står på måletavlen** med egen linje og tæller med i gårsdagens kroner. **Varmepumpens egne stop** står ved siden af de starter, Varmemodel har bestilt.
 - »Ignorer« i tiltags-kalenderen gælder også rummodellerne. Beskeden om et koldt rum kommer kun ved det usædvanlige – også for rum, der ikke tæller med i planen. Diagnostikfilen har ingen navne fra opsætningen. `tools/replay_plan.py` kan også køre en luft-luft-plan.
 
+**0.98.0:** Planen ved, hvad klokken er – og nødvarmen får lov at køre.
+
+- **Den igangværende time er kun resten af timen.** Planen lagde varme i den, som om den var hel, så varmepumpen kunne starte få minutter før en rød periode og blive slukket igen. Står den stille midt i timen, regnes der nu kun med de kvarterer, der er tilbage, og en start skal fortsætte ind i den næste time. Kører den allerede, er intet ændret.
+- **Rød vagt respekterer nødvarmen på alle prioriteter.** Efter den længste tid uden varme giver planen nødvarme, også på økonomi, men skabelonen troede kun på tilladelsen (*red_hold* på *Anbefalet styring*) ved balance og komfort – og luft-luft-kilden meldte den ikke. Skabelonen spørger ikke længere om prioriteten: **importér den igen**, så får dine vagter rettelsen.
+- Begge vagter prøves nu minut for minut som rigtige automationer: varme i rød uden lov, nødvarme, »jeg fryser«, en plan der går i stå, og integrationen helt væk. Vagtens besked siger, at låsen slipper ved midnat – det gør den.
+- Planlæggeren er af med resterne af vente-reglen (slået fra i 0.80.0).
+
 **0.82.0:** Ny valgliste for en luft-luft-kilde: **»Varmest ved enheden«** – hvor varmt der højst må blive ved føleren ved enheden, i rummets egne grader. Stigens højeste setpunkt regnes ud af valget (minus den lærte dybde), så varmepumpen kan holde rummet ved enheden varmt nok til at forsyne de rum, den varmer for gennem ventilationen – uden at brugeren skal oversætte det til et setpunkt. Uden valg gælder »Højeste setpunkt« som før.
 
 **0.81.1:** De billige timer på økonomi er periodens billigste tredjedel af de frie timer – og aldrig en gul. (0.81.0 regnede alle grønne timer som billige; farven gives døgn for døgn, så en grøn aftentime kunne koste det dobbelte af nattens.)

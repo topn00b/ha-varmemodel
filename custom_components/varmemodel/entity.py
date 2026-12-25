@@ -22,14 +22,12 @@ class VarmemodelEntity(Entity):
         self._attr_translation_key = key
         if sub_id:
             # Hver varmekilde og hvert rum (underpunkt) har sin egen enhed under huset
-            info = DeviceInfo(
-                identifiers={(DOMAIN, f"{entry.entry_id}_{sub_id}")}, name=sub_name, manufacturer="Varmemodel",
-                model=model, entry_type=DeviceEntryType.SERVICE,
-            )
             # Træet: huset → varmekilde → rummene den varmer (enhederne er oprettet i async_setup_entry)
-            if parent := coordinator.device_ids.get(parent_sub_id) or coordinator.device_ids.get(None):
-                info["via_device_id"] = parent
-            self._attr_device_info = info
+            parent = coordinator.device_ids.get(parent_sub_id) or coordinator.device_ids.get(None)
+            self._attr_device_info = DeviceInfo(
+                identifiers={(DOMAIN, f"{entry.entry_id}_{sub_id}")}, name=sub_name, manufacturer="Varmemodel",
+                model=model, entry_type=DeviceEntryType.SERVICE, **({"via_device_id": parent} if parent else {}),
+            )
         else:
             self._attr_device_info = DeviceInfo(
                 identifiers={(DOMAIN, entry.entry_id)}, name=entry.title or entry.data.get(CONF_NAME) or DEFAULT_NAME,

@@ -1229,7 +1229,7 @@ def test_all_priorities_heat_while_it_is_cheap() -> None:
     gulvet, mens stue og gang er varme nok: alle tre trin varmer i de billige timer – ingen venter."""
     for x in ("economy", "balance", "comfort"):
         p = _open_house_case(stue=21.3, gang=21.4, bad=19.8, priority=x)
-        assert p.hours[0]["heat_kw"] > 0 and not p.hours[0].get("lukket") and not p.useful_wait
+        assert p.hours[0]["heat_kw"] > 0 and not p.hours[0].get("lukket")
         assert "varme nok" not in p.reason and "accepteres" not in p.reason
 
 
@@ -1238,7 +1238,7 @@ def test_economy_is_never_dearer_than_comfort_for_warm_rooms() -> None:
     økonomi køber ikke usikkerheden i de dyre timer)."""
     eco, bal, com = (_open_house_case(stue=21.3, gang=21.4, bad=21.2, priority=x) for x in ("economy", "balance", "comfort"))
     for p in (eco, bal):
-        assert sum(1 for x in p.hours[:6] if x["heat_kw"] > 0) >= 5 and not p.useful_wait and p.deficit == 0
+        assert sum(1 for x in p.hours[:6] if x["heat_kw"] > 0) >= 5 and p.deficit == 0
         assert p.cost_kr <= com.cost_kr
 
 
@@ -1850,3 +1850,39 @@ def test_the_replay_tool_runs_both_kinds_of_sources(tmp_path, capsys, monkeypatc
     monkeypatch.setattr("sys.argv", ["replay_plan.py", str(f), "--kilde", "2", "--sæt", "e_max=0.4", "e_min=0.2"])
     tool.main()
     assert "kWh el" in capsys.readouterr().out
+
+
+def test_the_hour_that_has_begun_only_holds_what_is_left_of_it() -> None:
+    """0.98.0: planen lagde varme i den igangværende time, som om den var hel. 17/12 og 20/12-2026 startede varmepumpen kl. 13:48
+    og blev slukket af de røde timer kl. 14 – tolv minutters kørsel. En start midt i timen skal fortsætte ind i den næste."""
+    from custom_components.varmemodel.planner import hour_left
+
+    model = SourceModel(heat_loss_w_k=100, gains_w=0, p_max=5.0, p_min=2.0, cop=(3.5, 0.05, -0.02, 0.0), emission_kw_k=0.5, flow_c0=34, flow_slope=-0.5)
+    room = PlanRoom("Kontor", t_now=20.0, t_min=20.0, heat_now=0.05, heat_delayed=0.02, cool_per_hk=0.01, margin=0.3)
+
+    def plan(left: float, running: bool, blocked: set[int]) -> list[float]:
+        hours = [PlanHour(ts=k * 3600, price=1.0 if k < 2 else 3.0, t_out=0.0, blocked=k in blocked, left=left if k == 0 else 1.0) for k in range(12)]
+        return [x["heat_kw"] for x in make_plan(hours, model, [room], 20.5, 0, running=running).hours]
+
+    red = {1, 2, 3, 4}
+    assert plan(1.0, False, red)[0] >= 2.0  # timens start: hele timen kan bruges, før de røde timer
+    assert plan(0.25, False, red)[0] == 0.0  # tolv minutter før rød: ingen start
+    assert 0.0 < plan(0.25, True, red)[0] <= 0.25 * 5.0  # kører den allerede, varmer den resten af timen
+    q = plan(0.5, False, set())
+    assert q[1] > 0 and 0.5 * 2.0 - 0.01 <= q[0] <= 0.5 * 5.0  # fortsætter den ind i næste time, må den starte nu – med det, der er tilbage
+
+    # Timens første runde (kl. :02) regner med hele timen; derefter i hele kvarterer
+    assert [hour_left(m * 60, 0, None) for m in (0, 2, 14, 17, 32, 47, 59)] == [1.0, 1.0, 1.0, 0.75, 0.5, 0.25, 0.25]
+    assert hour_left(50 * 60, 0, -7200) == 1.0 and hour_left(50 * 60, 0, 17 * 60) == 0.75  # har den kørt siden, er den tid ikke tabt
+
+
+def test_the_hour_that_has_begun_is_kept_in_the_replay_dump() -> None:
+    from custom_components.varmemodel.planner import plan_from_dump, plan_input_dump
+
+    model = SourceModel(heat_loss_w_k=100, gains_w=0, p_max=5.0, p_min=2.0, cop=(3.5, 0.05, -0.02, 0.0), emission_kw_k=0.5, flow_c0=34, flow_slope=-0.5)
+    room = PlanRoom("Kontor", t_now=20.0, t_min=20.0, heat_now=0.05, heat_delayed=0.02, cool_per_hk=0.01, margin=0.3)
+    hours = [PlanHour(ts=k * 3600, price=1.0, t_out=0.0, blocked=0 < k < 4, left=0.25 if k == 0 else 1.0) for k in range(10)]
+    d = plan_input_dump(hours, model, [room], 20.5, running=False)
+    assert d["hours"][0]["left"] == 0.25 and "left" not in d["hours"][1]
+    assert [x["heat_kw"] for x in plan_from_dump(d).hours] == [x["heat_kw"] for x in make_plan(hours, model, [room], 20.5, 0, running=False).hours]
+

@@ -2233,7 +2233,7 @@ class AirControl:
         elif rest:
             ast["rest_on"] = True
         d = cmd.dump()
-        d["red_hold"] = hold
+        d["red_hold"] = hold or em_hold  # også planens nødvarme er tilladt varme i rød (0.98.0) – ellers slukker en vagt udefra den
         d["rest"] = rest_view
         if hold and cmd.on:
             d["reason"] = _dk_txt(f"varmer i rød: et rum er mere end {self.setting(CONF_RED_ALLOWANCE):.1f} °C under gulvet")

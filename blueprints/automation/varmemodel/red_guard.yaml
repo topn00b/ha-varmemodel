@@ -4,9 +4,9 @@ blueprint:
     A safety net that lives outside Varmemodel and watches one heat source. If the heat source has heated for 5 minutes in a
     red hour without "I'm cold" being on, it is switched off on every climate entity you choose (e.g. both its cloud and its
     local entity), "Varmemodel controls" is switched off for the source (the guard blueprint gives it back after 30 minutes),
-    and one message is sent. On the priorities balance and comfort Varmemodel may heat in red itself when a room is more
-    than the red-hours allowance below its floor (the attribute red_hold on "Recommended control") – the guard leaves that
-    alone. It also checks every 5 minutes, so a failed switch-off or a restart in the middle of red is caught too.
+    and one message is sent. Varmemodel may heat in red itself when it holds the rooms (balance and comfort) or gives emergency
+    heat after the longest time without heat (every priority). It says so with the attribute red_hold on "Recommended control",
+    and the guard leaves that alone. It also checks every 5 minutes, so a failed switch-off or a restart in the middle of red is caught too.
   domain: automation
   source_url: https://github.com/topn00b/ha-varmemodel/blob/main/blueprints/automation/varmemodel/red_guard.yaml
   input:
@@ -64,15 +64,8 @@ blueprint:
             entity:
               filter:
                 - domain: [switch, input_boolean]
-        priority_select:
-          name: Priority (optional) – on balance and comfort Varmemodel may hold the rooms in red
-          default: []
-          selector:
-            entity:
-              filter:
-                - domain: select
         recommended_sensor:
-          name: Recommended control (optional) – its attribute red_hold
+          name: Recommended control – its attribute red_hold tells when Varmemodel may heat in red
           default: []
           selector:
             entity:
@@ -127,7 +120,6 @@ trigger_variables:
   t_hs: !input heating_sensor
   t_modes: !input heating_modes
   t_cold: !input im_cold
-  t_prio: !input priority_select
   t_rec: !input recommended_sensor
 
 triggers:
@@ -137,8 +129,7 @@ triggers:
       {% set cl = [t_clims] if t_clims is string else t_clims | list %}
       {% set heats = (cl | length > 0 and states(cl[0]) in t_modes) or (t_hs not in [none, '', []] and is_state(t_hs, 'on')) %}
       {% set cold = t_cold not in [none, '', []] and is_state(t_cold, 'on') %}
-      {% set hold = t_prio not in [none, '', []] and t_rec not in [none, '', []] and states(t_prio) in ['balance', 'comfort']
-         and is_state_attr(t_rec, 'red_hold', true) %}
+      {% set hold = t_rec not in [none, '', []] and is_state_attr(t_rec, 'red_hold', true) %}
       {{ is_state(t_zone, t_red) and heats and not cold and not hold }}
     for: "00:05:00"
   - trigger: time_pattern
@@ -168,8 +159,7 @@ variables:
     {% set sky5 = sky and (now() - c.last_changed).total_seconds() >= 300 %}
     {% set lokal5 = lokal and (now() - m.last_changed).total_seconds() >= 300 %}
     {% set cold = f is not none and f.state == 'on' %}
-    {% set hold = t_prio not in [none, '', []] and t_rec not in [none, '', []] and states(t_prio) in ['balance', 'comfort']
-       and is_state_attr(t_rec, 'red_hold', true) %}
+    {% set hold = t_rec not in [none, '', []] and is_state_attr(t_rec, 'red_hold', true) %}
     {{ (sky or lokal) and not cold and not hold
        and (trigger.id == 'brud' or (rod_5min and (sky5 or lokal5) and (f is none or (now() - f.last_changed).total_seconds() >= 300))) }}
 

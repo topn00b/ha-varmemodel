@@ -332,9 +332,9 @@ actions:
           notification_id: "varmemodel_guard_{{ name | slugify }}"
           title: "{{ ('Varme: nøddriften bliver (' if da else 'Heating: emergency mode stays (') ~ name ~ ')' }}"
           message: >-
-            {% if da %}Varmemodel er slået til igen 3 gange i dag og faldt ud igen. Nøddriften bliver, til du selv slår
-            »Varmemodel styrer« til.{% else %}Varmemodel has been switched on again 3 times today and fell out again. Emergency mode stays until you switch
-            "Varmemodel controls" on yourself.{% endif %}
+            {% if da %}Varmemodel er slået til igen 3 gange i dag og faldt ud igen. Nøddriften bliver til midnat – eller til du selv
+            slår »Varmemodel styrer« til.{% else %}Varmemodel has been switched on again 3 times today and fell out again. Emergency mode stays until midnight, or
+            until you switch "Varmemodel controls" on yourself.{% endif %}
   - if:
       - condition: template
         value_template: "{{ nod }}"

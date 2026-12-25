@@ -2092,6 +2092,23 @@ async def test_the_scoreboard_reads_the_heater_and_mends_days_that_were_cut(ha: 
     assert mended["kilder"][s.name]["elpatron"]["el"] == 6.0 and mended["rum"]["Stue"]["lo"] == 0.4
 
 
+async def test_the_plan_knows_how_much_of_the_hour_is_left(ha: HomeAssistant, monkeypatch) -> None:
+    """0.98.0: står varmepumpen stille midt i timen, kan planen kun lægge resten af timen – kører den, er intet tabt."""
+    from custom_components.varmemodel import coordinator as co
+
+    c, sid = await _one_room(ha)
+    asked = []
+    monkeypatch.setattr(co, "hour_left", lambda now, h0, on: asked.append((round(now - h0), on)) or (0.25 if on is None else 1.0))
+    c.commands[sid] = {"on": False, "since_onoff": time.time() - 7200, "last_change": time.time() - 7200}
+    await c.async_replan()
+    assert c.plan_inputs[sid][0][0].left == 0.25 and all(h.left == 1.0 for h in c.plan_inputs[sid][0][1:])
+    assert asked[-1][1] is None and 0 <= asked[-1][0] < 3600
+    since = time.time() - 5400
+    c.commands[sid] = {"on": True, "since_onoff": since, "last_change": since}
+    await c.async_replan()
+    assert asked[-1][1] == since and c.plan_inputs[sid][0][0].left == 1.0
+
+
 async def test_the_usual_level_covers_every_room_the_plan_can_report(ha: HomeAssistant) -> None:
     """0.97.0: et rum, der ikke er »med i planen«, men som kilden varmer for, fik ingen sædvanlig dårlig dag – så beskeden »kun det
     usædvanlige« kom om et rum, der altid ligger under sit gulv. Timer, hvor føleren var tavs, tæller ikke med."""
@@ -5403,6 +5420,48 @@ async def test_waiting_tells_what_is_missing_and_when(ha: HomeAssistant) -> None
     sun = next(x for x in w if x["tal"] == "sun")
     assert sun["har"] == 38 and sun["rum"] == 1 and now + 176 * 3600 <= sun["ventes_ts"] < now + 176 * 3600 + 86400
     assert all(x["tal"] != "heat_loss" for x in w)
+
+
+async def test_emergency_heat_is_announced_to_a_guard_outside(ha: HomeAssistant) -> None:
+    """0.98.0: efter den længste tid uden varme giver planen nødvarme, også på økonomi. ``red_hold`` på den anbefalede styring
+    siger det til en vagt udefra – for begge slags kilder. Luft-luft-kilden sagde det ikke, så vagten slukkede den."""
+    h0 = int(time.time() // 3600 * 3600)
+    c, s = await _lv_entry(ha)
+    await c.async_set_priority("economy")
+    cur = {"ts": h0, "heat_kw": 2.0, "flow": 30.0, "blocked": True, "hold": True, "nød": True}
+    await c._control_hydro(s, [cur], time.time(), h0)  # noqa: SLF001
+    assert not c.commands[s.sid]["on"] and not c.commands[s.sid]["red_hold"]  # ikke en nødtime: økonomi varmer ikke i rød
+    c.commands.pop(s.sid)
+    c.emergency_h = {h0}
+    await c._control_hydro(s, [cur], time.time(), h0)  # noqa: SLF001
+    assert c.commands[s.sid]["on"] and c.commands[s.sid]["red_hold"]
+
+
+async def test_emergency_heat_on_the_air_source_is_announced_too(ha: HomeAssistant, monkeypatch) -> None:
+    from custom_components.varmemodel import air_runtime
+    from custom_components.varmemodel.planner import Plan, PlanHour
+
+    h0 = int(time.time() // 3600 * 3600)
+    c, s, air = await _air_ref_entry(ha)
+    c.settings[f"{air}.air_priority"] = "economy"
+    # rummet er endnu over sit gulv (19,5): det er planens nødvarme på forkant, ikke den målte regel for et koldt rum
+    ha.states.async_set("sensor.rum_2", "19.8", {"state_class": "measurement"})
+    c.rooms["sensor.rum_2"] = {"value": 0.4, "r2": 0.6, "extra": {"sources": {"Luft-luft": {"now": 0.7, "delayed": 0.0}}, "accuracy_6h_k": 0.3}}
+    hours = [PlanHour(ts=h0 + k * 3600, price=9.0, t_out=0.0, blocked=True) for k in range(6)]
+
+    def plan(hs, rooms, *_a, **_k):  # noqa: ANN001, ANN002, ANN003, ANN202
+        p = Plan(hours=[{"ts": h.ts, "heat_kw": 0.5 if h.ts == h0 else 0.0, "el_kw": 0.5, "price": 9.0, "t_out": 0.0, "blocked": True,
+                         **({"nød": True} if h.ts == h0 else {})} for h in hs])
+        p.rooms = {r.name: [17.0] * len(hs) for r in rooms}
+        return p
+
+    monkeypatch.setattr(air_runtime, "make_air_plan", plan)
+    await c._air_plan(s, hours, time.time(), h0)  # noqa: SLF001
+    assert not c.commands[air]["on"] and not c.commands[air]["red_hold"]
+    c.commands.pop(air)
+    c.emergency_h = {h0}
+    await c._air_plan(s, hours, time.time(), h0)  # noqa: SLF001
+    assert c.commands[air]["on"] and c.commands[air]["red_hold"]
 
 
 async def test_air_ladder_holds_the_floor_on_economy(ha: HomeAssistant) -> None:
