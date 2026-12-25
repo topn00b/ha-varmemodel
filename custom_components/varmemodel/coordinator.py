@@ -192,7 +192,7 @@ from .pricing import Pricing
 from .stats import Stats
 from .watch import Watch
 from .weather import Weather
-from .zones import parse_schedule, schedule_string, zone_codes
+from .zones import keep_days, parse_schedule, schedule_string, zone_codes
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -1259,8 +1259,9 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
             # Rød, gul og grøn (0.47.0): døgnets billigste tredjedel grøn, dyreste rød, over prisloftet altid rød – regnet af
             # de samme priser, planen bruger (før den aktuelle time eventuelt fyldes ud nedenfor)
             if zc := zone_codes(dict(prices), self._local_day, self.price_cap()):
-                self.zone_codes = zc
-                self.air["zones"] = schedule_string(zc)
+                # Kender listen kun resten af døgnet, gælder zonerne fra det hele – de huskes hen over en genstart (0.100.2)
+                self.zone_codes = keep_days(zc, parse_schedule(self.air.get("zones")) or self.zone_codes, self._local_day)
+                self.air["zones"] = schedule_string(self.zone_codes)
             if h0 not in prices:
                 # Listen starter ofte med næste time: brug den nærmeste kendte pris for den aktuelle time
                 later = sorted(t for t in prices if t > h0)

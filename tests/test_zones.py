@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from custom_components.varmemodel.zones import next_change, parse_schedule, schedule_string, zone_at, zone_codes
+from custom_components.varmemodel.zones import keep_days, next_change, parse_schedule, schedule_string, zone_at, zone_codes
 
 DAY = 1_800_000_000 // 86400 * 86400
 
@@ -32,3 +32,20 @@ def test_schedule_now_and_next_change() -> None:
     assert zone_at(codes, set(), DAY + 7 * 3600) is None
     assert next_change(codes, set(), DAY + 100) == (DAY + 2 * 3600, "yellow")
     assert next_change(codes, {DAY + 900}, DAY + 100) == (DAY + 900, "red")
+
+
+def test_a_day_is_only_ranked_by_a_whole_day() -> None:
+    """Lige efter en genstart kendtes kun døgnets sidste tre timer (de kendte priser, der holdes, begynder nu): de blev delt i
+    grøn, gul og rød for sig, så en gul time blev rød – og en rød kunne blive gul."""
+    day = lambda ts: str(ts // 86400)  # noqa: E731
+    prices = {k * 3600: float(k % 24) for k in range(48)}
+    whole = zone_codes(prices, day)
+    assert whole[21 * 3600] == whole[22 * 3600] == whole[23 * 3600] == "r"
+    rest = {t: p for t, p in prices.items() if t >= 21 * 3600}
+    alone = zone_codes(rest, day)
+    assert alone[21 * 3600] == "g"  # det, der gik galt
+    kept = keep_days(alone, whole, day)
+    assert kept == whole  # hele i dag som før – også de timer, der er gået, så det holder i næste runde; i morgen er hel
+    assert keep_days(alone, kept, day) == whole
+    # et helt nyt døgn, og et døgn der er blevet mere fuldstændigt, bruger de nye tal
+    assert keep_days(whole, alone, day) == whole and keep_days(whole, {}, day) == whole

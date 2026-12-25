@@ -3536,6 +3536,7 @@ async def test_known_prices_are_held_when_the_source_deviates(ha: HomeAssistant)
     """Prisen skal være på plads, før planen bygger på den (0.45.0): giver priskilden – fx lige efter en genstart – en
     liste, der afviger fra de kendte timers pris (uden tariffer), holder planen de kendte priser i op til 30 min."""
     from custom_components.varmemodel.inputs import price_deviation
+    from custom_components.varmemodel.zones import schedule_string
 
     ref = {k * 3600: 2.0 + 0.1 * (k % 5) for k in range(12)}
     assert price_deviation(dict(ref), ref) is None and price_deviation({k: v + 0.01 for k, v in ref.items()}, ref) is None
@@ -3573,6 +3574,15 @@ async def test_known_prices_are_held_when_the_source_deviates(ha: HomeAssistant)
     assert [x["price"] for x in c.plans[s.sid]["hours"][:6]] == price0 and len(c.plans[s.sid]["hours"]) <= 24
     held = plan().attributes["pris_holdt"]
     assert held and 20 <= held["afvigelse_pct"] <= 35 and plan().attributes["inputs_ok"] is True
+    # … og zonerne er dem, hele døgnet gav: de kendte priser begynder ved nu, og resten af døgnet må ikke deles i tredjedele
+    # for sig (0.100.2 – en gul time blev rød efter en genstart)
+    today = c._local_day(h0)  # noqa: SLF001
+    whole = {h0 + k * 3600: "y" for k in range(-23, 24) if c._local_day(h0 + k * 3600) == today}  # noqa: SLF001
+    if min(whole) < h0:  # (kører prøven i døgnets første time, er resten af døgnet det hele)
+        c.air["zones"], c.zone_codes = schedule_string(whole), {}
+        for _round in range(2):  # også et kvarter efter
+            await c.async_replan()
+            assert plan().attributes["pris_holdt"] and {t_: z for t_, z in c.zone_codes.items() if c._local_day(t_) == today} == whole  # noqa: SLF001
     # kilden er på plads igen: holdet slipper, og de nye timer kommer med
     ha.states.async_set("sensor.pris", "2.0", {"timer": items(0.0, 30)})
     await c.async_replan()

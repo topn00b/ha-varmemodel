@@ -32,6 +32,21 @@ def zone_codes(prices: dict[int, float], day_of: Callable[[int], str], cap: floa
     return out
 
 
+def keep_days(new: dict[int, str], old: dict[int, str], day_of: Callable[[int], str]) -> dict[int, str]:
+    """Et døgn rangeres kun af et helt døgn (0.100.2). Kender prislisten færre af døgnets timer end sidst – den begynder ved nu,
+    eller de kendte priser holdes lige efter en genstart – gælder zonerne fra det fulde døgn (alle døgnets timer, så det også
+    huskes til næste runde). Ellers blev de timer, der var tilbage, delt i tredjedele for sig: en gul time blev rød, og en rød
+    kunne blive gul."""
+    days: dict[str, dict[int, str]] = {}
+    for t, z in old.items():
+        days.setdefault(day_of(t), {})[t] = z
+    out = dict(new)
+    for d in {day_of(t) for t in new}:
+        if len(days.get(d) or {}) > sum(1 for t in new if day_of(t) == d):
+            out.update(days[d])
+    return out
+
+
 def schedule_string(codes: dict[int, str]) -> str | None:
     """Zonerne som 'TIMEINDEKS|koder' (timer siden 1970 i UTC, én kode pr. time) – samme form som en tidsplan-entitet, så
     automationer, der læser den form, kan bruge Varmemodels zoner. Kun det sammenhængende stykke fra første time."""
