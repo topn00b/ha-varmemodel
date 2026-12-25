@@ -233,7 +233,7 @@ def test_before_after_on_scoreboard_numbers() -> None:
     days.update({f"2026-01-{d:02d}": raw(9.0, 1.5) for d in range(12, 20)})
     r = beforeafter.compare(days, "2026-01-11", "Gulvvarme", ["Bad", "Stue"])
     assert r["status"] == "ok" and r["døgn_før"] == 10 and r["døgn_efter"] == 8
-    assert r["el_gd"] == {"før": 1.2, "efter": 0.9, "pct": -25} and r["kr_gd"]["pct"] == -25
+    assert r["el_gd"] == {"før": 1.2, "efter": 0.9, "pct": -25, "grænse": None} and r["kr_gd"]["pct"] == -25
     assert r["rum"]["Bad"]["under_t"] == {"før": 6.0, "efter": 1.5, "pct": -75} and "Stue" not in r["rum"]
     assert r["leveret"]["før"] == 90 and r["fanget"]["efter"] == 50
     # for få døgn på den ene side: ingen tal; døgn uden pris tæller kun i el pr. graddag

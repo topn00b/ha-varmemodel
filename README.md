@@ -254,6 +254,12 @@ Attributten `flow_search` viser `værn` (opstart/stopværn og målet), `startlø
 - Begge vagter prøves nu minut for minut som rigtige automationer: varme i rød uden lov, nødvarme, »jeg fryser«, en plan der går i stå, og integrationen helt væk. Vagtens besked siger, at låsen slipper ved midnat – det gør den.
 - Planlæggeren er af med resterne af vente-reglen (slået fra i 0.80.0).
 
+**0.99.0:** Varmemodel viser selv, hvad der blev ændret – og om det kan ses.
+
+- **Ændringslog.** En ændret indstilling og en ny udgave noteres med tid, fra og til, uden at du gør noget. Første gang begynder loggen med det, Home Assistants historik husker (normalt de seneste to uger). Den står på fanen Energitiltag.
+- **Før og efter – for alt, der blev ændret.** Tabellen har nu én række pr. dato og varmekilde: tiltagene fra kalenderen, indstillingerne og udgaverne, målt sammen på måletavlens døgn. Det, der blev stillet tilbage samme dag, tæller ikke.
+- **Kan det ses?** Samme regning lagt på husets øvrige datoer giver også udslag, uden at noget blev ændret. Er virkningen ikke større end det dobbelte af deres spredning, står der »kan ikke ses endnu« og hvor stor husets egen støj er. Procenterne får kun farve, når de er større. Før var de røde og grønne fra tredje døgn.
+
 **0.82.0:** Ny valgliste for en luft-luft-kilde: **»Varmest ved enheden«** – hvor varmt der højst må blive ved føleren ved enheden, i rummets egne grader. Stigens højeste setpunkt regnes ud af valget (minus den lærte dybde), så varmepumpen kan holde rummet ved enheden varmt nok til at forsyne de rum, den varmer for gennem ventilationen – uden at brugeren skal oversætte det til et setpunkt. Uden valg gælder »Højeste setpunkt« som før.
 
 **0.81.1:** De billige timer på økonomi er periodens billigste tredjedel af de frie timer – og aldrig en gul. (0.81.0 regnede alle grønne timer som billige; farven gives døgn for døgn, så en grøn aftentime kunne koste det dobbelte af nattens.)

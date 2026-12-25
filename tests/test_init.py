@@ -2109,6 +2109,73 @@ async def test_the_plan_knows_how_much_of_the_hour_is_left(ha: HomeAssistant, mo
     assert asked[-1][1] == since and c.plan_inputs[sid][0][0].left == 1.0
 
 
+async def test_changed_settings_and_new_versions_are_logged_with_their_effect(ha: HomeAssistant) -> None:
+    """0.99.0 (brugeren 20/12-2026: »så det er modellen og ikke dig«): en ændret indstilling og en ny udgave står i loggen med
+    fra og til, på dansk, og måles før/efter på måletavlens døgn – samlet pr. dato og varmekilde med kalenderens tiltag."""
+    from custom_components.varmemodel.sensor import MeasuresSensor
+
+    c, sid = await _one_room(ha)
+    s = c.sources[sid]
+    assert not c.changes
+    await c.async_set_setting("comfort_offset", 0.5)
+    await c.async_set_priority("comfort")
+    await c.async_set_flag("im_cold", True)  # en handling med udløb er ikke en indstilling
+    assert [(x["hvad"], x["fra"], x["til"], x["kilde"]) for x in c.changes] == [
+        ("Rum må svinge over gulvet med", c.changes[0]["fra"], 0.5, None), ("Prioritet", c.changes[1]["fra"], "comfort", None)]
+    r = c.rooms_cfg[0]
+    c.settings[f"{r['subentry_id']}.room_floor"] = 21.0
+    c.settings[f"{sid}.circulation_stop"] = True
+    await c._save()  # noqa: SLF001
+    assert [(x["hvad"], x["kilde"]) for x in c.changes[2:]] == [("Stue: gulv", s.name), (c.changes[3]["hvad"], s.name)] and c.changes[3]["hvad"][0].isupper()
+    data = await c.store.async_load()
+    assert len(data["changes"]) == 4 and data["sw_seen"] == c._sw  # noqa: SLF001
+    # en ny udgave ved næste start
+    c.changes.clear()
+    c._note_version("0.1.0")  # noqa: SLF001
+    assert [(x["art"], x["fra"], x["til"]) for x in c.changes] == [("udgave", "0.1.0", c._sw)]  # noqa: SLF001
+    # virkningen: loggen flyttes ti døgn tilbage, og måletavlen får døgn på begge sider
+    day = lambda i: (dt_util.now().date() - timedelta(days=i)).isoformat()  # noqa: E731
+    c.changes[0]["t"] = time.time() - 10 * 86400
+    raw = {"kilder": {s.name: {"c": {"el": 10.0, "kr": 20.0, "el_snit": 24.0, "el_billigst": 16.0}, "bestilt": 40.0, "leveret": 38.0, "timer": 24}},
+           "rum": {}, "gd": 10.0, "gd_n": 24}
+    c.ledger["d"] = {day(i): {"sc": {**raw, "gd": 10.0 + i % 3}} for i in range(1, 40)}
+    c.measures = [{"navn": "Ny dør", "dato": day(10), "kilde": s.name}]
+    c._change_rows()  # noqa: SLF001
+    row = MeasuresSensor(c).extra_state_attributes["ændringer"][0]
+    assert (row["dato"], row["kilde"], row["tiltag"], row["ændret"]) == (day(10), s.name, ["Ny dør"], [f"Varmemodel 0.1.0 → {c._sw}"])  # noqa: SLF001
+    assert row["tavle"]["døgn_efter"] == 9 and row["tavle"]["dom"] in ("kan ses", "kan ikke ses endnu")
+    assert MeasuresSensor(c).extra_state_attributes["log"][-1]["hvad"] == "Varmemodel" and "ændringer" in MeasuresSensor._unrecorded_attributes  # noqa: SLF001
+
+
+async def test_the_log_begins_with_what_the_history_remembers(ha: HomeAssistant, monkeypatch) -> None:
+    """Første gang er loggen ikke tom: Home Assistants historik for Varmemodels egne indstillinger lægges ind, og de ændringer,
+    der allerede er noteret, står efter dem. En handling (»jeg fryser«) og et udfald er ikke ændringer."""
+    from homeassistant.core import State
+
+    from custom_components.varmemodel import changelog
+
+    c, sid = await _one_room(ha)
+    now = time.time()
+    reg = er.async_get(ha)
+    eid = lambda dom, key: next(e.entity_id for e in er.async_entries_for_config_entry(reg, c.entry.entry_id)  # noqa: E731
+                                if e.domain == dom and e.unique_id.endswith(key))
+    prio, floor = eid("select", "_priority"), eid("number", "room_floor_sensor.rum_1")
+    at = lambda e, s, h: State(e, s, last_updated=dt_util.utc_from_timestamp(now - h * 3600))  # noqa: E731
+    asked: list[str] = []
+
+    def fake(_h, _a, _b, ids, **_k):  # noqa: ANN001, ANN003, ANN202
+        asked.extend(ids)
+        return {prio: [at(prio, "economy", 90), at(prio, "unavailable", 60), at(prio, "economy", 59), at(prio, "balance", 50), at(prio, "comfort", 1)],
+                floor: [at(floor, "20.0", 90), at(floor, "20.5", 30)]}
+
+    monkeypatch.setattr(changelog.history, "get_significant_states", fake)
+    c.changes = [{"t": round(now - 7200), "art": "indstilling", "hvad": "Prioritet", "fra": "balance", "til": "comfort", "kilde": None}]
+    await c.seed_changes()
+    assert prio in asked and eid("switch", "_im_cold") not in asked
+    assert [(x["hvad"], x["fra"], x["til"], x["kilde"]) for x in c.changes] == [
+        ("Prioritet", "economy", "balance", None), ("Stue: gulv", "20.0", "20.5", c.sources[sid].name), ("Prioritet", "balance", "comfort", None)]
+
+
 async def test_the_usual_level_covers_every_room_the_plan_can_report(ha: HomeAssistant) -> None:
     """0.97.0: et rum, der ikke er »med i planen«, men som kilden varmer for, fik ingen sædvanlig dårlig dag – så beskeden »kun det
     usædvanlige« kom om et rum, der altid ligger under sit gulv. Timer, hvor føleren var tavs, tæller ikke med."""

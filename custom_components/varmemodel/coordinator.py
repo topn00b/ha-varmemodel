@@ -26,6 +26,7 @@ from . import aggregate as agg, ledger
 from .air_runtime import AirControl
 from .board import Board
 from .calibration import plan_cop, plan_curve, wind_terms
+from .changelog import ChangeLog, setting_names
 from .common import (
     EST_MARGIN_MAX,
     HOLD_S,
@@ -197,7 +198,7 @@ _LOGGER = logging.getLogger(__name__)
 
 
 class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learning, Stats, Board, Messages, DhwControl, HydroControl, AirControl,
-                            Derived, Watch):
+                            Derived, Watch, ChangeLog):
     """Huset: varmekilder, rum, opsamlede timer og de godkendte tal."""
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
@@ -262,6 +263,10 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
         self.last_known: dict[str, list[float]] = {}  # føler -> [værdi, tidspunkt]: bro over korte udfald
         self.pulse: dict[str, dict[str, Any]] = {}  # føler -> hvor længe den plejer at tie, og om den er tavs nu (0.97.0)
         self._skip_spans: list[tuple[float, float]] = []
+        self.changes: list[dict[str, Any]] = []  # ændringsloggen: indstillinger og udgaver (0.99.0)
+        self.change_rows: list[dict[str, Any]] = []  # … og deres før/efter, samlet pr. dato og varmekilde
+        self._settings_seen: dict[str, Any] = {}
+        self._names: dict[str, str] = {}
         self.valve_since: dict[str, float] = {}  # termostaten kalder på varme siden (rummets nøgle)
         self.flow_boost: dict[str, dict[str, Any]] = {}  # fremløb for lavt: °C over grænsen pr. vandbåren kilde
         self.estimates: dict[str, dict[str, Any]] = {}  # rumføler væk i over 30 min. -> forudsagt temperatur nu
@@ -436,6 +441,12 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
         self.waiting = data.get("waiting") or []
         self.last_known = data.get("last_known", {})
         self.pulse = data.get("pulse") or {}
+        self._names = await self.hass.async_add_executor_job(setting_names)
+        self._settings_seen = dict(self.settings)
+        self.changes = data.get("changes") or []
+        self._note_version(data.get("sw_seen") or data.get("sw"))
+        if data and "changes" not in data:
+            self._unsubs.append(async_call_later(self.hass, 240, self.seed_changes))
         for sid, s in self.sources.items():
             s.load((data.get("sources") or {}).get(sid, {}))
         try:
@@ -566,11 +577,13 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
                 "rooms": self.rooms, "room_heat": self.room_heat, "settings": self.settings, "plan_log": self.plan_log,
                 "fc_log": self.fc_log, "ledger": self.ledger, "yesterday": self.yesterday, "measures": self.measures,
                 "commands": self.commands, "plan_stats": self.plan_stats, "last_known": self.last_known, "pulse": self.pulse, "air": self.air,
+                "changes": self.changes, "sw_seen": getattr(self, "_sw", ""),
                 "plant_week": self.plant_week, "waiting": self.waiting}
 
     async def _save(self, force: bool = False) -> None:
         if self._stopped and not force:
             return
+        self._note_settings()
         await self.store.async_save(self._data())
 
     @callback

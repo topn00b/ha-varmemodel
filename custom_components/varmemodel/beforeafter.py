@@ -3,17 +3,22 @@
 Tre tal, som er dem huset styres efter: kroner (og kWh el) pr. graddag for tiltagets varmekilde, timer under gulvet pr.
 døgn for dens rum, og leveret mod bestilt. Døgnene før er de seneste op til ``WINDOW`` døgn før tiltagets dato, døgnene
 efter de første op til ``WINDOW`` døgn efter; selve dagen er ikke med. Graddage retter for vejret – ikke for vind og sol.
+
+Støjgrænsen (0.99.0): samme regning lagt på alle husets andre datoer giver også udslag. En virkning kan først ses, når den er
+større end det dobbelte af deres spredning – ellers er svaret »kan ikke ses endnu«, uanset hvad procenten siger.
 """
 
 from __future__ import annotations
 
 from datetime import date, timedelta
+from statistics import pstdev
 from typing import Any
 
 WINDOW = 14  # døgn på hver side
 MIN_DAYS = 3  # under det vises intet
 FULL_DAYS = 7  # under det er tallene foreløbige
 MIN_GD = 1.0  # graddage i alt på en side, før »pr. graddag« giver mening
+NOISE_MIN = 15  # så mange andre datoer skal regningen kunne lægges på, før støjen er kendt
 
 
 def _side(days: dict[str, dict[str, Any]], which: list[str], source: str, rooms: list[str]) -> dict[str, Any]:
@@ -60,6 +65,19 @@ def _pair(a: float | None, b: float | None, nd: int) -> dict[str, Any] | None:
     return {"før": round(a, nd), "efter": round(b, nd), "pct": round(100 * (b - a) / a) if abs(a) > 1e-9 else None}
 
 
+def noise(days: dict[str, dict[str, Any]], source: str, before: int, after: int) -> dict[str, int | None]:
+    """Støjgrænsen i % for el og kroner pr. graddag: det dobbelte af spredningen, når samme regning – med lige så mange døgn på
+    hver side – lægges på alle datoer i ``days``. None, når der er for få datoer til at kende den."""
+    ds = sorted(days)
+    got: dict[str, list[float]] = {"el_gd": [], "kr_gd": []}
+    for i in range(before, len(ds) - after):
+        a, b = _side(days, ds[i - before:i], source, []), _side(days, ds[i + 1:i + 1 + after], source, [])
+        for k, v in got.items():
+            if a[k] and b[k] is not None:
+                v.append(100 * (b[k] - a[k]) / a[k])
+    return {k: max(1, round(2 * pstdev(v))) if len(v) >= NOISE_MIN else None for k, v in got.items()}
+
+
 def compare(days: dict[str, dict[str, Any]], day: str, source: str, rooms: list[str]) -> dict[str, Any]:
     """Før/efter for et tiltag den ``day`` (ISO-dato). ``days``: dato → døgnets rå summer; ``rooms``: kildens rum."""
     d0 = date.fromisoformat(day)
@@ -76,4 +94,11 @@ def compare(days: dict[str, dict[str, Any]], day: str, source: str, rooms: list[
                fanget=_pair(a["fanget"], b["fanget"], 0), leveret=_pair(a["leveret"], b["leveret"], 0),
                rum={k: {"under_t": _pair(a["rum"][k]["t"], b["rum"][k]["t"], 1),
                         "laveste": _pair(a["rum"][k]["lo"], b["rum"][k]["lo"], 1)} for k in rooms if k in a["rum"] and k in b["rum"]})
+    lim = noise(days, source, len(before), len(after))
+    for k, g in lim.items():
+        if out[k] is not None:
+            out[k]["grænse"] = g
+    el = out["el_gd"]
+    out["dom"] = ("kan ikke måles" if el is None or el["pct"] is None else "støjen kendes ikke endnu" if lim["el_gd"] is None
+                  else "kan ses" if abs(el["pct"]) > lim["el_gd"] else "kan ikke ses endnu")
     return out

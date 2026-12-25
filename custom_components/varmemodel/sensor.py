@@ -13,6 +13,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.util import dt as dt_util
 
 from . import VarmemodelConfigEntry
+from .changes import text as change_text
 from homeassistant.helpers.event import async_track_state_change_event, async_track_time_change
 
 from .const import (
@@ -1128,7 +1129,7 @@ class MeasuresSensor(VarmemodelEntity, SensorEntity):
     """Energitiltag fra kalenderen med varmetabet før og efter (antal tiltag med resultat)."""
 
     # Listen er over de 16 KB, Home Assistant gemmer af en attribut (0.97.0) – og tallene regnes om hver nat
-    _unrecorded_attributes = frozenset({"tiltag"})
+    _unrecorded_attributes = frozenset({"tiltag", "ændringer", "log"})
     _attr_native_unit_of_measurement = None
 
     def __init__(self, coordinator: VarmemodelCoordinator) -> None:
@@ -1144,7 +1145,10 @@ class MeasuresSensor(VarmemodelEntity, SensorEntity):
 
         last = self.coordinator.runs[-1] if self.coordinator.runs else {}
         return {"kalender": self.coordinator.conf.get(CONF_MEASURES_CALENDAR), "beregnet": _ts_local(last.get("at")),
-                "tiltag": self.coordinator.measures or None}
+                "tiltag": self.coordinator.measures or None,
+                # (0.99.0) alt, der blev ændret – tiltag, indstillinger, udgaver – målt før/efter pr. dato og varmekilde, og selve loggen
+                "ændringer": self.coordinator.change_rows or None,
+                "log": [{**x, "t": _ts_local(x["t"]), "tekst": t} for x, t in zip(self.coordinator.changes[-60:], change_text(self.coordinator.changes[-60:]))]}
 
 
 class ScoreboardSensor(VarmemodelEntity, SensorEntity):

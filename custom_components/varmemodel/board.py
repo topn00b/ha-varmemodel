@@ -198,6 +198,7 @@ class Board:
                 led, today.isoformat(), (today - timedelta(days=1)).isoformat(),
                 [(today - timedelta(days=i)).isoformat() for i in range(WEEK_DAYS, 0, -1)], self._local_day, self._board_sources(),
                 (today - timedelta(days=DELIVERED_DAYS)).isoformat())
+            self._change_rows()
             self._notify()
         except Exception:  # noqa: BLE001
             _LOGGER.exception("Måletavlen kunne ikke regnes")

@@ -562,6 +562,7 @@ class Learning:
         self.yesterday = self._yesterday(day_of, yday[0])
         try:
             self.measures = await self._measures(room_hours)
+            self._change_rows()
         except Exception:  # noqa: BLE001 – tiltag må ikke vælte kalibreringen
             _LOGGER.exception("Før/efter for tiltag fejlede")
         n_hours = max((len(s.last_hours) for s in self.sources.values()), default=0)

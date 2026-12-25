@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.98.0';
+  const VERSION = '0.99.0';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -1101,34 +1101,52 @@
       o += '<div class="h2">Før og efter tiltag</div>';
       if (!ma['kalender']) o += '<div class="mut">Vælg en kalender med tiltag under Varmemodels <i>Konfigurer</i>.</div>';
       else {
-        // (0.92.0) før/efter på måletavlens tal: kroner og el pr. graddag, timer under gulvet, leveret mod bestilt
+        // (0.99.0) alt, der blev ændret – tiltag, indstillinger, udgaver – målt før/efter på måletavlens tal: én række pr. dato og
+        // varmekilde, og et svar på, om virkningen er større end husets egen støj. Farve får den kun, når den er
+        const rows = ma['ændringer'] || [];
         const pr = (p, nd, u) => (p ? `${fmt(p['før'], nd)} → ${fmt(p.efter, nd)}${u || ''}` : '–');
-        const pc = (p) => (p && p.pct != null ? `<span class="${p.pct < 0 ? 'green' : p.pct > 0 ? 'red' : ''}">${sgn(p.pct, 0)} %</span>` : '');
-        const got = list.filter((m) => m.tavle && m.tavle.status !== 'for få døgn');
-        o += `<div class="wrap"><table><tr><th>Tiltag</th><th>Varmekilde</th><th>Dato</th><th class="n">Kr pr. graddag</th><th class="n">kWh el pr. graddag</th><th class="n">Leveret</th><th>Timer under gulvet pr. døgn</th><th>Data</th></tr>`;
+        const seen = (p) => p['grænse'] != null && Math.abs(p.pct) > p['grænse'];
+        const pc = (p) => (p && p.pct != null ? `<span class="${seen(p) ? (p.pct < 0 ? 'green' : 'red') : 'mut'}">${sgn(p.pct, 0)} %</span>` : '');
+        const what = (m) => {
+          const all = [...m.tiltag.map((x) => esc(x)), ...m['ændret'].map((x) => `<span class="mut">${esc(x)}</span>`)];
+          return all.length <= 6 ? all.join('<br>') : `${all.slice(0, 5).join('<br>')}<br><details><summary class="sm">og ${all.length - 5} andre</summary>${all.slice(5).join('<br>')}</details>`;
+        };
+        const dom = (t) => {
+          const g = (t.el_gd || {})['grænse'];
+          if (t.dom === 'kan ses') return `<b>kan ses</b><div class="mut sm">el flyttede sig mere end ±${g} %</div>`;
+          return `${esc(t.dom || '–')}${t.dom === 'kan ikke ses endnu' ? `<div class="mut sm">husets egen støj er ±${g} %</div>` : ''}`;
+        };
+        const got = rows.filter((m) => m.tavle && m.tavle.status !== 'for få døgn');
+        o += `<div class="wrap"><table><tr><th>Dato</th><th>Ændret</th><th>Varmekilde</th><th class="n">kWh el pr. graddag</th><th class="n">Kr pr. graddag</th><th class="n">Leveret</th><th>Timer under gulvet pr. døgn</th><th>Kan det ses?</th><th>Data</th></tr>`;
         for (const m of got) {
           const t = m.tavle;
           const rum = Object.entries(t.rum || {}).filter(([, r]) => r.under_t && (r.under_t['før'] > 0.05 || r.under_t.efter > 0.05))
             .map(([n, r]) => `${esc(n)} ${pr(r.under_t, 1)}`).join(' · ') || 'ingen';
-          o += `<tr><td>${esc(m.navn)}</td><td>${esc(m.kilde || '')}</td><td>${esc(m.dato)}</td><td class="n">${pr(t.kr_gd, 2)} ${pc(t.kr_gd)}</td><td class="n">${pr(t.el_gd, 2)} ${pc(t.el_gd)}</td>`
-            + `<td class="n">${pr(t.leveret, 0, ' %')}</td><td>${rum}</td>`
-            + `<td class="mut sm">${t['døgn_før']} døgn før · ${t.døgn_efter} efter${t.status === 'foreløbig' ? ' · foreløbig' : ''}${t.samtidig ? ` · ${t.samtidig} andre tiltag inden for 3 døgn` : ''}</td></tr>`;
+          o += `<tr><td style="white-space:nowrap">${esc(m.dato)}</td><td>${what(m)}</td><td>${esc(m.kilde || '')}</td><td class="n">${pr(t.el_gd, 2)} ${pc(t.el_gd)}</td><td class="n">${pr(t.kr_gd, 2)} ${pc(t.kr_gd)}</td>`
+            + `<td class="n">${pr(t.leveret, 0, ' %')}</td><td>${rum}</td><td>${dom(t)}</td>`
+            + `<td class="mut sm">${t['døgn_før']} døgn før · ${t['døgn_efter']} efter${t.status === 'foreløbig' ? ' · foreløbig' : ''}${m.andre ? ` · ${m.andre} andre ændringer i de døgn` : ''}</td></tr>`;
         }
-        if (!list.length) o += '<tr><td colspan="8" class="mut">Ingen tiltag i kalenderen endnu.</td></tr>';
-        else if (!got.length) o += '<tr><td colspan="8" class="mut">Ingen tiltag har døgn nok på begge sider endnu.</td></tr>';
+        if (!rows.length) o += '<tr><td colspan="9" class="mut">Intet er ændret endnu – hverken tiltag i kalenderen eller indstillinger.</td></tr>';
+        else if (!got.length) o += '<tr><td colspan="9" class="mut">Ingen ændringer har døgn nok på begge sider endnu.</td></tr>';
         o += '</table></div>';
-        // (0.93.2) de ventende tiltag står med navn, så man kan se, at de er med – brugeren 12/12-2026: »jeg kan ikke se det på listen«
-        const wait = list.filter((m) => !got.includes(m));
+        o += how('tlDom', 'Sådan afgøres, om det kan ses', '»kWh el pr. graddag« er kildens el, når vejret er trukket fra. Samme regning lagt på husets øvrige datoer giver også udslag, uden at noget blev ændret. En virkning kan først ses, når den er større end det dobbelte af deres spredning. Et tiltag i et enkelt rum flytter få procent af kildens el og kan derfor sjældent ses på 14 døgn. '
+          + '»Kr pr. graddag« følger også elprisen: falder den, falder kronerne, selv om huset bruger det samme. Ændringer samme dag på samme varmekilde kan ikke skilles ad.');
+        // (0.93.2) de ventende står med navn, så man kan se, at de er med – brugeren 12/12-2026: »jeg kan ikke se det på listen«
+        const wait = rows.filter((m) => !got.includes(m));
         if (wait.length) {
-          o += `<div class="sm" style="margin-top:8px"><b>Venter på data</b> – før/efter vises, når der er mindst 3 døgn på hver side</div><div class="wrap"><table><tr><th>Tiltag</th><th>Varmekilde</th><th>Dato</th><th>Data</th></tr>`;
-          for (const m of wait.slice().reverse()) {
-            const t = m.tavle || {}; const ef = t['døgn_efter'] ?? m.dage_efter ?? 0, fo = t['døgn_før'] ?? m.dage_før ?? 0;
-            const miss = Math.max(0, 3 - ef);
-            o += `<tr><td>${esc(m.navn)}</td><td>${esc(m.kilde || '')}</td><td>${esc(m.dato)}</td><td class="mut sm">${fo} døgn før · ${ef} efter${miss ? ` · mangler ${miss} ${miss === 1 ? 'døgn' : 'døgn'} efter` : ''}</td></tr>`;
+          o += `<div class="sm" style="margin-top:8px"><b>Venter på data</b> – før/efter vises, når der er mindst 3 døgn på hver side</div><div class="wrap"><table><tr><th>Dato</th><th>Ændret</th><th>Varmekilde</th><th>Data</th></tr>`;
+          for (const m of wait) {
+            const t = m.tavle || {}; const ef = t['døgn_efter'] ?? 0, fo = t['døgn_før'] ?? 0; const miss = Math.max(0, 3 - ef);
+            o += `<tr><td style="white-space:nowrap">${esc(m.dato)}</td><td>${what(m)}</td><td>${esc(m.kilde || '')}</td><td class="mut sm">${fo} døgn før · ${ef} efter${miss ? ` · mangler ${miss} døgn efter` : ''}</td></tr>`;
           }
           o += '</table></div>';
         }
-        o += `<div class="mut sm" style="margin-top:4px">Listen regnes hver nat ved kalibreringen${ma['beregnet'] ? ` (sidst ${esc(String(ma['beregnet']).slice(0, 16).replace('T', ' kl. '))})` : ''}: nye hændelser i kalenderen kommer med næste nat. Hændelser med »ignorer« er ikke tiltag – de perioder springes over i læringen.</div>`;
+        const lg = (ma.log || []).slice().reverse();
+        if (lg.length) {
+          o += `<details id="tlLog"><summary>Ændringslog – indstillinger og udgaver (${lg.length} seneste)</summary><div class="wrap"><table><tr><th>Hvornår</th><th>Ændring</th><th>Gælder</th></tr>`
+            + lg.map((x) => `<tr><td style="white-space:nowrap">${esc(String(x.t || '').slice(0, 16).replace('T', ' kl. '))}</td><td>${esc(x.tekst)}</td><td>${esc(x.kilde || 'hele huset')}</td></tr>`).join('') + '</table></div></details>';
+        }
+        o += `<div class="mut sm" style="margin-top:4px">Tiltagene læses af kalenderen hver nat${ma['beregnet'] ? ` (sidst ${esc(String(ma['beregnet']).slice(0, 16).replace('T', ' kl. '))})` : ''}: nye hændelser i kalenderen kommer med næste nat. Hændelser med »ignorer« er ikke tiltag – de perioder springes over i læringen.</div>`;
         o += '<details id="tlOld"><summary>Varmetab før og efter (W/K)</summary>';
         o += `<div class="wrap"><table><tr><th>Tiltag</th><th>Varmekilde</th><th>Dato</th><th class="n">Før</th><th class="n">Efter</th><th class="n">Ændring</th><th>Data</th></tr>`;
         for (const m of list) {
