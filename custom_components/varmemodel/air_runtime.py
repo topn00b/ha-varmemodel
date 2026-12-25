@@ -20,7 +20,7 @@ from homeassistant.core import State
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
 
-from . import aggregate as agg
+from . import aggregate as agg, ledger
 
 from .air_control import (
     AIR_WARMUP_S,
@@ -832,9 +832,24 @@ class AirControl:
         span = AIR_CYC_BF_DAYS * 86400 if fresh else AIR_CYC_HOURS * 3600
         res = await get_instance(self.hass).async_add_executor_job(
             self._air_cycle_sync, clim, peid, eids, ref_eid, now - span, now, 0.5 * low, max(off + 15.0, 0.15 * low))
+        # (0.97.0) Alle varmepumpens egne stop tælles på måletavlen; kun dem målt mod en føler, der lever, siger noget om dybden
+        seen = [t for t in c.get("egne") or [] if t > now - 2 * 86400]
+        for t, _fan, _d in res["stop"]:
+            if t > now - 2 * 86400 and (not seen or t > seen[-1] + 60):
+                seen.append(t)
+        c["egne"] = seen
+        per_day: dict[str, int] = {}
+        for t in seen:
+            per_day[self._local_day(int(t))] = per_day.get(self._local_day(int(t)), 0) + 1
+        for day, n in per_day.items():
+            ledger.note_day(self.ledger, day, s.sid, own=n)
+        quiet = self.quiet_spans([ref_eid])
+        dead = lambda t: any(x < t < y for x, y in quiet)  # noqa: E731
+        for fan in list(c["stop"]):
+            c["stop"][fan] = [r for r in c["stop"][fan] if not dead(r[0])]
         for t, fan, d in res["stop"]:
             rows = c["stop"].setdefault(fan, [])
-            if d >= AIR_STOP_MIN_DEPTH and (not rows or t > rows[-1][0] + 60):
+            if d >= AIR_STOP_MIN_DEPTH and not dead(t) and (not rows or t > rows[-1][0] + 60):
                 rows.append([t, d])
                 del rows[:-AIR_STOP_KEEP]
         for e, new in res["fald"].items():
@@ -1504,7 +1519,7 @@ class AirControl:
             return
         start = now - AIR_VENT_FIT_DAYS * 86400
         spans = await self._calendar_spans(start, now)
-        skip = [(x, y) for x, y, text in spans if any(w in text for w in LEARN_IGNORE_WORDS)]
+        skip = [(x, y) for x, y, text in spans if any(w in text for w in LEARN_IGNORE_WORDS)] + self.quiet_spans([ref_eid, *(m["e"] for m in rooms)])
         changed = max((y for _x, y, text in spans if any(w in text for w in VENT_WORDS) and not any(w in text for w in LEARN_IGNORE_WORDS)),
                       default=None)
         if changed is not None:
@@ -1871,12 +1886,11 @@ class AirControl:
             ref_eid = self._air_ref(src, atr)[2]
             now = time.time()
             start = now - AIR_EFF_BACKFILL_DAYS * 86400
-            skip = await self._learn_skip_windows(start, now)
+            skip = await self._learn_skip_windows(start, now) + self.quiet_spans([ref_eid, *(m["e"] for m in rooms)])
             # Kun stigens egne kvarterer: »Varmemodel styrer« for kilden til, og blæseren på et af stigens trin
             from homeassistant.helpers import entity_registry as er  # noqa: PLC0415
 
-            uid = f"{self.entry.entry_id}_{AIR_SWITCH}" if src.legacy_ids else f"{self.entry.entry_id}_{src.sid}_{AIR_SWITCH}"
-            ctl = er.async_get(self.hass).async_get_entity_id("switch", DOMAIN, uid)
+            ctl = er.async_get(self.hass).async_get_entity_id("switch", DOMAIN, self._own_uid(src, AIR_SWITCH))
             fans = fan_options(atr.get("fan_modes")) or None
             try:
                 eff, stat, rstats = await get_instance(self.hass).async_add_executor_job(

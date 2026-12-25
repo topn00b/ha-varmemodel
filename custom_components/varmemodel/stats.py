@@ -109,7 +109,6 @@ class Stats:
                 "plan_el_kwh": round(sum(x.get("e", 0.0) for _, x in known), 1),
                 "plan_kr": round(sum(x.get("e", 0.0) * x["pr"] for _, x in known), 1),
                 "faktisk_varme_kwh": round(sum(q(h) for h, _ in known), 1),
-                "faktisk_varme_uden_vv_kwh": round(sum(q(h) * (1 - min(h.dhw or 0.0, 60.0) / 60) for h, _ in known), 1),
                 "faktisk_el_kwh": round(sum(e(h) for h, _ in known), 1),
                 "faktisk_kr": round(sum(e(h) * x["pr"] for h, x in known), 1),
                 "faktisk_varme_i_rød_kwh": round(sum(q(h) for h, x in known if x["b"]), 1),

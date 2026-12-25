@@ -188,6 +188,7 @@ from .planner import (
 )
 from .pricing import Pricing
 from .stats import Stats
+from .watch import Watch
 from .weather import Weather
 from .zones import parse_schedule, schedule_string, zone_codes
 
@@ -195,7 +196,7 @@ _LOGGER = logging.getLogger(__name__)
 
 
 class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learning, Stats, Board, Messages, DhwControl, HydroControl, AirControl,
-                            Derived):
+                            Derived, Watch):
     """Huset: varmekilder, rum, opsamlede timer og de godkendte tal."""
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
@@ -258,6 +259,8 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
         self.plant_week: float | None = None  # luft-luft-styring pr. kilde: trin, lært forbrug og starttrin  # anbefalet styring pr. vandbåren kilde
         self.plan_stats: dict[str, Any] = {}  # andel kvarterer med frisk plan i dag
         self.last_known: dict[str, list[float]] = {}  # føler -> [værdi, tidspunkt]: bro over korte udfald
+        self.pulse: dict[str, dict[str, Any]] = {}  # føler -> hvor længe den plejer at tie, og om den er tavs nu (0.97.0)
+        self._skip_spans: list[tuple[float, float]] = []
         self.valve_since: dict[str, float] = {}  # termostaten kalder på varme siden (rummets nøgle)
         self.flow_boost: dict[str, dict[str, Any]] = {}  # fremløb for lavt: °C over grænsen pr. vandbåren kilde
         self.estimates: dict[str, dict[str, Any]] = {}  # rumføler væk i over 30 min. -> forudsagt temperatur nu
@@ -287,6 +290,10 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
 
     def _id(self, key: str) -> str | None:
         return self.conf.get(key) or None
+
+    def _own_uid(self, s: SourceState, key: str) -> str:
+        """Det unikke id for en af Varmemodels egne entiteter på en varmekilde (kilden fra version 1 beholdt sine)."""
+        return f"{self.entry.entry_id}_{key}" if s.legacy_ids else f"{self.entry.entry_id}_{s.sid}_{key}"
 
     def _build_sources(self) -> None:
         for sid, s in self.entry.subentries.items():
@@ -427,6 +434,7 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
         self.plan_stats = data.get("plan_stats", {})
         self.waiting = data.get("waiting") or []
         self.last_known = data.get("last_known", {})
+        self.pulse = data.get("pulse") or {}
         for sid, s in self.sources.items():
             s.load((data.get("sources") or {}).get(sid, {}))
         try:
@@ -556,7 +564,7 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
                 "runs": self.runs[-30:], "mode": self.mode, "calib_version": CALIB_VERSION, "sw": getattr(self, "_sw_cal", getattr(self, "_sw", "")),
                 "rooms": self.rooms, "room_heat": self.room_heat, "settings": self.settings, "plan_log": self.plan_log,
                 "fc_log": self.fc_log, "ledger": self.ledger, "yesterday": self.yesterday, "measures": self.measures,
-                "commands": self.commands, "plan_stats": self.plan_stats, "last_known": self.last_known, "air": self.air,
+                "commands": self.commands, "plan_stats": self.plan_stats, "last_known": self.last_known, "pulse": self.pulse, "air": self.air,
                 "plant_week": self.plant_week, "waiting": self.waiting}
 
     async def _save(self, force: bool = False) -> None:
@@ -1072,7 +1080,8 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
     def _room_base_sync(self, s: SourceState) -> dict[str, float]:
         """Det sædvanlige pr. rum: margen over gulvet på en almindelig dårlig dag de seneste VARSEL_DAYS døgn (VARSEL_PCT-
         fraktilen af døgnenes laveste time, fra langtidsstatistikken) – en dyk, der sker hver uge, er ikke en nyhed."""
-        rooms = [r for r in self.rooms_cfg if self.room_source(r) is s and r["in_plan"] and r.get("key")]
+        # Alle kildens rum med et gulv – også dem uden for planen, som kilden varmer for: planen kan melde dem alle (0.97.0)
+        rooms = [r for r in self.rooms_cfg if self.room_source(r) is s and r.get("key") and self.room_floor(r) is not None]
         if not rooms:
             return {}
         end = dt_util.as_utc(dt_util.start_of_local_day())
@@ -1085,7 +1094,10 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
                 v, t = _num(row.get("min")), row.get("start")
                 if v is None or t is None:
                     continue
-                d = dt_util.as_local(dt_util.utc_from_timestamp(t if isinstance(t, (int, float)) else t.timestamp())).date().isoformat()
+                t = t if isinstance(t, (int, float)) else t.timestamp()
+                if self.not_learned(r["key"], t):
+                    continue  # føleren var tavs: tallet er ikke en måling
+                d = dt_util.as_local(dt_util.utc_from_timestamp(t)).date().isoformat()
                 days[d] = min(days.get(d, v), v)
             if (b := usual_margin(list(days.values()), floor)) is not None:
                 out[r["name"] or r["key"]] = b
@@ -1155,7 +1167,7 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
         if not eid:
             return None
         st = self.hass.states.get(eid)
-        return _num(st.state) if st else None
+        return _num(st.state) if st and not self.quiet_now(eid) else None
 
     def _recent_sync(self, s: SourceState, start: int, end: int) -> tuple[dict[int, float], dict[int, float]]:
         """Det kilden faktisk gav huset time for time i [start, end) fra 5-minutters statistik – varme uden varmt vand,
@@ -1218,6 +1230,7 @@ class VarmemodelCoordinator(HouseControl, HouseSettings, Pricing, Weather, Learn
                 self._unsubs.append(lambda: self._input_wait and self._input_wait())
             self._notify()
             return
+        await self.pulse_round(now)
         h0 = int(now // 3600 * 3600)
         price_eid = self._id(CONF_PRICE_ENTITY)
         prices: dict[int, float] = {}

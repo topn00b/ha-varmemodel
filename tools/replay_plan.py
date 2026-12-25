@@ -1,6 +1,7 @@
 """Genkør en plan fra Varmemodels diagnostik (»Download diagnostik« på integrationen) uden for huset.
 
 Brug: python tools/replay_plan.py <diagnostik.json> [--kilde 1] [--sæt flow_margin=2 flow_raise_max=0 priority=comfort …]
+Virker for begge slags kilder; en luft-luft-plan er i kWh el (fx --sæt e_max=0.5).
 
 Udskriver planens nøgletal, timerne og rummenes laveste forudsagte temperatur. Med --sæt kan enkelte argumenter
 ændres, så en rettelse kan afprøves mod en rigtig situation, før den installeres.
@@ -15,7 +16,7 @@ import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
-from custom_components.varmemodel.planner import plan_from_dump  # noqa: E402
+from custom_components.varmemodel.planner import air_plan_from_dump, plan_from_dump  # noqa: E402
 
 
 def main() -> None:
@@ -35,16 +36,17 @@ def main() -> None:
             return v  # fx priority=comfort
 
     override = {k: val(v) for k, v in (x.split("=", 1) for x in a.sæt)}
-    p = plan_from_dump(dump, **override)
-    print(f"{p.heat_kwh:.1f} kWh varme · {p.el_kwh:.1f} kWh el · {p.cost_kr:.1f} kr · manko {p.deficit:.2f} °C · "
-          f"fremløb hævet {p.flow_raise:.0f} °C")
+    air = "model" not in dump  # luft-luft: planen er i kWh el, og der er intet fremløb
+    p = (air_plan_from_dump if air else plan_from_dump)(dump, **override)
+    print(("" if air else f"{p.heat_kwh:.1f} kWh varme · ") + f"{p.el_kwh:.1f} kWh el · {p.cost_kr:.1f} kr · manko {p.deficit:.2f} °C"
+          + ("" if air else f" · fremløb hævet {p.flow_raise:.0f} °C"))
     print(p.reason)
     for c in p.choices:  # prioritetens tre trin: hvad hvert af dem ville vælge
         room = f"{c['rum']} holder" if c["temp"] is None else f"{c['rum']} {c['temp']:.1f} °C, under grænsen i {c['timer']} t"
         print(f"  {c['trin']:8s} +{c['hævet']} °C · {c['kr']:.1f} kr · {c['kwh']:.1f} kWh varme · {room}")
     print("time  pris   ude  blok   kW  fremløb")
     for x, h in zip(p.hours, dump["hours"]):
-        flow = x["flow"] if x["flow"] is not None else "–"
+        flow = x["flow"] if x.get("flow") is not None else "–"
         mark = "rød " if x["blocked"] else ("del " if x.get("free") else "    ")  # del = delvist fri time (kun timens frie del)
         print(f"{h['h']:>4}  {x['price']:.2f} {x['t_out']:>5.1f}  {mark} {x['heat_kw']:>4.2f}  {flow}")
     for r in dump["rooms"]:

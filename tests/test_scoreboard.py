@@ -103,7 +103,7 @@ def test_board_sums_the_days_and_keeps_scores_after_the_hours_are_pruned():
     ledger.note_day(led, "2026-01-05", "a", starts=2, writes=10)
     ledger.note_day(led, "2026-01-06", "a", starts=3, writes=20)
     week = ["2026-01-04", "2026-01-05", "2026-01-06"]
-    v = scoreboard.board(led, "2026-01-07", "2026-01-06", week, _day, SRC)
+    v = scoreboard.board(led, "2026-01-07", "2026-01-06", week, _day, SRC, "2026-01-03")
     assert v["i_går"]["dato"] == "2026-01-06" and v["i_går"]["kilder"]["Gulvvarme"]["kr"] == 60.0
     u = v["uge"]
     assert (u["døgn"], u["fra"], u["til"]) == (2, "2026-01-05", "2026-01-06")
@@ -113,10 +113,106 @@ def test_board_sums_the_days_and_keeps_scores_after_the_hours_are_pruned():
     assert [d["dato"] for d in v["døgn"]] == ["2026-01-05", "2026-01-06"]
     ledger.prune(led, DAY0 + 40 * 86400)
     assert not led["h"]
-    again = scoreboard.board(led, "2026-01-07", "2026-01-06", week, _day, SRC)
+    again = scoreboard.board(led, "2026-01-07", "2026-01-06", week, _day, SRC, "2026-01-03")
     assert again["uge"]["kilder"]["Gulvvarme"]["kr"] == 66.0
     # I dag er ikke et afsluttet døgn
-    assert scoreboard.board(led, "2026-01-06", "2026-01-05", week, _day, SRC)["i_går"]["dato"] == "2026-01-05"
+    assert scoreboard.board(led, "2026-01-06", "2026-01-05", week, _day, SRC, "2026-01-02")["i_går"]["dato"] == "2026-01-05"
+
+
+def _iso(ts: float) -> str:
+    return datetime.fromtimestamp(ts, timezone.utc).date().isoformat()
+
+
+def test_a_saved_day_stands_while_its_hours_are_pruned_one_by_one():
+    """0.97.0: timerne beskæres time for time efter 14 døgn. Et døgn, der er halvt beskåret, må ikke regnes om af resten –
+    ellers ender dets gemte tal som summen af den sidste time (21/12-2026 mistede måletavlen sine første døgn sådan)."""
+    led = ledger.new()
+    for i in range(20):
+        _fill(led, DAY0 + i * 86400)
+        ledger.note_day(led, _iso(DAY0 + i * 86400), "a", starts=2, writes=10)
+    seen: dict[str, dict] = {}
+    for h in range(24, 40 * 24):  # uret stilles frem time for time: beskæring og omregning, som koordinatoren gør det
+        now = DAY0 + h * 3600
+        ledger.prune(led, now)
+        today, since = _iso(now), _iso(now - 4 * 86400)
+        scoreboard.board(led, today, _iso(now - 86400), [], _day, SRC, since)
+        for d, x in led["d"].items():
+            if x.get("sc") and d < since:
+                assert x["sc"] == seen.setdefault(d, {**x["sc"]}), f"{d} blev ændret, da klokken var {h % 24} den {today}"
+    assert not led["h"] and len(seen) == 20
+    assert all(x["kilder"]["Gulvvarme"]["c"]["kr"] == 6.0 and x["kilder"]["Gulvvarme"]["timer"] == 24 for x in seen.values())
+
+
+def test_a_day_is_still_updated_while_its_measurements_can_change():
+    led = ledger.new()
+    _fill(led)
+    args = ([], _day, SRC, "2026-01-05")
+    assert scoreboard.board(led, "2026-01-06", "2026-01-05", *args)["i_går"]["kilder"]["Gulvvarme"]["leveret"] == 18.0
+    ledger.note_delivered(led, DAY0 + 5 * 3600, "a", 9.0, 1.0)  # døgnets målinger kom senere
+    assert scoreboard.board(led, "2026-01-06", "2026-01-05", *args)["i_går"]["kilder"]["Gulvvarme"]["leveret"] == 24.0
+    # et ældre døgn uden gemt tal regnes, når timerne er der (fx efter nogle døgn uden Home Assistant)
+    led["d"].clear()
+    scoreboard.board(led, "2026-01-12", "2026-01-11", [], _day, SRC, "2026-01-08")
+    assert led["d"]["2026-01-05"]["sc"]["kilder"]["Gulvvarme"]["leveret"] == 24.0
+
+
+def test_a_cut_day_is_replaced_by_the_statistics_but_a_whole_one_stands():
+    led = ledger.new()
+    _fill(led)
+    whole = scoreboard.day_raw(led, "2026-01-05", _day, SRC)
+    stat = {**whole, "bf": 2}
+    for k in sorted(led["h"])[:12]:
+        del led["h"][k]
+    cut = scoreboard.day_raw(led, "2026-01-05", _day, SRC)
+    assert cut["kilder"]["Gulvvarme"]["c"] is None
+    assert scoreboard.replaces(None, stat) and scoreboard.replaces({**whole, "bf": 2}, stat)  # intet gemt, eller selv af statistikken
+    assert scoreboard.replaces(cut, stat)  # skåret over: statistikken har el og kroner
+    assert not scoreboard.replaces(whole, stat)
+    assert not scoreboard.replaces(cut, {**cut, "bf": 2})  # statistikken har dem heller ikke: lagerets eget døgn står
+
+
+def test_tidy_turns_old_backfilled_lowest_temperatures_into_distances():
+    """Døgn af statistikken gemte rummets laveste temperatur, hvor lagerets egne gemmer afstanden til gulvet."""
+    d = {"2026-01-05": {"sc": {"bf": True, "kilder": {}, "rum": {"Stue": {"lo": 19.2, "gulv": 20.0}, "Skur": {"lo": None, "gulv": None}}}},
+         "2026-01-06": {"sc": {"kilder": {}, "rum": {"Stue": {"lo": -0.3, "gulv": 20.0}}}}}
+    led = ledger.tidy(ledger.tidy({"h": {}, "d": d, "on": {}}))
+    assert led["d"]["2026-01-05"]["sc"]["rum"]["Stue"]["lo"] == -0.8 and led["d"]["2026-01-05"]["sc"]["bf"] == 2
+    assert led["d"]["2026-01-06"]["sc"]["rum"]["Stue"]["lo"] == -0.3
+
+
+def test_the_electric_heater_has_its_own_line_in_kroner():
+    """0.97.0: elpatronen sidder ikke på varmepumpens måler – dens el og kroner stod ingen steder på måletavlen."""
+    led = ledger.new()
+    _fill(led)  # de seks første timer koster 1 kr, resten 3 kr
+    for i in (4, 5, 12):
+        ledger.note_delivered(led, DAY0 + i * 3600, "a", None, None, 2.0)
+    raw = scoreboard.day_raw(led, "2026-01-05", _day, SRC)
+    k = scoreboard.show(raw)["kilder"]["Gulvvarme"]
+    assert k["elpatron"] == {"el_kwh": 6.0, "kr": 10.0, "døgn": 1} and k["el_kwh"] == 6.0 and k["kr"] == 6.0  # kilden selv er uændret
+    other = ledger.new()
+    _fill(other)
+    none = scoreboard.day_raw(other, "2026-01-05", _day, SRC)
+    assert scoreboard.show(none)["kilder"]["Gulvvarme"]["elpatron"] is None
+    # flere døgn: kun dem, hvor elpatronen er målt, tæller – og antallet står der
+    week = scoreboard.show(scoreboard.add(scoreboard.add(None, none), raw))["kilder"]["Gulvvarme"]
+    assert week["elpatron"] == {"el_kwh": 6.0, "kr": 10.0, "døgn": 1}
+    assert scoreboard.show(scoreboard.add(scoreboard.add(None, raw), raw))["kilder"]["Gulvvarme"]["elpatron"]["døgn"] == 2
+    old = {**raw, "kilder": {"Gulvvarme": {k: v for k, v in raw["kilder"]["Gulvvarme"].items() if k != "elpatron"}}}  # et døgn fra før
+    assert scoreboard.show(scoreboard.add(scoreboard.add(None, old), raw))["kilder"]["Gulvvarme"]["elpatron"]["el_kwh"] == 6.0
+
+
+def test_the_units_own_stops_are_counted_beside_the_starts():
+    """0.97.0: »starter« er Varmemodels egne; stopper og starter enheden selv, står det ved siden af."""
+    led = ledger.new()
+    _fill(led)
+    ledger.note_day(led, "2026-01-05", "a", starts=2, writes=10, own=36)
+    ledger.note_day(led, "2026-01-05", "a", own=30)  # det højeste, der er set
+    raw = scoreboard.day_raw(led, "2026-01-05", _day, SRC)
+    assert scoreboard.show(raw)["kilder"]["Gulvvarme"]["egne_stop"] == 36
+    old = {**raw, "kilder": {"Gulvvarme": {k: v for k, v in raw["kilder"]["Gulvvarme"].items() if k != "egne_stop"}}}  # et døgn fra før
+    assert scoreboard.show(old)["kilder"]["Gulvvarme"]["egne_stop"] is None
+    assert scoreboard.show(scoreboard.add(scoreboard.add(None, old), raw))["kilder"]["Gulvvarme"]["egne_stop"] == 36
+    assert scoreboard.show(scoreboard.add(scoreboard.add(None, raw), old))["kilder"]["Gulvvarme"]["egne_stop"] == 36
 
 
 def test_tidy_repairs_a_missing_or_broken_store():

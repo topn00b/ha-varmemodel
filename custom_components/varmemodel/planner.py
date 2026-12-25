@@ -2335,8 +2335,9 @@ def air_plan_from_dump(d: dict[str, Any], **override: Any) -> Plan:
         kw["hold_hours"] = set(kw["hold_hours"])
     if kw.get("eff_curve"):
         kw["eff_curve"] = [tuple(x) for x in kw["eff_curve"]]
+    e_min, e_max = (float(override.pop(k, d[k])) for k in ("e_min", "e_max"))
     kw.update(override)
-    return make_air_plan(_hours_load(d["hours"]), _rooms_load(d["rooms"]), d["e_min"], d["e_max"], **kw)
+    return make_air_plan(_hours_load(d["hours"]), _rooms_load(d["rooms"]), e_min, e_max, **kw)
 
 
 def plan_from_dump(d: dict[str, Any], **override: Any) -> Plan:

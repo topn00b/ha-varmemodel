@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.96.0';
+  const VERSION = '0.97.0';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -1193,7 +1193,12 @@
           const pct = k.leveret_pct; const off = pct != null && Math.abs(pct - 100) > 20;
           t += `<tr><td>${esc(n)}</td><td class="n">${fmt(k.kr, 1)}</td><td class="n">${fmt(k.el_kwh, 1)}</td><td class="n">${fmt(k.betalt, 2)}</td><td class="n">${fmt(k.snit, 2)}</td><td class="n">${k.fanget_pct == null ? '–' : fmt(k.fanget_pct, 0) + ' %'}</td>`
             + `<td class="n">${k.bestilt == null ? '–' : fmt(k.bestilt, 1) + ' ' + esc(k.enhed)}</td><td class="n">${k.leveret == null ? '–' : `<span${off ? ' class="amber"' : ''}>${fmt(k.leveret, 1)}${pct == null ? '' : ` (${fmt(pct, 0)} %)`}</span>`}</td>`
-            + `<td class="n">${k.starter ?? '–'}</td><td class="n">${k.skrivninger ?? '–'}</td></tr>`;
+            + `<td class="n">${k.starter ?? '–'}${k.egne_stop ? ` <span class="amber" title="Så mange gange stoppede og startede varmepumpen selv, mens Varmemodel havde den tændt">+ ${k.egne_stop} egne</span>` : ''}</td><td class="n">${k.skrivninger ?? '–'}</td></tr>`;
+          const hz = k.elpatron; // varmt vand på elpatronen: sidder ikke på varmepumpens måler (0.97.0)
+          if (hz) {
+            const nd = x['døgn'] && hz['døgn'] < x['døgn'] ? ` <span class="mut sm">(${hz['døgn']} døgn)</span>` : '';
+            t += `<tr><td>${esc(n)} · elpatron${nd}</td><td class="n">${fmt(hz.kr, 1)}</td><td class="n">${fmt(hz.el_kwh, 1)}</td><td class="n">${hz.el_kwh > 0 ? fmt(hz.kr / hz.el_kwh, 2) : '–'}</td>${'<td class="n">–</td>'.repeat(6)}</tr>`;
+          }
         }
         t += '</table></div>';
       }
@@ -1213,6 +1218,8 @@
     if (u) o += `<details id="mtUge"><summary class="sm">Seneste døgn samlet</summary><div class="sm mut" style="margin:4px 0">${u['døgn']} døgn, ${dm(u.fra)}–${dm(u.til)}</div>${tabs(u)}</details>`;
     o += how('mtHow', 'Sådan er måletavlen regnet', 'Kr er målt el gange timens pris. »Fanget« er den del af afstanden fra døgnets gennemsnitspris til det billigst mulige, der er hentet. Det billigst mulige er døgnets eget timeforbrug med den største time lagt i den billigste time og så fremdeles: 100 % er, at timerne ikke kunne ligge bedre, 0 % er som jævnt over døgnet. '
       + '»Bestilt« er det, planen lovede ved hver times start, »leveret« det målte i de samme timer (varme til rummene uden varmt vand, eller el for luft-luft). '
+      + '»Elpatron« er varmt vand på elpatronen: den sidder ikke på varmepumpens måler, men tæller med i gårsdagens kroner. '
+      + '»Starter« er dem, Varmemodel har bestilt; »+ egne« er, hvor tit varmepumpen selv stoppede og startede igen imens. '
       + '»Under gulvet« er timer og gradtimer under rummets gulv, delt på timer, hvor der måtte varmes, og blokerede (røde) timer. '
       + '»Forudsigelse 6 t« er rummodellens gennemsnitlige fejl 6 timer frem med den varme, der faktisk kom. Måletavlen måler kun – den styrer intet.');
     return o;

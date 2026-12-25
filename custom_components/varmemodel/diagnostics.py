@@ -2,12 +2,36 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict, is_dataclass
+import re
 from typing import Any
 
 from homeassistant.core import HomeAssistant
 
 from . import VarmemodelConfigEntry
 from .planner import air_plan_input_dump, plan_input_dump
+
+
+def _aliases(c: Any) -> dict[str, str]:
+    """Opsætningens navne → rum_1, kilde_1, nabo_1 … (de samme numre som i resten af filen)."""
+    out = {(r["name"] or r["key"]): f"rum_{i + 1}" for i, r in enumerate(c.rooms_cfg)}
+    out.update({r["key"]: f"rum_{i + 1}" for i, r in enumerate(c.rooms_cfg)})
+    out.update({s.name: f"kilde_{i + 1}" for i, s in enumerate(c.sources.values())})
+    nbs = dict.fromkeys(c._label(n) for r in c.rooms_cfg for n in r.get("neighbours") or [])  # noqa: SLF001
+    for n in nbs:
+        out.setdefault(n, f"nabo_{sum(v.startswith('nabo_') for v in out.values()) + 1}")
+    return out
+
+
+def _anonymous(x: Any, names: dict[str, str], pat: re.Pattern[str]) -> Any:
+    """Alle navne skiftet ud – også som nøgler og inde i tekster (længste navn først, og kun som hele ord)."""
+    if is_dataclass(x) and not isinstance(x, type):
+        x = asdict(x)
+    if isinstance(x, dict):
+        return {_anonymous(k, names, pat): _anonymous(v, names, pat) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [_anonymous(v, names, pat) for v in x]
+    return pat.sub(lambda m: names[m.group(0)], x) if isinstance(x, str) else x
 
 
 async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: VarmemodelConfigEntry) -> dict[str, Any]:
@@ -48,4 +72,7 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: Varmemo
             # Luft-luft (0.71.0): genkøres med planner.air_plan_from_dump
             hours, rooms, e_min, e_max, kw = ai
             out["sources"][f"kilde_{i + 1}"]["plan_input"] = air_plan_input_dump(hours, rooms, e_min, e_max, **kw)
-    return out
+    # 0.97.0: navnene stod som nøgler i rummodellerne og de lærte tal – filen er lavet til at blive delt
+    names = _aliases(c)
+    pat = re.compile(r"(?<!\w)(?:" + "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True)) + r")(?!\w)")
+    return _anonymous(out, names, pat) if names else out

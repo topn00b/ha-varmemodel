@@ -19,7 +19,7 @@ from homeassistant.components.recorder.statistics import statistics_during_perio
 from homeassistant.core import State
 from homeassistant.util import dt as dt_util
 
-from . import aggregate as agg
+from . import aggregate as agg, pulse
 from .air_control import band
 from .calibration import (
     Fit,
@@ -416,6 +416,8 @@ class Learning:
     async def async_calibrate(self) -> None:
         try:
             await self.async_collect()
+            await self.pulse_seed(time.time())
+            self._skip_spans = await self._learn_skip_windows(time.time() - ROOM_HISTORY_DAYS * 86400, time.time())
             hours_by_source = await get_instance(self.hass).async_add_executor_job(self._hours_sync)
             results: dict[str, dict[str, Fit]] = {}
             # Kildernes tal følger driften og regnes af vinduet; rummene får hele historikken at vælge af (0.83.0)
@@ -507,9 +509,9 @@ class Learning:
             prev = self.rooms.get(eid)
             if self.mode == MODE_FROZEN and prev:
                 continue
-            # Ny modelopbygning (andre varmekilder eller nabozoner end sidst) er en ny model – ingen ±10 %-grænse
             pe = (prev or {}).get("extra") or {}
-            # Ny regnemetode (CALIB_VERSION) eller ny opbygning er en ny model – den gamle ±10 %-grænse gælder ikke
+            # Ny regnemetode (CALIB_VERSION) eller ny opbygning (andre varmekilder eller nabozoner end sidst) er en ny model: den
+            # forrige kan ikke afprøves mod den
             new_shape = f.value is not None and prev is not None and (prev.get("v") != CALIB_VERSION or
                 set((pe.get("sources") or {})) != set((f.extra.get("sources") or {}))
                 or set((pe.get("neighbours") or {})) != set((f.extra.get("neighbours") or {}))
@@ -521,47 +523,41 @@ class Learning:
                        for k, v in (f.extra.get("sources") or {}).items())
                 # rummets eget vindled (0.43.0) kommer til eller forsvinder
                 or (pe.get("wind_k_per_ms") is None) != (f.extra.get("wind_k_per_ms") is None))
+            keep_prev, note, extra = f.value is None, "ok" if prev else "ny", f.extra
             if new_shape:
-                value, note = f.value, "ny model (ny regnemetode, varmekilder eller naboer ændret)"
-            else:
-                value, note = guard(f.value, _day_base(prev, now)[0] if f.value is not None else (prev.get("value") if prev else None),
-                                    (f.t_out_min, f.t_out_max),
-                                    (prev.get("t_out_min"), prev.get("t_out_max")) if prev else (None, None))
-            keep_prev = note.startswith("begrænset") or f.value is None
-            # (0.88.0) Vagten må ikke holde en model fast, når den nye forudsiger bedre: tallet, vagten måler på (afkølingen),
-            # kan flytte sig meget, uden at forudsigelsen gør det – og en model holdt i ugevis lærer ikke af husets ændringer.
-            # Den nye model (lært uden de seneste døgn) og den holdte afprøves på de samme døgn; den nye tages, når den er
-            # sikkert bedre (samme margen som ``pick_history``: 2 standardfejl).
-            ho = (f.extra or {}).get("afprøvet_uden") if f.value is not None else None
-            if keep_prev and ho and prev and prev.get("value") is not None and eid in room_hours:
-                tail = [h for h in room_hours[eid] if h.ts >= ho["fra"]]
+                note = "ny model (ny regnemetode, varmekilder eller naboer ændret)"
+            elif keep_prev:
+                note = "beholdt (ingen ny værdi)"
+            elif prev and prev.get("value") is not None and eid in room_hours:
+                # (0.97.0) Vagten måler på forudsigelsen: nattens model og den forrige afprøves på de samme seneste døgn, og kun en,
+                # der er sikkert dårligere (2 standardfejl), holdes tilbage. Før målte den på ét tal (afkølingen, ±10 %), som
+                # hopper fra nat til nat, uden at forudsigelsen gør det – så fem rum stod med samme model i uger
+                tail = [h for h in room_hours[eid] if h.ts >= room_hours[eid][-1].ts - ROOM_HOLD_DAYS * 86400]
+                vn = await self.hass.async_add_executor_job(validate_room, tail, f)
                 vh = await self.hass.async_add_executor_job(validate_room, tail, Fit(prev["value"], extra=dict(pe)))
-                if vh is not None and ho["rmse"] < vh["rmse"] - 2 * vh["rmse"] / sqrt(2 * max(vh["n"], 1)):
-                    keep_prev, value = False, f.value
-                    note = f"ny model: forudsiger de seneste {ROOM_HOLD_DAYS} døgn bedre ({ho['rmse']:.2f} mod {vh['rmse']:.2f} °C)"
-                elif vh is not None:
-                    f.extra["vagt_afprøvet"] = {"ny": ho["rmse"], "holdt": vh["rmse"], "døgn": ROOM_HOLD_DAYS}
-            extra = dict(pe) if keep_prev else f.extra
-            if keep_prev and (f.extra or {}).get("vagt_afprøvet"):
-                extra["vagt_afprøvet"] = f.extra["vagt_afprøvet"]
-            if keep_prev and prev and prev.get("value") is not None:
-                # Vagten holder hele den forrige model (værdi og koefficienter sammen), så den hænger sammen med sig selv
-                value = prev["value"]
-            if keep_prev and value is not None and eid in room_hours:
-                # Vagten beholder den forrige model: afprøv den, der faktisk bruges, så præcisionen passer til den
-                for k in ("validated_6h_k", "validated_bias_6h_k", "validated_windows", "validated_off_6h_k", "validated_off_bias_6h_k",
-                          "validated_off_windows"):
-                    extra.pop(k, None)
-                val = await self.hass.async_add_executor_job(validate_room, room_hours[eid], Fit(value, extra=extra))
-                if val is not None:
-                    extra.update(validated_6h_k=val["rmse"], validated_bias_6h_k=val["bias"], validated_windows=val["n"])
-                    if off := val.get("off"):
-                        extra.update(validated_off_6h_k=off["rmse"], validated_off_bias_6h_k=off["bias"], validated_off_windows=off["n"])
+                if vn is not None and vh is not None and vn["rmse"] > vh["rmse"] + 2 * vh["rmse"] / sqrt(2 * max(vh["n"], 1)):
+                    keep_prev = True
+                    note = f"holdt: nattens model forudsiger de seneste {ROOM_HOLD_DAYS} døgn dårligere ({vn['rmse']:.2f} mod {vh['rmse']:.2f} °C)"
+                    changed.append(f"{self._label(eid)}: rummodellen er holdt")
+                    pe = {**pe, "afvist": {"value": f.value, "rmse": vn["rmse"], "holdt_rmse": vh["rmse"], "døgn": ROOM_HOLD_DAYS}}
+            value = prev.get("value") if keep_prev and prev else f.value
+            if keep_prev:
+                extra = dict(pe) if note.startswith("holdt") else {k: v for k, v in pe.items() if k != "afvist"}
+                if value is not None and eid in room_hours:
+                    # Præcisionen skal passe til den model, der faktisk bruges
+                    for k in ("validated_6h_k", "validated_bias_6h_k", "validated_windows", "validated_off_6h_k", "validated_off_bias_6h_k",
+                              "validated_off_windows"):
+                        extra.pop(k, None)
+                    val = await self.hass.async_add_executor_job(validate_room, room_hours[eid], Fit(value, extra=extra))
+                    if val is not None:
+                        extra.update(validated_6h_k=val["rmse"], validated_bias_6h_k=val["bias"], validated_windows=val["n"])
+                        if off := val.get("off"):
+                            extra.update(validated_off_6h_k=off["rmse"], validated_off_bias_6h_k=off["bias"], validated_off_windows=off["n"])
             self.rooms[eid] = {"v": CALIB_VERSION if not keep_prev else (prev or {}).get("v"),
                                "value": value, "guard": note, "n": f.n, "r2": None if f.r2 is None else round(f.r2, 2),
                                "t_out_min": f.t_out_min, "t_out_max": f.t_out_max, "note": f.note,
-                               "fitted_at": now if f.value is not None else (prev or {}).get("fitted_at"), "extra": extra,
-                               "anchor": (_day_base(prev, now)[1] if not new_shape else None) or {"v": value, "t": round(now)}}
+                               # hvornår den model, der bruges, blev lært – ikke hvornår der sidst blev regnet
+                               "fitted_at": (prev or {}).get("fitted_at") if keep_prev else now, "extra": extra}
         self.room_heat = self._room_heat(hours_by_source)
         self.yesterday = self._yesterday(day_of, yday[0])
         try:
@@ -574,6 +570,8 @@ class Learning:
         else:
             self.status = "frozen" if self.mode == MODE_FROZEN else ("ok" if n_ok == n_all else "partial" if n_ok else "insufficient")
             self.status_note = f"{n_ok} af {n_all} tal kunne regnes ud af {n_hours} timer"
+            if held := [self._label(eid) for eid, r in self.rooms.items() if str(r.get("guard") or "").startswith("holdt")]:
+                self.status_note += f" · rummodel holdt: {', '.join(held)}"
         try:
             self.waiting = self._waiting(results, room_fits, now)
         except Exception:  # noqa: BLE001 – en visning må aldrig vælte kalibreringen
@@ -766,8 +764,8 @@ class Learning:
             self.outdoor_backup[b] = info
         fill.sort(key=lambda x: self.outdoor_backup[x[0]]["spredning"])
 
-        def t_out_of(r: dict[str, Any]) -> float | None:
-            if (v := _num((r.get(outdoor) or {}).get("mean")) if outdoor else None) is not None:
+        def t_out_of(ts: int, r: dict[str, Any]) -> float | None:
+            if (v := _num((r.get(outdoor) or {}).get("mean")) if outdoor else None) is not None and not pulse.quiet_at(self.pulse.get(outdoor), ts + 1800):
                 return v
             for b, off in fill:
                 if (o := _num((r.get(b) or {}).get("mean"))) is not None:
@@ -780,13 +778,16 @@ class Learning:
         out: dict[str, list[Hour]] = {sid: [] for sid in self.sources}
         for ts in sorted(rows):
             r = rows[ts]
-            t_out = t_out_of(r)
+            t_out = t_out_of(ts, r)
 
             def val(eid: str | None, fld: str) -> float | None:
                 return _num((r.get(eid) or {}).get(fld)) if eid else None
 
-            tin = [v for v in (val(i, "mean") for i in indoor) if v is not None]
-            self._room_t[ts] = {i: val(i, "mean") for i in set(self._room_temps()) | set(self._neighbour_temps())}
+            # 0.97.0: en tavs følers gamle tal er ikke en måling, og en periode mærket »ignorer« læres der ikke af – hverken i
+            # rummet selv eller hos naboerne
+            temp = {i: None if self.not_learned(i, ts) else val(i, "mean") for i in {*self._room_temps(), *self._neighbour_temps(), *indoor}}
+            tin = [v for i in indoor if (v := temp[i]) is not None]
+            self._room_t[ts] = temp
             c = self.collected.get(str(ts), {})
             for sid, s in self.sources.items():
                 sc = s.collected.get(str(ts), {})
@@ -1024,17 +1025,6 @@ class Learning:
                 out[eid].extra["historik"] = hist
             if keep is not None:
                 keep[eid] = rh
-            # (0.88.0) Den samme model lært uden de seneste døgn og afprøvet på dem: det, vagten på ±10 % måler en ny model
-            # mod, før den holder den forrige (se ``async_calibrate``)
-            if out[eid].value is not None and use:
-                cut = use[-1].ts - ROOM_HOLD_DAYS * 86400
-                try:
-                    f_tr = fit_room([h for h in use if h.ts < cut], run_keys=run_keys, out_gain=by_name or None)
-                    v_tr = validate_room([h for h in rh if h.ts >= cut], f_tr) if f_tr.value is not None else None
-                except Exception:  # noqa: BLE001 – afprøvningen må ikke vælte kalibreringen
-                    v_tr = None
-                if v_tr is not None:
-                    out[eid].extra["afprøvet_uden"] = {"rmse": v_tr["rmse"], "n": v_tr["n"], "fra": cut}
             # Ærlig præcision: modellen afprøvet 6 timer frem med målt tilførsel, som planen og tjekket bruger den
             if (val := validate_room(rh, out[eid])) is not None:
                 out[eid].extra["validated_6h_k"] = val["rmse"]

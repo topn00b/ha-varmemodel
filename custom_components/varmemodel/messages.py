@@ -245,7 +245,7 @@ class Messages:
             if after.get("udeføler"):
                 parts.append("udeføleren")
             self._notify_targets(targets, "Varmemodel mangler data",
-                                 f"{', '.join(parts)} har ikke målt i over 30 min. Varmemodel bruger forudsigelsen imens. Tjek føleren.",
+                                 f"{', '.join(parts)} måler ikke. Varmemodel bruger forudsigelsen imens. Tjek føleren (batteri, forbindelse).",
                                  "varmemodel_mangler_data")
         elif (b_r or before.get("udeføler")) and not (a_r or after.get("udeføler")):
             mob = [t for t in targets if str(t).startswith("notify.mobile_app_")]

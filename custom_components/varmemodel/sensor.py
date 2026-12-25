@@ -117,10 +117,8 @@ class SourceEntity(VarmemodelEntity):
     """En entitet på en varmekildes enhed. Varmekilden fra version 1 beholder sine entitets-id'er."""
 
     def __init__(self, coordinator: VarmemodelCoordinator, s: SourceState, key: str) -> None:
-        entry_id = coordinator.entry.entry_id
-        uid = f"{entry_id}_{key}" if s.legacy_ids else f"{entry_id}_{s.sid}_{key}"
         super().__init__(coordinator, key, sub_id=s.sid, sub_name=s.name,
-                         model="Luft-vand" if s.kind == SOURCE_HYDRONIC else "Luft-luft", unique_id=uid)
+                         model="Luft-vand" if s.kind == SOURCE_HYDRONIC else "Luft-luft", unique_id=coordinator._own_uid(s, key))  # noqa: SLF001
         self.src = s
 
 
@@ -842,7 +840,8 @@ class RoomSensor(RoomEntity, SensorEntity):
             "udeladt_udluftning": e.get("aired_blocks_skipped"),
             "udeladt_afvigere": e.get("outliers_skipped"),
             "begrænsning": r.get("guard"),
-            "beregnet": _ts_local(r.get("fitted_at")),
+            "beregnet": _ts_local(r.get("fitted_at")),  # hvornår den model, der bruges, er lært
+            "nattens_afviste_model": e.get("afvist"),  # (0.97.0) holdt vagten den tilbage: dens tal og begge modellers fejl
             "note": r.get("note") or None,
         }
 
@@ -1128,6 +1127,8 @@ class OutdoorMeanSensor(VarmemodelEntity, SensorEntity):
 class MeasuresSensor(VarmemodelEntity, SensorEntity):
     """Energitiltag fra kalenderen med varmetabet før og efter (antal tiltag med resultat)."""
 
+    # Listen er over de 16 KB, Home Assistant gemmer af en attribut (0.97.0) – og tallene regnes om hver nat
+    _unrecorded_attributes = frozenset({"tiltag"})
     _attr_native_unit_of_measurement = None
 
     def __init__(self, coordinator: VarmemodelCoordinator) -> None:
@@ -1141,12 +1142,15 @@ class MeasuresSensor(VarmemodelEntity, SensorEntity):
     def extra_state_attributes(self) -> dict[str, Any]:
         from .const import CONF_MEASURES_CALENDAR
 
-        return {"kalender": self.coordinator.conf.get(CONF_MEASURES_CALENDAR), "tiltag": self.coordinator.measures or None}
+        last = self.coordinator.runs[-1] if self.coordinator.runs else {}
+        return {"kalender": self.coordinator.conf.get(CONF_MEASURES_CALENDAR), "beregnet": _ts_local(last.get("at")),
+                "tiltag": self.coordinator.measures or None}
 
 
 class ScoreboardSensor(VarmemodelEntity, SensorEntity):
     """Måletavlen (0.90.0): gårsdagens kroner til varme – og døgnets fem tal pr. varmekilde og rum som attributter."""
 
+    _unrecorded_attributes = frozenset({"i_går", "uge", "døgn"})  # lageret har dem i over et år
     _attr_native_unit_of_measurement = "kr"
     _attr_suggested_display_precision = 1
 
@@ -1156,7 +1160,8 @@ class ScoreboardSensor(VarmemodelEntity, SensorEntity):
     @property
     def native_value(self) -> float | None:
         y = (self.coordinator.board_view or {}).get("i_går") or {}
-        kr = [x["kr"] for x in (y.get("kilder") or {}).values() if x.get("kr") is not None]
+        # elpatronen med (0.97.0): den er en del af gårsdagens varmeregning, men sidder ikke på varmepumpens måler
+        kr = [k for x in (y.get("kilder") or {}).values() if x.get("kr") is not None for k in (x["kr"], (x.get("elpatron") or {}).get("kr") or 0.0)]
         return round(sum(kr), 1) if kr else None
 
     @property

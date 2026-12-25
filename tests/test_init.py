@@ -219,85 +219,63 @@ async def test_room_new_shape_skips_guard(ha: HomeAssistant, entry: MockConfigEn
     del co
 
 
-async def test_guarded_room_validates_stored_model(ha: HomeAssistant, entry: MockConfigEntry) -> None:
-    """Bremser vagten et rums tal, beholdes den forrige model – og det er den, der afprøves (ikke den nye)."""
-    from custom_components.varmemodel.calibration import RoomHour
-
-    c = entry.runtime_data
-    prev_extra = {"sources": {"A": {"now": 0.03, "delayed": 0.0}}, "validated_6h_k": 9.9}
-    from custom_components.varmemodel.const import CALIB_VERSION
-
-    c.rooms["sensor.rum_1"] = {"v": CALIB_VERSION, "value": 0.10, "extra": prev_extra, "t_out_min": 0.0, "t_out_max": 5.0}
-    new = Fit(0.30, 50, 0.7, 0.2, 0.0, 5.0, "fit", {"sources": {"A": {"now": 0.05, "delayed": 0.0}}, "validated_6h_k": 0.1})
-    # Rummet følger præcis den model, der gemmes: hele den forrige model (0.10.0: værdi og koefficienter holdes sammen)
-    # Timens temperatur er efter timens tilførsel – samme opstilling som læringen (0.43.0)
-    t, rh = 20.0, []
-    for i in range(200):
-        q = 3.0 if i % 12 < 6 else 0.0
-        t = t + 0.03 * q + 0.10 / 20 * (2.0 - t)
-        rh.append(RoomHour(ts=1_700_000_000 + i * 3600, t_room=round(t, 4), t_out=2.0, inputs={"A": q}))
-
-    def fake(_h, keep=None, _gains=None, _since=None):
-        if keep is not None:
-            keep["sensor.rum_1"] = rh
-        return {"sensor.rum_1": new}
-
-    orig = c._rooms_fit
-    c._rooms_fit = fake
-    try:
-        await c.async_calibrate()
-    finally:
-        c._rooms_fit = orig
-    r = c.rooms["sensor.rum_1"]
-    assert r["guard"].startswith("begrænset") and r["value"] == 0.10
-    ex = r["extra"]
-    assert ex["sources"]["A"]["now"] == 0.03  # den forrige model er beholdt
-    # Afprøvet på den gemte model: hverken den forrige 9,9 eller den nye models 0,1
-    assert ex["validated_windows"] >= 20 and ex["validated_6h_k"] < 0.05
-    assert prev_extra["validated_6h_k"] == 9.9  # den forrige ordbog er ikke ændret
-
-
-async def test_guard_lets_a_better_room_model_through(ha: HomeAssistant, entry: MockConfigEntry) -> None:
-    """0.88.0: vagten på ±10 % må ikke holde en rummodel fast, når den nye forudsiger de seneste døgn sikkert bedre. Den nye
-    (lært uden de døgn) og den holdte afprøves på de samme døgn. Er den holdte lige så god, holdes den – og tallene gemmes."""
+async def test_the_room_guard_judges_the_forecast_not_one_number(ha: HomeAssistant, entry: MockConfigEntry) -> None:
+    """0.97.0: rummet bruger nattens model, også når afkølingen har flyttet sig meget – kun en model, der forudsiger de seneste
+    14 døgn sikkert dårligere end den forrige, holdes tilbage. Før holdt ±10 % på afkølingen fem rum fast i uger, og på døgn, ingen
+    af modellerne havde set (3.–25/12-2026, 4.216 forudsigelser), ramte nattens model bedre i alle rum."""
     from custom_components.varmemodel.calibration import RoomHour
     from custom_components.varmemodel.const import CALIB_VERSION
 
     c = entry.runtime_data
+    # Rummet: 0,03 °C pr. kWh, afkøling 0,10, 2 °C ude – og målestøj som i et rigtigt rum
     t, rh = 20.0, []
     for i in range(24 * 30):
         q = 3.0 if i % 12 < 6 else 0.0
         t = t + 0.03 * q + 0.10 / 20 * (2.0 - t)
-        rh.append(RoomHour(ts=1_700_000_000 + i * 3600, t_room=round(t, 4), t_out=2.0, inputs={"A": q}))
-    cut = rh[-1].ts - 14 * 86400
+        rh.append(RoomHour(ts=1_700_000_000 + i * 3600, t_room=round(t + 0.2 * math.sin(i * 1.3), 4), t_out=2.0, inputs={"A": q}))
+    model = lambda now, free=0.0: {"sources": {"A": {"now": now, "delayed": 0.0}}, "free_heat_k_per_day": free}  # noqa: E731
 
-    async def run(prev_now: float, new_rmse: float) -> dict:
-        c.rooms["sensor.rum_1"] = {"v": CALIB_VERSION, "value": 0.10, "extra": {"sources": {"A": {"now": prev_now, "delayed": 0.0}}},
-                                   "t_out_min": 0.0, "t_out_max": 5.0}
-        new = Fit(0.30, 50, 0.7, 0.2, 0.0, 5.0, "fit", {"sources": {"A": {"now": 0.05, "delayed": 0.0}},
-                                                          "afprøvet_uden": {"rmse": new_rmse, "n": 50, "fra": cut}})
+    async def run(prev: tuple, new: tuple) -> dict:
+        c.rooms["sensor.rum_1"] = {"v": CALIB_VERSION, "value": prev[0], "extra": {**model(*prev[1:]), "validated_6h_k": 9.9},
+                                   "t_out_min": 0.0, "t_out_max": 5.0, "fitted_at": 1_699_000_000}
+        fit = Fit(new[0], 50, 0.7, 0.2, 0.0, 5.0, "fit", {**model(*new[1:]), "validated_6h_k": 0.1})
 
         def fake(_h, keep=None, _gains=None, _since=None):
             if keep is not None:
                 keep["sensor.rum_1"] = rh
-            return {"sensor.rum_1": new}
+            return {"sensor.rum_1": fit}
 
-        orig = c._rooms_fit
-        c._rooms_fit = fake
+        orig = c._rooms_fit  # noqa: SLF001
+        c._rooms_fit = fake  # noqa: SLF001
         try:
             await c.async_calibrate()
         finally:
-            c._rooms_fit = orig
+            c._rooms_fit = orig  # noqa: SLF001
         return c.rooms["sensor.rum_1"]
 
-    # den holdte model rammer ved siden af (halv varme pr. kWh), den nye er afprøvet til 0,02 °C: den nye tages
-    r = await run(0.015, 0.02)
-    assert r["guard"].startswith("ny model: forudsiger de seneste 14 døgn bedre") and r["value"] == 0.30
-    assert r["extra"]["sources"]["A"]["now"] == 0.05
-    # den holdte model passer: den holdes, og afprøvningen af begge står i modellen
-    r = await run(0.03, 0.02)
-    assert r["guard"].startswith("begrænset") and r["value"] == 0.10 and r["extra"]["sources"]["A"]["now"] == 0.03
-    assert r["extra"]["vagt_afprøvet"]["ny"] == 0.02 and r["extra"]["vagt_afprøvet"]["holdt"] < 0.05
+    # Afkølingen er tre gange så stor, og resten af modellen passer til: den nye gælder fra i nat
+    mid = sum(h.t_room for h in rh[-336:]) / 336 - 2.0
+    r = await run((0.10, 0.03), (0.30, 0.03, round(0.20 / 20 * mid * 24, 2)))
+    assert r["value"] == 0.30 and r["guard"] == "ok" and r["fitted_at"] > 1_699_000_000 and "afvist" not in r["extra"]
+    # Den nye rammer ved siden af (halv varme pr. kWh): den forrige bliver, og det kan ses – med dato og nattens tal
+    r = await run((0.10, 0.03), (0.30, 0.015))
+    assert r["value"] == 0.10 and r["guard"].startswith("holdt: nattens model forudsiger de seneste 14 døgn dårligere")
+    ex = r["extra"]
+    assert ex["sources"]["A"]["now"] == 0.03 and r["fitted_at"] == 1_699_000_000  # modellen er stadig fra dengang
+    assert ex["afvist"]["value"] == 0.30 and ex["afvist"]["rmse"] > ex["afvist"]["holdt_rmse"] and ex["afvist"]["holdt_rmse"] < 0.35
+    assert ex["validated_windows"] >= 20 and 0.05 < ex["validated_6h_k"] < 0.35  # afprøvet på den model, der bruges
+    assert any(x.startswith("rum") or "holdt" in x for x in c.runs[-1]["limited"]) and "holdt" in c.status_note
+    # En nat uden ny model: den forrige bliver, men uden mærket fra en tidligere nat
+    c.rooms["sensor.rum_1"]["extra"]["afvist"] = {"value": 0.3}
+    keep, orig = c.rooms["sensor.rum_1"], c._rooms_fit  # noqa: SLF001
+    c._rooms_fit = lambda _h, k=None, _g=None, _s=None: {"sensor.rum_1": Fit(None, 0, extra={}, note="for få timer")}  # noqa: SLF001
+    await c.async_calibrate()
+    c._rooms_fit = orig  # noqa: SLF001
+    r = c.rooms["sensor.rum_1"]
+    assert r["value"] == keep["value"] and r["guard"].startswith("beholdt") and "afvist" not in r["extra"] and "holdt" not in c.status_note
+    # Næste nat rammer den nye igen: den gælder, og mærket er væk
+    r = await run((0.10, 0.03), (0.11, 0.03))
+    assert r["value"] == 0.11 and "afvist" not in r["extra"] and "holdt" not in c.status_note
 
 
 async def test_device_tree(ha: HomeAssistant) -> None:
@@ -431,6 +409,104 @@ async def test_replan_holds_last_known_room_temperature(ha: HomeAssistant) -> No
     await c.async_replan()
     await ha.async_block_till_done()
     assert not c.plans[hyd]["rooms_estimated"] and flag().state == "off" and not issues()
+
+
+async def _one_room(ha: HomeAssistant, more: dict | None = None, room: dict | None = None) -> tuple:
+    """Et hus med én vandbåren kilde og rummet »Stue« (gulv 20 °C) med en model – klar til en plan."""
+    from datetime import datetime as _dt
+
+    from homeassistant.config_entries import ConfigSubentry
+
+    h0 = int(time.time() // 3600 * 3600)
+    loc = dt_util.get_default_time_zone()
+    items = [{"t": _dt.fromtimestamp(h0 + k * 3600, loc).strftime("%Y-%m-%dT%H"), "el": 1.0 + (k % 6) * 0.3} for k in range(24)]
+    ha.states.async_set("sensor.pris", "1.5", {"timer": items})
+    ha.states.async_set("sensor.ude", "2.0", {"state_class": "measurement"})
+    ha.states.async_set("sensor.rum_1", "20.5", {"state_class": "measurement"})
+    ha.states.async_set("input_number.min_1", "20")
+    e = MockConfigEntry(domain=DOMAIN, title="Hus", version=2, data={**HOUSE, "price_entity": "sensor.pris", **(more or {})},
+                        subentries_data=[_sub(HYD, "source")])
+    e.add_to_hass(ha)
+    hyd = next(iter(e.subentries))
+    ha.config_entries.async_add_subentry(e, ConfigSubentry(data={"name": "Stue", "temperature": "sensor.rum_1", "minimum_entity": "input_number.min_1",
+                                                                 "heat_source": hyd, **(room or {})}, subentry_type="room", title="Stue", unique_id=None))
+    assert await ha.config_entries.async_setup(e.entry_id)
+    await ha.async_block_till_done()
+    c = e.runtime_data
+    c.rooms["sensor.rum_1"] = {"value": 0.1, "extra": {"sources": {"Luft-vand": {"now": 0.03, "delayed": 0.02}}, "accuracy_6h_k": 0.2}}
+    c._started -= 3600  # noqa: SLF001 – ude af de første minutter efter start
+    return c, hyd
+
+
+async def test_a_silent_sensor_is_missing_even_though_it_shows_a_number(ha: HomeAssistant) -> None:
+    """0.97.0: en føler med fladt batteri beholder sit sidste tal i Home Assistant. Når den har tiet længere, end den plejer,
+    regnes den som væk: forudsigelsen tager over, »Mangler data« går on, og rummet tælles ikke på måletavlen."""
+    c, hyd = await _one_room(ha)
+    now = time.time()
+    await c.async_replan()
+    assert c.plans[hyd]["rooms_planned"] == ["Stue"] and not c.missing_data.get("rum")
+    # Føleren plejer at melde mindst hver halve time – og har nu tiet i seks timer på det samme tal
+    old = now - 6 * 3600
+    c.pulse["sensor.rum_1"] = {"v": 20.5, "r": old, "d": {f"2026-01-{d:02d}": 1800 for d in range(1, 9)}, "s": [], "silent": False}
+    ha.states.async_remove("sensor.rum_1")
+    ha.states.async_set("sensor.rum_1", "20.5", {"state_class": "measurement"}, timestamp=old)
+    c.ledger["h"].clear()
+    c._recent5_sync = lambda s, a, b: ({}, {})  # noqa: SLF001
+    await c.async_replan()
+    await ha.async_block_till_done()
+    assert c.pulse["sensor.rum_1"]["silent"] and c._state_num("sensor.rum_1") is None  # noqa: SLF001
+    est = c.plans[hyd]["rooms_estimated"]["Stue"]
+    assert est["forudsagt"] < 20.0 and 355 <= est["minutter"] <= 365  # seks timer uden varme, regnet fra den sidste rigtige måling
+    x = c.missing_data["rum"]["Stue"]
+    assert x["bruger"] == "forudsigelsen" and 355 <= x["minutter"] <= 365
+    assert next(s for s in ha.states.async_all("binary_sensor") if s.entity_id.endswith("missing_data")).state == "on"
+    assert not any("Stue" in h["r"] for h in c.ledger["h"].values())  # intet »under gulvet« af et gammelt tal
+    assert c._data()["pulse"]["sensor.rum_1"]["silent"]  # noqa: SLF001 – huskes over en genstart
+    # Batteriet er skiftet: den nye værdi gælder med det samme, og tavsheden huskes som en periode til læringen
+    ha.states.async_set("sensor.rum_1", "19.2", {"state_class": "measurement"})
+    assert c._state_num("sensor.rum_1") == 19.2  # noqa: SLF001
+    await c.async_replan()
+    await ha.async_block_till_done()
+    assert not c.missing_data.get("rum") and not c.plans[hyd]["rooms_estimated"]
+    a, b = c.pulse["sensor.rum_1"]["s"][0]
+    assert abs(a - old) < 2 and abs(b - time.time()) < 60
+
+
+async def test_the_pulse_is_seeded_from_history_and_silent_hours_are_not_learned(ha: HomeAssistant) -> None:
+    """Første gang regnes pulsen af historikken, så en føler, der allerede er – eller har været – tavs, findes med det samme.
+    De tavse timer (og »ignorer« i kalenderen) er ikke målinger: rummene lærer ikke af dem."""
+    from unittest.mock import patch
+
+    from homeassistant.components.recorder import get_instance
+
+    c, _hyd = await _one_room(ha)
+    now = time.time()
+    h0 = int(now // 3600 * 3600)
+    rows, t, v = [], now - 13 * 86400, 20.0
+    while t < now - 4 * 86400:
+        t, v = t + 1800, 20.2 if v == 20.0 else 20.0
+        rows.append((t, v))
+    back = now - 86400
+    dead = rows[-1][0]
+    rows += [(back + k * 1800, 19.0 + 0.1 * (k % 2)) for k in range(47)]
+    c._pulse_rows_sync = lambda ids: {"sensor.rum_1": rows}  # noqa: SLF001
+    c.pulse.clear()
+    await c.async_calibrate()  # kalibreringen efter en opdatering venter ikke på den første plan
+    assert c.pulse["sensor.rum_1"]["s"] == [[dead, back]]
+    c.pulse.clear()
+    ha.states.async_set("sensor.rum_1", "19.4", {"state_class": "measurement"})
+    await c.async_replan()
+    assert c.pulse["sensor.rum_1"]["s"] == [[dead, back]] and not c.pulse["sensor.rum_1"]["silent"]
+    await c.async_replan()
+    stats = {"sensor.rum_1": [{"start": h0 - k * 3600, "mean": 20.0} for k in range(1, 100)],
+             "sensor.ude": [{"start": h0 - k * 3600, "mean": 3.0} for k in range(1, 100)]}
+    c._skip_spans = [(h0 - 6 * 3600, h0 - 4 * 3600)]  # noqa: SLF001 – »ignorer« i kalenderen
+    with patch("custom_components.varmemodel.learning.statistics_during_period", return_value=stats):
+        await get_instance(ha).async_add_executor_job(c._hours_sync)  # noqa: SLF001
+    got = {int((h0 - ts) / 3600): x["sensor.rum_1"] for ts, x in c._room_t.items()}  # noqa: SLF001
+    assert got[2] == 20.0 and got[10] == 20.0  # efter batteriskiftet
+    assert got[5] is None and got[6] is None and got[7] == 20.0 and got[3] == 20.0  # ignoreret
+    assert all(got[k] is None for k in range(26, 95))  # tavs
 
 
 async def test_outdoor_missing_uses_forecast_and_flags(ha: HomeAssistant) -> None:
@@ -793,6 +869,22 @@ async def test_air_learns_own_stops_and_lift_from_history(ha: HomeAssistant, mon
     c.settings[f"{air}.air_ref"] = "Loft"
     await c._air_cycle_learn(s, "climate.ll", now + 2000)  # noqa: SLF001
     assert c.air[air]["cyc"]["stop"] == cyc["stop"]
+    # (0.97.0) Måletavlen tæller alle varmepumpens egne stop – også dem, hvor setpunktet stod over føleren ved enheden (dens
+    # egen føler kan være meget varmere), som ikke siger noget om dybden
+    n_day = lambda: sum(x["s"][air].get("eg") or 0 for x in c.ledger["d"].values() if air in (x.get("s") or {}))  # noqa: E731
+    assert n_day() == 3
+    rows["climate.ll"] = [State("climate.ll", z.state, {**heat, "temperature": 21.5}, last_updated=z.last_updated) for z in rows["climate.ll"]]
+    c.air[air].pop("cyc")
+    c.ledger["d"].clear()
+    await c._air_cycle_learn(s, "climate.ll", now + 3000)  # noqa: SLF001
+    assert n_day() == 3 and c.air[air]["cyc"]["stop"].get("Mid", []) == []
+    # … og stop, mens føleren ved enheden var tavs, siger heller ikke noget om dybden: heller ikke dem, der er gemt
+    c.air[air]["cyc"]["stop"] = {"Mid": [[t0 - 86400, 1.5], [t0 + 3600, 0.5], [t0 + 5400, 0.5]]}
+    c.pulse["sensor.rum_2"] = {"v": 21.6, "r": now, "d": {}, "s": [[t0 - 3600, now - 60]], "silent": False}
+    await c._air_cycle_learn(s, "climate.ll", now + 4000)  # noqa: SLF001
+    assert c.air[air]["cyc"]["stop"] == {"Mid": [[t0 - 86400, 1.5]]} and n_day() == 3
+    c.pulse.pop("sensor.rum_2")
+    c.air[air]["cyc"] = {**cyc, "t": now + 4000}
     # Planen: mens varmepumpen kører, regnes rummet fra målingen uden løftet – og ikke, når den har stået længe
     c.rooms["sensor.rum_2"] = {"value": 0.4, "r2": 0.6, "extra": {"sources": {"Luft-luft": {"now": 0.7, "delayed": 0.0}}, "accuracy_6h_k": 0.3}}
     ha.states.async_set("sensor.rum_2", "21.6", {"state_class": "measurement"})
@@ -1962,6 +2054,70 @@ async def test_red_day_message(ha: HomeAssistant) -> None:
     assert len(events) == 1  # under 8 timer: ingen dagsbesked (og Gang begynder ikke inden for 3 timer)
 
 
+async def test_the_scoreboard_reads_the_heater_and_mends_days_that_were_cut(ha: HomeAssistant) -> None:
+    """0.97.0: elpatronens tæller lægges i lageret time for time og tæller med i gårsdagens kroner. Et døgn, der blev skåret over
+    af beskæringen, regnes igen af timestatistikken – med sine tællere (starter), som lageret stadig har."""
+    from datetime import datetime as _dt
+    from unittest.mock import patch
+
+    from custom_components.varmemodel.const import DOMAIN as D
+    from custom_components.varmemodel.sensor import ScoreboardSensor
+
+    c, sid = await _one_room(ha)
+    s = c.sources[sid]
+    heater = er.async_get(ha).async_get_or_create("sensor", D, c._own_uid(s, "dhw_heater_energy")).entity_id  # noqa: SLF001
+    el = s.eid("electricity_energy")
+    mid = int(dt_util.start_of_local_day().timestamp())
+    led = c.ledger
+    led["h"].clear()
+    led["d"].clear()
+    for k in range(-24 * 3, 0):  # lagerets timer: tre døgn
+        led["h"][str(mid + k * 3600)] = {"s": {sid: {"p": 1.0, "pe": 0.3, "pr": 2.0, "b": False}}, "r": {}}
+    cut = _dt.fromtimestamp(mid - 86400 * 5 + 7200, dt_util.get_default_time_zone()).date().isoformat()
+    led["d"][cut] = {"s": {sid: {"st": 4, "w": 9}}, "sc": {"dato": cut, "kilder": {s.name: {"c": None, "bestilt": 0.4, "leveret": 0.4, "heat": True,
+                     "timer": 1, "starter": 4, "skrivninger": 9, "døgn": 1}}, "rum": {}, "gd": 0.6, "gd_n": 1}}
+
+    def stats(_h, start, end, ids, _p, _u, types):
+        ts = range(int(start.timestamp() // 3600 * 3600), int(end.timestamp()), 3600)
+        val = {el: 0.5, heater: 0.25, "sensor.pris": 2.0, "sensor.ude": 5.0, "sensor.rum_1": 20.4}
+        return {e: [{"start": t, "change": val.get(e), "mean": val.get(e), "state": val.get(e)} for t in ts] for e in ids}
+
+    with patch("custom_components.varmemodel.board.statistics_during_period", side_effect=stats):
+        await c.async_ledger_hours()
+    y = c.board_view["i_går"]["kilder"][s.name]
+    assert y["el_kwh"] == 12.0 and y["kr"] == 24.0 and y["elpatron"] == {"el_kwh": 6.0, "kr": 12.0, "døgn": 1}
+    assert ScoreboardSensor(c).native_value == 36.0
+    mended = led["d"][cut]["sc"]
+    assert mended["bf"] == 2 and mended["kilder"][s.name]["c"]["el"] == 12.0 and mended["kilder"][s.name]["starter"] == 4
+    assert mended["kilder"][s.name]["elpatron"]["el"] == 6.0 and mended["rum"]["Stue"]["lo"] == 0.4
+
+
+async def test_the_usual_level_covers_every_room_the_plan_can_report(ha: HomeAssistant) -> None:
+    """0.97.0: et rum, der ikke er »med i planen«, men som kilden varmer for, fik ingen sædvanlig dårlig dag – så beskeden »kun det
+    usædvanlige« kom om et rum, der altid ligger under sit gulv. Timer, hvor føleren var tavs, tæller ikke med."""
+    from unittest.mock import patch
+
+    from homeassistant.components.recorder import get_instance
+
+    c, sid = await _one_room(ha, room={"in_plan": False})
+    now = int(time.time() // 3600 * 3600)
+    rows = {"sensor.rum_1": [{"start": now - k * 3600, "min": 19.2} for k in range(24, 24 * 9)] + [{"start": now - k * 3600, "min": 12.0} for k in range(24 * 9, 24 * 11)]}
+    c.pulse["sensor.rum_1"] = {"v": 1, "r": now, "d": {}, "s": [[now - 24 * 12 * 3600, now - 24 * 9 * 3600 + 3600]], "silent": False}
+    with patch("custom_components.varmemodel.coordinator.statistics_during_period", return_value=rows):
+        base = await get_instance(ha).async_add_executor_job(c._room_base_sync, c.sources[sid])  # noqa: SLF001
+    assert base == {"Stue": -0.8}
+
+
+async def test_large_attributes_are_kept_out_of_the_history(ha: HomeAssistant) -> None:
+    """Attributter over 16 KB gemmer Home Assistant ikke – og skriver en advarsel hver gang. De store lister holdes ude."""
+    from custom_components.varmemodel.sensor import MeasuresSensor, ScoreboardSensor
+
+    c, _sid = await _one_room(ha)
+    assert "tiltag" in MeasuresSensor._unrecorded_attributes and {"døgn", "uge"} <= ScoreboardSensor._unrecorded_attributes  # noqa: SLF001
+    c.runs = [{"at": 1_700_000_000}]
+    assert MeasuresSensor(c).extra_state_attributes["beregnet"].startswith("2023-11-14")  # kortets »(sidst …)«
+
+
 def test_usual_margin() -> None:
     """Det sædvanlige: 20 %-fraktilen af døgnenes laveste margen over gulvet; for få døgn eller intet gulv: ukendt."""
     from custom_components.varmemodel.coordinator import usual_margin
@@ -2190,6 +2346,28 @@ async def test_diagnostics_has_replayable_plan_input(ha: HomeAssistant) -> None:
     assert "sensor." not in json.dumps(pi) and pi["hours"][0]["h"] == 0 and len(pi["hours"]) == 24
     p = plan_from_dump(pi)
     assert [x["heat_kw"] for x in p.hours] == [x["heat_kw"] for x in c.plans[sid]["hours"]]
+
+
+async def test_diagnostics_has_no_names_from_the_setup(ha: HomeAssistant) -> None:
+    """0.97.0: filen er lavet til at blive delt – ingen rum-, kilde- eller følernavne, heller ikke som nøgler eller inde i tekster."""
+    import json
+
+    from custom_components.varmemodel.diagnostics import async_get_config_entry_diagnostics
+
+    ha.states.async_set("sensor.skur", "9", {"friendly_name": "Skuret bag huset"})
+    c, sid = await _one_room(ha, room={"neighbours": ["sensor.skur"]})
+    s = c.sources[sid]
+    c.rooms["sensor.rum_1"]["extra"].update(neighbours={"Skuret bag huset": {"per_h_k": 0.1}}, neighbours_negative_dropped=["Stue"])
+    c.runs = [{"at": 1, "limited": ["Stue: afkøling", "Luft-vand: heat_loss"], "note": "Stuen er ikke et navn"}]
+    s.accepted["out_gain"] = {"value": 1, "extra": {"rum": {"Stue": {"pct_pr_grad": 1.0}}}}
+    d = await async_get_config_entry_diagnostics(ha, c.entry)
+    txt = json.dumps(d, ensure_ascii=False, default=lambda o: getattr(o, "__dict__", str(o)))
+    assert "Skuret" not in txt and '"Stue"' not in txt and "Stue:" not in txt and "Luft-vand" not in txt
+    assert d["runs"][0]["limited"] == ["rum_1: afkøling", "kilde_1: heat_loss"] and d["runs"][0]["note"] == "Stuen er ikke et navn"
+    assert d["rooms_fit"]["rum_1"]["extra"]["sources"] == {"kilde_1": {"now": 0.03, "delayed": 0.02}}
+    assert d["rooms_fit"]["rum_1"]["extra"]["neighbours"] == {"nabo_1": {"per_h_k": 0.1}}
+    assert d["sources"]["kilde_1"]["accepted"]["out_gain"]["extra"]["rum"] == {"rum_1": {"pct_pr_grad": 1.0}}
+    assert c.rooms["sensor.rum_1"]["extra"]["sources"].keys() == {"Luft-vand"}  # huset selv er urørt
 
 
 def test_day_health_counts_starts_short_runs_and_defrosts() -> None:

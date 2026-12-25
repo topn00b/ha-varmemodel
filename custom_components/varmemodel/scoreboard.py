@@ -48,7 +48,10 @@ def _source_day(hours: list[dict[str, Any]], heat: bool) -> dict[str, Any]:
     c = capture([(float(x["m"]), float(x["pr"])) for x in hours if x.get("m") is not None and x.get("pr") is not None])
     got = "q" if heat else "m"
     both = [(float(x["p"]), float(x[got])) for x in hours if x.get("p") is not None and x.get(got) is not None]
-    return {"c": c, "bestilt": sum(p for p, _ in both), "leveret": sum(g for _, g in both), "timer": len(both)}
+    # 0.97.0: elpatronens el for sig – den sidder ikke på varmepumpens måler
+    hz = [(float(x["hz"]), float(x.get("pr") or 0.0)) for x in hours if x.get("hz") is not None]
+    return {"c": c, "bestilt": sum(p for p, _ in both), "leveret": sum(g for _, g in both), "timer": len(both),
+            "elpatron": {"el": sum(e for e, _ in hz), "kr": sum(e * p for e, p in hz), "døgn": 1} if hz else None}
 
 
 def _room_day(hours: list[dict[str, Any]]) -> dict[str, Any]:
@@ -83,13 +86,24 @@ def day_raw(led: dict[str, Any], day: str, day_of: Callable[[int], str], sources
         mine = [h["s"][sid] for h in hrs if sid in (h.get("s") or {})]
         if mine:
             src[info["name"]] = {**_source_day(mine, bool(info.get("heat"))), "heat": bool(info.get("heat")),
-                                 "starter": (cnt.get(sid) or {}).get("st"), "skrivninger": (cnt.get(sid) or {}).get("w"), "døgn": 1}
+                                 "starter": (cnt.get(sid) or {}).get("st"), "skrivninger": (cnt.get(sid) or {}).get("w"),
+                                 "egne_stop": (cnt.get(sid) or {}).get("eg"), "døgn": 1}
     names = sorted({n for h in hrs for n in (h.get("r") or {})})
     rooms = {n: _room_day([h["r"][n] for h in hrs if n in (h.get("r") or {})]) for n in names}
     out = [float(h["o"]) for h in hrs if h.get("o") is not None]
     return {"dato": day, "kilder": src, "rum": {n: r for n, r in rooms.items() if r["timer"] or r["n6"]},
             # døgnets graddage (0.92.0) – til »pr. graddag« i før/efter for tiltag; ``gd_n``: timer med udetemperatur
             "gd": round(sum(max(0.0, GD_BASE - t) for t in out) / 24, 3), "gd_n": len(out)}
+
+
+def replaces(own: dict[str, Any] | None, stat: dict[str, Any]) -> bool:
+    """Om et døgn regnet af statistikken (``stat``) skal stå i stedet for det gemte: når intet er gemt, når det gemte selv er
+    af statistikken – eller når lagerets eget døgn mangler el og kroner, og statistikken har dem (et døgn, der blev skåret
+    over før 0.97.0, eller hvor lageret begyndte midt på dagen)."""
+    if not own or not own.get("kilder") or own.get("bf"):
+        return True
+    has = lambda raw: any(s.get("c") for s in raw["kilder"].values())  # noqa: E731
+    return has(stat) and not has(own)
 
 
 def add(a: dict[str, Any] | None, b: dict[str, Any]) -> dict[str, Any]:
@@ -105,9 +119,11 @@ def add(a: dict[str, Any] | None, b: dict[str, Any]) -> dict[str, Any]:
             t["c"] = {k: (t["c"] or {}).get(k, 0.0) + v for k, v in s["c"].items() if k != "priced"}
         for k in ("bestilt", "leveret", "timer", "døgn"):
             t[k] += s[k]
-        for k in ("starter", "skrivninger"):
-            if s[k] is not None:
-                t[k] = (t[k] or 0) + s[k]
+        for k in ("starter", "skrivninger", "egne_stop"):
+            if s.get(k) is not None:
+                t[k] = (t.get(k) or 0) + s[k]
+        if hz := s.get("elpatron"):
+            t["elpatron"] = {k: (t.get("elpatron") or {}).get(k, 0) + v for k, v in hz.items()}
     for name, r in b["rum"].items():
         t = a["rum"].get(name)
         if t is None:
@@ -128,7 +144,8 @@ def show(raw: dict[str, Any]) -> dict[str, Any]:
         # et døgn regnet af statistikken uden pris (``priced`` False): kun el
         money = {} if s["c"] is None else (_money(s["c"]) if s["c"].get("priced", True) else {"el_kwh": round(s["c"]["el"], 2)})
         x: dict[str, Any] = {**money, "enhed": "kWh varme" if s["heat"] else "kWh el",
-                             "timer": s["timer"], "starter": s["starter"], "skrivninger": s["skrivninger"]}
+                             "timer": s["timer"], "starter": s["starter"], "skrivninger": s["skrivninger"], "egne_stop": s.get("egne_stop"),
+                             "elpatron": {"el_kwh": round(hz["el"], 2), "kr": round(hz["kr"], 2), "døgn": hz["døgn"]} if (hz := s.get("elpatron")) else None}
         if s["timer"]:
             x.update(bestilt=round(s["bestilt"], 1), leveret=round(s["leveret"], 1),
                      leveret_pct=round(100 * s["leveret"] / s["bestilt"]) if s["bestilt"] > 0.05 else None)
@@ -141,11 +158,15 @@ def show(raw: dict[str, Any]) -> dict[str, Any]:
 
 
 def board(led: dict[str, Any], today: str, yesterday: str, week: list[str], day_of: Callable[[int], str],
-          sources: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    """Måletavlen til visning: i går, de seneste døgn samlet (``week``: datoerne) og døgnene enkeltvis. Hvert afsluttet døgn,
-    der endnu har sine timer i lageret, regnes om og gemmes i lageret (``sc``) – ældre døgn står, som de blev regnet."""
+          sources: dict[str, dict[str, Any]], since: str) -> dict[str, Any]:
+    """Måletavlen til visning: i går, de seneste døgn samlet (``week``: datoerne) og døgnene enkeltvis. Afsluttede døgn fra
+    ``since`` regnes om (deres målinger kan stadig komme) og gemmes i lageret (``sc``); ældre døgn står, som de blev regnet.
+    0.97.0: et ældre døgn blev før regnet om af de timer, der var tilbage, mens lageret beskar dem time for time efter 14
+    døgn – så endte dets gemte tal som summen af den sidste time."""
     for day in sorted({day_of(int(k)) for k in led.get("h", {})}):
-        if day < today and (raw := day_raw(led, day, day_of, sources)) is not None:
+        if day >= today or (day < since and (led["d"].get(day) or {}).get("sc")):
+            continue
+        if (raw := day_raw(led, day, day_of, sources)) is not None:
             led["d"].setdefault(day, {})["sc"] = raw
     done = {d: x["sc"] for d, x in led.get("d", {}).items() if x.get("sc") and d < today}
     total: dict[str, Any] | None = None

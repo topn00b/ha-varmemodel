@@ -30,8 +30,9 @@ Hver nat kl. 03:17 regnes alle tal ud igen af de seneste 60 dages timestatistik.
 
 ### Sikkerhed mod selvforstærkning
 
-- Et tal må højst flytte sig **±10 %** pr. kalibrering.
+- En varmekildes tal må højst flytte sig **±10 %** pr. kalibrering.
 - Når der kommer målinger fra mindst 2 grader **koldere** vejr end før, må det flytte sig **±30 %**, så modellen lærer hurtigt, når vinteren kommer.
+- Et rums model følger nattens beregning (0.97.0). Den og den forrige afprøves på de seneste 14 døgn, og kun en, der forudsiger sikkert dårligere, holdes tilbage – så står det på rummets tal, hvornår den brugte model er lært, og hvad nattens gav.
 - Er der for få data, beholdes den sidste gode værdi.
 - Tilstanden **Fastfrosset** stopper al læring, f.eks. når tallene bruges til styring.
 
@@ -126,7 +127,7 @@ For hver vandbåren varmekilde laves en plan for de næste op til 36 timer, hver
 
 **Forsigtighed ved kulde:** er vejrudsigten mere end 1 °C koldere end det laveste, varmetabet er målt ved, regnes der med så mange % større varmetab, og rummenes margen hæves 0,2 °C. Standard er 10 %, og 0 slår det fra.
 
-**Luft-luft i planen:** en luft-luft-varmepumpe får sin egen plan i kWh el pr. time, fordi rummene lærer grader pr. kWh el. Varmen måles ikke, så der er intet husbehov at fordele. Planen varmer kun så meget, at rummene holder gulv + komfort + usikkerhed (+ forvarmning før blokeringer), i de billigste timer før behovet. Der varmes aldrig i blokerede timer, og aldrig så meget, at et rum kommer over sit loft. Loftet sættes pr. rum som *Maks.-temperatur (loft)* i rummets opsætning; er et rum allerede over loftet, varmes der ikke, før det er faldet. Kilden får sensorerne *Plan nu*, *Plan pris* og *Anbefalet styring*. Den anbefalede styring holder mindst 30 min. tændt og 15 min. slukket og viser et setpunkt (loftet minus 0,5 °C), som enheden selv regulerer efter. Laveste og højeste el pr. time lærer planen af kildens egne driftstimer.
+**Luft-luft i planen:** en luft-luft-varmepumpe får sin egen plan i kWh el pr. time, fordi rummene lærer grader pr. kWh el. Varmen måles ikke, så der er intet husbehov at fordele. Planen varmer kun så meget, at rummene holder gulv + komfort + usikkerhed (+ forvarmning før blokeringer), i de billigste timer før behovet. Der varmes aldrig i blokerede timer, og aldrig så meget, at et rum kommer over sit loft. Loftet sættes pr. rum som *Maks.-temperatur (loft)* i rummets opsætning; er et rum allerede over loftet, varmes der ikke, før det er faldet. Kilden får sensorerne *Plan nu*, *Plan pris* og *Anbefalet styring*. Den anbefalede styring holder mindst 60 min. tændt og 30 min. slukket og viser et setpunkt (loftet minus 0,5 °C), som enheden selv regulerer efter. Laveste og højeste el pr. time lærer planen af kildens egne driftstimer.
 
 **Varmecentral (valgfri):** vælg rumføleren i et uopvarmet rum (kælder/teknikrum), som kun varmes af tab fra varmeinstallationen. Rummets tab til jorden, *varmetab (W/K)* × (rum − jordtemperatur), er spildvarme, som varmemåleren tæller med. Det trækkes fra, før husets eget varmetab fittes, og planen lægger det til behovet med rummets snit de seneste 7 døgn. Tabet holdes fast (sæt det ud fra U·A for vægge, gulv og dør), fordi det ikke kan skilles fra husets tab med få data. Et frit fit af begge vises som diagnose (`plant_room_free_fit`) og markeres brugbart først ved ≥ 40 blokke, ≥ 3 K spredning og |korrelation| < 0,7. Et varmere teknikrum betyder mere tab; bedre isolerede rør og beholdere sænker det.
 
@@ -237,6 +238,14 @@ Attributten `flow_search` viser `værn` (opstart/stopværn og målet), `startlø
 **0.92.0:** Før og efter tiltag måles nu på måletavlens tal (fanen Energitiltag): kroner og kWh el pr. graddag for tiltagets varmekilde, timer under gulvet pr. døgn for dens rum og leveret mod bestilt – op til 14 døgn før og efter datoen, mindst 3 døgn på hver side (foreløbig under 7). Døgn før måletavlen begyndte regnes af timestatistikken (op til 45 døgn tilbage; uden bestilling og med rummenes nuværende gulve). Tiltag inden for tre døgn af hinanden mærkes, fordi de ikke kan skilles ad. Det gamle varmetab før og efter (W/K) står i et fold-ud-afsnit.
 
 **0.92.1:** Før og efter tiltag: døgnene før måletavlen fik ingen pris, når prisentitetens statistik er uden middel (en tæller-statistik) – nu bruges timens sidste værdi, så kroner pr. graddag også regnes for dem.
+
+**0.97.0:** Det, der måles, skal passe.
+
+- **Måletavlens døgn står fast.** Lagerets timer beskæres efter 14 døgn, og måletavlen regnede de gamle døgn om af de timer, der var tilbage – så endte et døgn som summen af sin sidste time. Nu regnes et døgn kun om, mens dets målinger kan komme (4 døgn). Døgn, der nåede at blive skåret over, regnes igen af timestatistikken (el, kroner og rum; uden bestilt mod leveret).
+- **En føler, der tier, er væk.** Se »Følere der tier« under planlæggeren. Første gang læres pauserne af historikken, så en føler, der allerede har været tavs, findes – og de timer læres der ikke af.
+- **Rummene følger nattens model.** Vagten på ±10 % målte på afkølingen, som hopper fra nat til nat, uden at forudsigelsen gør det; den kunne holde et rum på samme model i uger. Nu måler den på forudsigelsen. Afprøvet dag for dag på 23 nætter og 11 rum (4.216 forudsigelser af døgn, ingen model havde set): fejlen et døgn frem 0,83 mod 0,88 °C, bedre eller ens i alle rum.
+- **Elpatronen står på måletavlen** med egen linje og tæller med i gårsdagens kroner. **Varmepumpens egne stop** står ved siden af de starter, Varmemodel har bestilt.
+- »Ignorer« i tiltags-kalenderen gælder også rummodellerne. Beskeden om et koldt rum kommer kun ved det usædvanlige – også for rum, der ikke tæller med i planen. Diagnostikfilen har ingen navne fra opsætningen. `tools/replay_plan.py` kan også køre en luft-luft-plan.
 
 **0.82.0:** Ny valgliste for en luft-luft-kilde: **»Varmest ved enheden«** – hvor varmt der højst må blive ved føleren ved enheden, i rummets egne grader. Stigens højeste setpunkt regnes ud af valget (minus den lærte dybde), så varmepumpen kan holde rummet ved enheden varmt nok til at forsyne de rum, den varmer for gennem ventilationen – uden at brugeren skal oversætte det til et setpunkt. Uden valg gælder »Højeste setpunkt« som før.
 
@@ -615,7 +624,7 @@ Reglerne:
 - aldrig varme i blokerede timer; slukker straks
 - mindst 60 min. tændt og 30 min. slukket
 - højst én ændring pr. 15 min.
-- fremløbsmålet holdes mindst 1 time og ændres med mindst 1 °C
+- fremløbsmålet holdes mindst 15 minutter og ændres med mindst 1 °C
 
 Attributterne tæller pr. døgn skrivninger, tænd/sluk-skift og varme i blokerede timer. *within_limits* er sand, når der er højst 8 tænd/sluk-skift og ingen varme i blokerede timer (justering af fremløbet skåner ikke noget).
 
@@ -626,6 +635,8 @@ Attributterne tæller pr. døgn skrivninger, tænd/sluk-skift og varme i blokere
 - Planens egen forudsigelse står som *ventet_med_plan*.
 - Status er *ramt*, *over* eller *under*. Afviger et rum mere end grænsen, vises det som afvigelse.
 - *Ramt* er inden for rummets margen. *Grænsen* er 2 × rummets ærlige præcision, dvs. den største af fittets og den afprøvede. Margenens loft på 0,6 °C gælder kun planen, så et svagt rum (fx ±1,2 °C) ikke giver falske afvigelser.
+
+**Følere der tier (0.97.0):** en føler med fladt batteri beholder sit sidste tal i Home Assistant, så den ser frisk ud. Varmemodel lærer, hvor længe hver føler plejer at tie mellem to meldinger. Har den tiet over 2,5 gange så længe som den næstlængste af de seneste døgns længste pauser (mindst 30 min.), regnes den som væk – fra den sidste melding. De tavse timer læres der ikke af, og de tælles ikke på måletavlen.
 
 **Følere der falder ud:** svarer en rum- eller udeføler ikke, bruges den sidst kendte værdi i op til 30 min. Korte udfald, fx når en skytjeneste er nede et øjeblik, giver ingen alarm. Rummet står under *rooms_held* på *Plan nu*.
 
@@ -877,7 +888,7 @@ Hver sensor har attributter, der viser datagrundlaget:
 | `præcision_6_timer_afprøvet` | samme, men afprøvet ærligt: modellen køres 6 timer frem fra den målte temperatur med den målte tilførsel, hver 3. time i hele perioden, uden at sortere afvigere fra. Den største af de to bruges som rummets usikkerhed i planen og tjekket. Bremser ±10 %-grænsen tallet, beholdes den forrige model, og det er den, der afprøves | tæt på `præcision_6_timer` = modellen holder; meget større = fittet er for optimistisk |
 | `skævhed_6_timer_afprøvet` | middelfejlen i afprøvningen (målt − ventet) | nær 0 = ingen skævhed; plus = rummet bliver varmere end ventet |
 | `ude_fra` / `ude_til` | udetemperatur-området tallet er målt i | gælder ikke uden for området – fx før første frost |
-| `begrænsning` | om ±10 %-grænsen har bremset tallet i nat | »begrænset« = tallet er på vej mod en ny værdi |
+| `begrænsning` | om vagten har holdt tallet tilbage i nat | »begrænset« (varmekilder) = tallet er på vej mod en ny værdi; »holdt« (rum) = nattens model forudsagde dårligere end den forrige |
 | `kilde` | `fit` = beregnet i nat, `beholdt` = sidste gode værdi | |
 | `note` | hvorfor et tal mangler, fx »for få blokke endnu« | |
 

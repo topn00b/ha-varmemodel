@@ -1824,3 +1824,29 @@ def test_air_plan_emergency_heat_on_economy() -> None:
     assert held and all(i >= 13 for i, h in enumerate(nod.hours) if h["heat_kw"] > 0 and h["blocked"])
     assert min(nod.rooms["Værelse"][14:]) >= 18.5 - 0.05 - 1e-6 and min(nod.rooms["Værelse"][14:]) < 19.0
     assert "nødvarme" in nod.reason
+
+
+def test_the_replay_tool_runs_both_kinds_of_sources(tmp_path, capsys, monkeypatch) -> None:
+    """0.97.0: ``tools/replay_plan.py`` kunne kun den vandbårne kilde – luft-luft-planen fejlede med »KeyError: 'model'«."""
+    import importlib.util
+    import json
+    import pathlib
+
+    from custom_components.varmemodel.planner import air_plan_input_dump, make_air_plan
+
+    path = pathlib.Path(__file__).resolve().parents[1] / "tools" / "replay_plan.py"
+    spec = importlib.util.spec_from_file_location("replay_plan", path)
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    hours = [PlanHour(ts=k * 3600, price=1.0 + (k % 3), t_out=2.0, blocked=False) for k in range(12)]
+    rooms = [PlanRoom("rum_1", t_now=20.0, t_min=20.0, heat_now=0.6, heat_delayed=0.0, cool_per_hk=0.02, margin=0.1)]
+    p = make_air_plan(hours, rooms, 0.3, 0.8)
+    f = tmp_path / "diagnostik.json"
+    f.write_text(json.dumps({"data": {"sources": {"kilde_2": {"plan_input": air_plan_input_dump(hours, rooms, 0.3, 0.8)}}}}), encoding="utf-8")
+    monkeypatch.setattr("sys.argv", ["replay_plan.py", str(f), "--kilde", "2"])
+    tool.main()
+    out = capsys.readouterr().out
+    assert f"{p.el_kwh:.1f} kWh el" in out and f"{p.cost_kr:.1f} kr" in out and "rum_1: nu 20.0" in out and "varme ·" not in out
+    monkeypatch.setattr("sys.argv", ["replay_plan.py", str(f), "--kilde", "2", "--sæt", "e_max=0.4", "e_min=0.2"])
+    tool.main()
+    assert "kWh el" in capsys.readouterr().out
