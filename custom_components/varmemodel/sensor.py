@@ -43,6 +43,7 @@ from .const import (
 from .zones import next_change, schedule_string
 from .coordinator import SourceState, VarmemodelCoordinator, after_red
 from .entity import VarmemodelEntity
+from .pause import why_off
 
 PRECISION = {"heat_loss": 0, "cop_steady": 2, "cop_loss": 1, "start_loss": 3, "emission": 3, "max_power": 2, "min_power": 2,
              "flow_learned": 1, "floor": 1, "defrost": 2, "cooling": 0, "wind_effect": 1, "out_gain": 1, "heat_unit": 3}
@@ -893,7 +894,7 @@ class PlanNowSensor(SourceEntity, SensorEntity):
 
     _attr_device_class = SensorDeviceClass.ENUM
     _attr_options = ["heat", "off", "blocked", "unknown"]
-    _unrecorded_attributes = frozenset({"plan", "rooms_forecast", "history", "rooms_check", "rooms_band", "røde_perioder", "problemer"})
+    _unrecorded_attributes = frozenset({"plan", "rooms_forecast", "history", "rooms_check", "rooms_band", "røde_perioder", "problemer", "pause"})
 
     def __init__(self, coordinator: VarmemodelCoordinator, s: SourceState) -> None:
         super().__init__(coordinator, s, "plan_now")
@@ -909,6 +910,14 @@ class PlanNowSensor(SourceEntity, SensorEntity):
             return "unknown"
         # En delvist fri time er blokeret, mens klokken ligger i dens røde kvarterer
         return "blocked" if h["blocked"] or self.coordinator.in_red_part(h) else ("heat" if h["heat_kw"] > 0 else "off")
+
+    def _pause(self, p: dict[str, Any], h: dict[str, Any]) -> dict[str, Any] | None:
+        """Hvorfor planen er off lige nu (0.100.3) – med det gulv, planens rum har lige nu."""
+        if self.native_value != "off":
+            return None
+        c, names = self.coordinator, set(p.get("rooms_planned") or [])
+        floors = {n: f for r in c.rooms_cfg if (n := r["name"] or r["key"]) in names and (f := c.room_floor(r)) is not None}
+        return why_off(p.get("hours") or [], h.get("ts") or 0, p.get("rooms") or {}, floors)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -937,7 +946,7 @@ class PlanNowSensor(SourceEntity, SensorEntity):
             "boost": p.get("boost"), "rooms_skipped": p.get("rooms_skipped") or None, "rooms_held": p.get("rooms_held") or None,
             "rooms_estimated": p.get("rooms_estimated") or None,
             "demand_kwh": p.get("demand_kwh"), "heat_kwh": p.get("heat_kwh"), "el_kwh": p.get("el_kwh"), "cost_kr": p.get("cost_kr"),
-            "next_on": _ts_local(nxt_on), "next_off": _ts_local(nxt_off),
+            "next_on": _ts_local(nxt_on), "next_off": _ts_local(nxt_off), "pause": self._pause(p, h),
             "updated": _ts_local(upd), "valid_until": _ts_local(upd + 2700) if upd else None,
             "inputs_ok": m.get("inputs_ok"), "missing": m.get("missing") or None, "horizon_h": m.get("horizon_h"),
             "pris_holdt": m.get("price_hold"),

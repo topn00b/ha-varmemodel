@@ -344,6 +344,47 @@ async def test_replan_with_prices_blocks_and_rooms(ha: HomeAssistant) -> None:
     assert cmd.state in ("heat", "off") and cmd.attributes["within_limits"] is True
 
 
+async def test_plan_now_says_why_the_heat_is_off(ha: HomeAssistant) -> None:
+    """0.100.3: off i en time, der ikke er rød. Grunden og rummenes gulv står på »Plan nu«, så kortet kan sige det – og den
+    følger timen, planen er i, og det gulv, rummet har lige nu."""
+    from datetime import datetime as _dt
+
+    from homeassistant.config_entries import ConfigSubentry
+
+    h0, loc = int(time.time() // 3600 * 3600), dt_util.get_default_time_zone()
+    items = [{"t": _dt.fromtimestamp(h0 + k * 3600, loc).strftime("%Y-%m-%dT%H"), "el": 0.3 if 6 <= k < 16 else 2.0} for k in range(24)]
+    ha.states.async_set("sensor.pris", "2.0", {"timer": items})
+    ha.states.async_set("sensor.ude", "2.0", {"state_class": "measurement"})
+    ha.states.async_set("sensor.rum_1", "22.5", {"state_class": "measurement"})
+    ha.states.async_set("input_number.min_1", "20")
+    e = MockConfigEntry(domain=DOMAIN, title="Hus", version=2, data={**HOUSE, "price_entity": "sensor.pris"},
+                        subentries_data=[_sub(HYD, "source")])
+    e.add_to_hass(ha)
+    hyd = next(iter(e.subentries))
+    ha.config_entries.async_add_subentry(e, ConfigSubentry(data={"name": "Stue", "temperature": "sensor.rum_1", "minimum_entity": "input_number.min_1",
+                                                                 "heat_source": hyd}, subentry_type="room", title="Stue", unique_id=None))
+    assert await ha.config_entries.async_setup(e.entry_id)
+    await ha.async_block_till_done()
+    c = e.runtime_data
+    c.rooms["sensor.rum_1"] = {"value": 0.1, "extra": {"sources": {"Luft-vand": {"now": 0.03, "delayed": 0.02}}, "accuracy_6h_k": 0.2}}
+    await c.async_replan()
+    await ha.async_block_till_done()
+    now_ = lambda: next(x for x in ha.states.async_all("sensor") if x.entity_id.endswith("plan_now"))  # noqa: E731
+    assert now_().state == "off" and now_().attributes["next_on"]
+    assert now_().attributes["pause"] == {"pris": 0.3, "holder": True}
+    # brugeren hæver gulvet over det, rummet holder: så siges det, hvilket rum der ikke holder
+    ha.states.async_set("input_number.min_1", "23")
+    c._notify()  # noqa: SLF001
+    await ha.async_block_till_done()
+    p = now_().attributes["pause"]
+    assert p["holder"] is False and p["rum"] == "Stue" and p["temp"] < 23
+    # varmer planen, er der ikke noget at forklare
+    next(h for h in c.plans[hyd]["hours"] if h["ts"] == h0)["heat_kw"] = 2.0
+    c._notify()  # noqa: SLF001
+    await ha.async_block_till_done()
+    assert now_().state == "heat" and now_().attributes["pause"] is None
+
+
 async def test_replan_holds_last_known_room_temperature(ha: HomeAssistant) -> None:
     """Falder en rumføler ud, bruges den sidst kendte værdi i op til 30 min., derefter forudsigelsen – og »Mangler data«
     slår til med en reparation. Imens logges og tjekkes rummet ikke. Måler føleren igen, forsvinder alarmen."""

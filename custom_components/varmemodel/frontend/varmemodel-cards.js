@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.100.2';
+  const VERSION = '0.100.3';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -416,6 +416,20 @@
     const now = Date.now(); const on = Date.parse(w.fra) <= now && now < Date.parse(w.til);
     const t = `opvarmning før rød kl. ${k(w.fra)}–${k(w.til)}${on ? ' (nu)' : ''}` + (w.blokering_fra ? ` · rød ${k(w.blokering_fra)}–${k(w.blokering_til)}` : '');
     return short ? t : `${t} (${fmt(w.kwh)} ${u})`;
+  }
+
+  // Hvorfor planen er off lige nu (0.100.3, brugeren 27/12-2026: off i en grøn time, og grunden lå kun i fold-ud'en).
+  // Integrationen siger, hvad planens tal kan bære (»pause« på Plan nu). Prisen holdes op mod den, der står i boksen: den
+  // følger kvarteret, planen regner med timen – er de vendt om, er prisen ikke grunden lige nu
+  function pauseText(h, s, price) {
+    const a = at(h, s.plan), w = a.pause; if (!w) return '';
+    const kr = num(w.pris);
+    if (kr !== null && price !== null && +kr.toFixed(2) < +price.toFixed(2)) {
+      return `venter på billigere strøm: ${w['anslået'] ? 'ca. ' : ''}${fmt(kr, 2)} kr mod ${fmt(price, 2)} nu`
+        + (w.holder ? ', og rummene holder grænsen' : w.rum ? `, men ${w.rum} kommer under grænsen (${fmt(w.temp)} °C)` : '');
+    }
+    // luft-luft skriver selv sin opvarmning før rød i boksen – så er det den, der ventes på
+    return w.holder && !(s.kind !== 'hydronic' && preText(h, s)) ? `rummene er varme nok${a.next_on ? ' så længe' : ''}` : '';
   }
 
   // Indstillinger for en Varmemodel-enhed som rigtige kontroller (dropdown, tal, tid, kontakt), grupperet
@@ -1480,6 +1494,8 @@
       let plan = main ? `${PS[pst] || pst}` : air0 ? this.airPlan(h, air0).replace(/^plan: /, '') : 'ingen varmekilde';
       if (pst === 'heat') plan += ` ${fmt(pa.heat_kw)} kW` + (pa.flow != null ? ` · fremløb ${fmt(pa.flow, 1)} °C` : '') + (pa.next_off ? ` · stop ${when(pa.next_off)}` : '');
       else if (pa.next_on) plan += ` · start ${when(pa.next_on)}`;
+      const why = main || air0 ? pauseText(h, main || air0, price) : '';
+      if (why) plan += ` · ${why}`;
       if (pa.boost) plan += ' · jeg fryser' + (pa.boost_until && pa.boost_until !== 'udløbet' ? ` til ${when(pa.boost_until)}` : '');
       const flags = (c.flags || []).filter((x) => (st(h, x.entity) || {}).state === String(x.state ?? 'on')).map((x) => x.text || x.entity);
       const ce = main && main.e('command'); const cs = st(h, ce);
