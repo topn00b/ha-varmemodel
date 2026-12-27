@@ -102,3 +102,14 @@ def test_pump_wanted_runs_while_heat_pump_has_flow():
     # status siger slukket, men flowet viser, at varmepumpens pumpe kører videre (LG melder 5,0 uden flow)
     assert pump_wanted("off", now - 3600, True, {}, True, now, hp_pump="off", hp_flow=15.4) == (True, "flow i varmepumpen")
     assert pump_wanted("off", now - 3600, True, {}, True, now, hp_pump="off", hp_flow=5.0)[0] is False
+
+
+def test_own_flow_is_the_water_the_loop_pump_left_running():
+    from custom_components.varmemodel.house_control import own_flow
+
+    off = 100_000.0
+    assert own_flow(off, off + 3, off + 3)  # målt 3 s efter stoppet: vandet, pumpen selv satte i gang
+    assert own_flow(off, off - 8, off + 2)  # målt, før den stoppede
+    assert not own_flow(off, off + 12, off + 12)  # målt bagefter: det er varmepumpens egen pumpe
+    assert not own_flow(off, off + 3, off + 90)  # en måler, der kun melder ændringer: det, der står efter et minut, gælder
+    assert not own_flow(None, off, off) and not own_flow(off, None, off)

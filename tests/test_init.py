@@ -6388,6 +6388,48 @@ async def test_pump_off_test_stops_the_loop_pump_while_the_heat_pump_runs(ha: Ho
     assert calls == [("on", "input_boolean.pumpe")] and not c.flag("loop_pump_off_test", s)
 
 
+async def test_loop_pump_is_not_restarted_by_its_own_flow(ha: HomeAssistant) -> None:
+    """0.100.4: vandet løber videre i nogle sekunder, efter gulvkredsens pumpe slukkes, og varmepumpens flowmåler viser det.
+    Det flow er pumpens eget og må ikke tænde den igen. Er der stadig flow bagefter, kører varmepumpens egen pumpe, og så
+    tændes gulvkredsens straks."""
+    lmin = {"unit_of_measurement": "L/min"}
+    calls: list = []
+    ha.services.async_register("input_boolean", "turn_on", lambda call: calls.append("on"))
+    ha.services.async_register("input_boolean", "turn_off", lambda call: calls.append("off"))
+    t = time.time()
+    ha.states.async_set("binary_sensor.kompressor", "off", timestamp=t - 7200)
+    ha.states.async_set("input_boolean.pumpe", "on", timestamp=t - 1800)
+    ha.states.async_set("sensor.vp_flow", "9.8", lmin, timestamp=t - 8)
+    hyd = {**HYD, "loop_pump_switch": "input_boolean.pumpe", "flow_rate": "sensor.vp_flow"}
+    e = MockConfigEntry(domain=DOMAIN, title="Hus", version=2, data=HOUSE, subentries_data=[_sub(hyd, "source")])
+    e.add_to_hass(ha)
+    assert await ha.config_entries.async_setup(e.entry_id)
+    await ha.async_block_till_done()
+    c = e.runtime_data
+    s = next(iter(c.sources.values()))
+    c.settings[f"{s.sid}.hydro_control"] = True
+    await c._pump_apply(s)
+    assert calls == ["off"]  # intet at fordele: Varmemodel slukker den
+    calls.clear()
+    t = time.time()
+    ha.states.async_set("input_boolean.pumpe", "off", timestamp=t)
+    ha.states.async_set("sensor.vp_flow", "7.6", lmin, timestamp=t + 3)  # vandet løber endnu
+    await ha.async_block_till_done()
+    assert calls == []
+    ha.states.async_set("sensor.vp_flow", "9.9", lmin, timestamp=t + 13)  # stadig flow: varmepumpens egen pumpe kører
+    await ha.async_block_till_done()
+    assert calls == ["on"] and c.pump_state(s)["hvorfor"] == "flow i varmepumpen"
+    # en måler, der kun melder ændringer: tallet fra lige efter stoppet står stadig et minut senere og gælder så
+    calls.clear()
+    ha.states.async_set("input_boolean.pumpe", "on", timestamp=t + 14)
+    ha.states.async_set("input_boolean.pumpe", "off", timestamp=t + 100)
+    ha.states.async_set("sensor.vp_flow", "15.4", lmin, timestamp=t + 103)
+    await ha.async_block_till_done()
+    assert calls == []
+    await c._pump_apply(s, t + 170)
+    assert calls == ["on"]
+
+
 async def test_air_heat_per_kwh_by_outdoor_temperature_from_calibration_to_plan(ha: HomeAssistant) -> None:
     """Luft-luft (0.71.0): kalibreringen giver kilden sit tal for varme pr. kWh el efter udetemperaturen (ét rum kan ikke flytte
     standardtallet ret meget), rummets model regnes med det og gemmes som en ny model, planen bruger det time for time og

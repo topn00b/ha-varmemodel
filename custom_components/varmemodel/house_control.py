@@ -43,6 +43,8 @@ from .const import (
     IM_COLD,
     LOOP_PUMP_FLOW_MIN,
     LOOP_PUMP_RUN_ON_S,
+    LOOP_PUMP_SETTLE_MAX_S,
+    LOOP_PUMP_SETTLE_S,
     OPERATING_MODE,
     OPERATING_MODES,
     SEASON_DEBOUNCE_S,
@@ -112,6 +114,14 @@ def circulation_step(st: dict[str, Any], on: bool | None, dt: float | None, stop
     return st
 
 
+def own_flow(off_at: float | None, flow_at: float | None, now: float) -> bool:
+    """Er flowet gennem varmepumpen vand, som gulvkredsens pumpe selv satte i gang, før den stoppede (``off_at``)? Ja, når det
+    blev målt (``flow_at``) før stoppet eller inden for LOOP_PUMP_SETTLE_S efter. Uden det tænder pumpen sig selv igen: 121
+    gange på 14 døgn i et hus med bypass (0.100.4). Efter LOOP_PUMP_SETTLE_MAX_S gælder det flow, der står."""
+    return (off_at is not None and flow_at is not None
+            and flow_at - off_at < LOOP_PUMP_SETTLE_S and now - off_at < LOOP_PUMP_SETTLE_MAX_S)
+
+
 def pump_wanted(comp: str | None, comp_since: float | None, source_on: bool | None, circ: dict[str, Any] | None,
                 circ_on: bool, now: float, run_on_s: float = LOOP_PUMP_RUN_ON_S, hp_pump: str | None = None,
                 hp_flow: float | None = None, loop_on: bool = False) -> tuple[bool, str]:
@@ -121,7 +131,7 @@ def pump_wanted(comp: str | None, comp_since: float | None, source_on: bool | No
     så de to pumper i serie aldrig presser mod hinanden (0.57.2). Det samme, når varmepumpen har flow (``hp_flow`` over
     LOOP_PUMP_FLOW_MIN) – det følger den faktiske pumpe bedre end dens status (0.57.3). Men kun, mens gulvkredsens pumpe
     står (``loop_on`` falsk): med bypassen åben trækker den selv vand gennem varmepumpen, og det flow må ikke holde den
-    tændt (0.59.3)."""
+    tændt (0.59.3) – eller tænde den igen, mens vandet løber ud efter et stop (``own_flow``)."""
     if hp_flow is not None and hp_flow > LOOP_PUMP_FLOW_MIN and not loop_on:
         return True, "flow i varmepumpen"
     if hp_pump == "on":
@@ -323,8 +333,11 @@ class HouseControl:
         hps = self.hass.states.get(s.eid(CONF_PUMP_RUNNING) or "")
         st = self.hass.states.get(sw)
         cur = st.state if st is not None else None
+        fs = self.hass.states.get(s.eid(CONF_FLOW_RATE) or "")
+        own = cur == "on" or own_flow(st.last_changed.timestamp() if st is not None else None,
+                                      fs.last_reported.timestamp() if fs is not None else None, now)
         want, why = pump_wanted(comp, since, self.source_on(s), self.circulation(s), circ_on, now,
-                                hp_pump=hps.state if hps is not None else None, hp_flow=self.hp_flow(s), loop_on=cur == "on")
+                                hp_pump=hps.state if hps is not None else None, hp_flow=self.hp_flow(s), loop_on=own)
         test = self.flag(PUMP_TEST, s)
         off_test = self.flag(PUMP_OFF_TEST, s)
         if test:
