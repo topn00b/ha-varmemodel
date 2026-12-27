@@ -43,17 +43,17 @@ def box(tmp_path: Path, state: str = "off", price: str = "0.61", kind: str = "Lu
 def test_the_box_says_why_the_heat_is_off(tmp_path: Path) -> None:
     """Off i en grøn time: prisen, der ventes på, mod den, der står øverst i boksen – og om rummene holder imens."""
     t = box(tmp_path, next_on=AT(0), pause={"pris": 0.2785, "holder": True})
-    assert t.endswith(" · venter på billigere strøm: 0,28 kr mod 0,61 nu, og rummene holder grænsen") and t.startswith("Plan: off · start kl. ")
+    assert t.endswith(" · venter på billigere strøm: i snit 0,28 kr mod 0,61 nu, og rummene holder grænsen") and t.startswith("Plan: off · start kl. ")
 
 
 def test_a_guessed_price_is_shown_as_one(tmp_path: Path) -> None:
     t = box(tmp_path, next_on=AT(0), pause={"pris": 0.2785, "anslået": True, "holder": True})
-    assert t.endswith(" · venter på billigere strøm: ca. 0,28 kr mod 0,61 nu, og rummene holder grænsen")
+    assert t.endswith(" · venter på billigere strøm: i snit ca. 0,28 kr mod 0,61 nu, og rummene holder grænsen")
 
 
 def test_the_room_that_goes_under_is_named(tmp_path: Path) -> None:
     t = box(tmp_path, next_on=AT(0), pause={"pris": 0.2785, "holder": False, "rum": "Rum <1>", "temp": 19.6})
-    assert t.endswith(" · venter på billigere strøm: 0,28 kr mod 0,61 nu, men Rum &lt;1&gt; kommer under grænsen (19,6 °C)")
+    assert t.endswith(" · venter på billigere strøm: i snit 0,28 kr mod 0,61 nu, men Rum &lt;1&gt; kommer under grænsen (19,6 °C)")
 
 
 def test_never_a_price_that_is_not_lower_than_the_one_shown(tmp_path: Path) -> None:
@@ -78,7 +78,7 @@ def test_nothing_is_added_while_heating_or_blocked(tmp_path: Path) -> None:
 def test_the_same_for_an_air_source(tmp_path: Path) -> None:
     """Luft-luft har samme boks. Varmer den op før rød, står det der i forvejen – så er »varme nok« ikke grunden."""
     t = box(tmp_path, kind="Luft-luft", next_on=AT(0), pause={"pris": 0.2785, "holder": True})
-    assert t.endswith(" · venter på billigere strøm: 0,28 kr mod 0,61 nu, og rummene holder grænsen")
+    assert t.endswith(" · venter på billigere strøm: i snit 0,28 kr mod 0,61 nu, og rummene holder grænsen")
     pre = {"fra": AT(1), "til": AT(2), "blokering_fra": AT(2), "blokering_til": AT(5), "kwh": 0.4}
     t = box(tmp_path, kind="Luft-luft", next_on=AT(1), preload_window=pre, pause={"holder": True})
     assert "opvarmning før rød" in t and "varme nok" not in t

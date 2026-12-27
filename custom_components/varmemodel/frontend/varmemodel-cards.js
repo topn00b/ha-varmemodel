@@ -425,7 +425,7 @@
     const a = at(h, s.plan), w = a.pause; if (!w) return '';
     const kr = num(w.pris);
     if (kr !== null && price !== null && +kr.toFixed(2) < +price.toFixed(2)) {
-      return `venter på billigere strøm: ${w['anslået'] ? 'ca. ' : ''}${fmt(kr, 2)} kr mod ${fmt(price, 2)} nu`
+      return `venter på billigere strøm: i snit ${w['anslået'] ? 'ca. ' : ''}${fmt(kr, 2)} kr mod ${fmt(price, 2)} nu`
         + (w.holder ? ', og rummene holder grænsen' : w.rum ? `, men ${w.rum} kommer under grænsen (${fmt(w.temp)} °C)` : '');
     }
     // luft-luft skriver selv sin opvarmning før rød i boksen – så er det den, der ventes på
