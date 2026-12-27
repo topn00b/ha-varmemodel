@@ -1945,7 +1945,8 @@ async def test_guard_start_lift_and_anti_stop(ha: HomeAssistant) -> None:
     assert time.time() - hs["comp_off_t"] < 5 and s.sid in c._refresh_pending  # noqa: SLF001
     c.settings[f"{s.sid}.flow_control"] = True
     h0 = int(time.time() // 3600 * 3600)
-    c.plans[s.sid] = {"hours": [{"ts": h0, "flow": 30.0, "blocked": False}]}
+    c.plans[s.sid] = {"hours": [{"ts": h0, "heat_kw": 3.0, "flow": 30.0, "blocked": False}]}
+    c._notify()  # noqa: SLF001 – en baggrundsopgave kan ramme netop her, så planen skal være hel
     ha.states.async_set("climate.vp_flow", "heat", {"temperature": 24, "min_temp": 20, "max_temp": 45})
     await c._flow_refresh(s.sid)
     assert calls[-1] == 27.0 and s.sid not in c._refresh_pending  # noqa: SLF001
