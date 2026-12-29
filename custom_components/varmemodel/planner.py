@@ -85,6 +85,9 @@ class PlanRoom:
     held: bool = False  # temperaturen er ikke målt nu: den sidst kendte eller forudsagt (føleren er væk)
     estimated: bool = False  # føleren har været væk i over 30 min.: temperaturen er forudsagt fra sidste måling
     t_max: float | None = None  # loft: planen varmer aldrig så meget, at rummet kommer over (luft-luft)
+    # Loftet er varmepumpens eget (0.100.4): termostaten holder det, mens den kører. Så stopper det ikke planen, når et rum,
+    # varmepumpen selv når, er under sit gulv – timens el er målt, mens termostaten holdt igen
+    cap_own: bool = False
     share: float | None = None  # rummets målte andel af kildens varme i gennemsnit over ugen (0–1); None = altid sin faste andel
     # Rummets telestat lukker kredsen ved denne temperatur, mens der varmes (det, termostaten står på); None = altid åben
     t_close: float | None = None
@@ -174,6 +177,8 @@ class Plan:
     # Luft-luft-planens valg af måde (0.71.0, se ``make_air_plan``): valg (»billigst«/»behov«), billigst og behov (kr, kwh,
     # timer for hver plan), spar (kr, behov mod billigst) og grund
     method: dict[str, Any] | None = None
+    # Timerne, hvor et rum, luft-luft-varmepumpen selv når, forudsiges under sit gulv – og de blokerede (0.100.4)
+    lacking: set[int] = field(default_factory=set)
 
 
 STEP = 0.25  # kWh pr. portion
@@ -1735,8 +1740,11 @@ def make_air_plan(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 0
                   preload: float = 0.0, comfort: float = 0.0, red_allowance: float = 0.0, economy: float = 0.0,
                   eff_curve: list[tuple[float, float]] | None = None, red_spans: list[tuple[int, int]] | None = None,
                   hold_hours: set[int] | None = None, near_prev: bool = False, running: bool = False,
-                  e_band: list[tuple[float, float]] | None = None) -> Plan:
+                  e_band: list[tuple[float, float]] | None = None, dear: float | None = None) -> Plan:
     """Plan for en luft-luft-varmepumpe: regnet på to måder, og den billigste, der holder rummene, bruges (0.71.0).
+
+    ``dear`` (0.100.4): så meget må et rum gå under gulvet i de dyre timer på økonomi – husets eget tal, som i den vandbårne
+    plan. None: tallet for de røde timer.
 
     ``e_band`` (0.100.0): kildens evne time for time – (typisk, højeste) kWh el, den har brugt i hele driftstimer ved timens
     udetemperatur (``capacity``). Med den bestiller planen aldrig mere, end varmepumpen har vist, den kan bruge; uden den
@@ -1753,7 +1761,7 @@ def make_air_plan(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 0
     afhænger af priserne, blokeringerne og vejret – så planen regner begge og vælger (se ``AIR_NEAR_GAIN_KR``).
     ``near_prev``: »tæt på behovet« blev valgt sidst. ``Plan.method`` viser valget med begge planers tal."""
     kw: dict[str, Any] = dict(past_q=past_q, label=label, preload=preload, comfort=comfort, red_allowance=red_allowance,
-                              economy=economy, eff_curve=eff_curve, red_spans=red_spans, hold_hours=hold_hours, e_band=e_band)
+                              economy=economy, eff_curve=eff_curve, red_spans=red_spans, hold_hours=hold_hours, e_band=e_band, dear=dear)
     a = _air_plan_once(hours, rooms, e_min, e_max, **kw)
     if not a.hours or a.el_kwh <= 0:
         return a
@@ -1783,9 +1791,10 @@ def make_air_plan(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 0
 
 
 def _over_cap(rooms: list[PlanRoom], alt: Plan, pick: Plan) -> bool:
-    """Kommer et rum over sit loft (eller længere over) i ``alt`` end i ``pick``?"""
-    return any(t > r.t_max + 1e-6 and t > b_ + 1e-6 for r in rooms if r.t_max is not None
-               for t, b_ in zip(alt.rooms.get(r.name) or [], pick.rooms.get(r.name) or []))
+    """Kommer et rum over sit loft (eller længere over) i ``alt`` end i ``pick``? Et loft, varmepumpen selv holder
+    (``PlanRoom.cap_own``), tæller kun, når ingen af de rum, den når, er under deres gulv i timen."""
+    return any(t > r.t_max + 1e-6 and t > b_ + 1e-6 and not (r.cap_own and j in pick.lacking) for r in rooms if r.t_max is not None
+               for j, (t, b_) in enumerate(zip(alt.rooms.get(r.name) or [], pick.rooms.get(r.name) or [])))
 
 
 def _air_bridge(pick: Plan, hours: list[PlanHour], rooms: list[PlanRoom], e_min: float, e_max: float, near: bool,
@@ -1904,7 +1913,7 @@ def _air_plan_once(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 
                    preload: float = 0.0, comfort: float = 0.0, red_allowance: float = 0.0, economy: float = 0.0,
                    eff_curve: list[tuple[float, float]] | None = None, red_spans: list[tuple[int, int]] | None = None,
                    hold_hours: set[int] | None = None, near: bool = False, seed: dict[int, float] | None = None,
-                   e_band: list[tuple[float, float]] | None = None) -> Plan:
+                   e_band: list[tuple[float, float]] | None = None, dear: float | None = None) -> Plan:
     """Plan for en luft-luft-varmepumpe i kWh el pr. time (rummodellerne lærer grader pr. kWh el).
 
     ``e_band`` (0.100.0): laveste og højeste el for hver time for sig – det, kilden har vist, den kan (se ``make_air_plan``).
@@ -2018,24 +2027,26 @@ def _air_plan_once(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 
 
     # Økonomi (0.81.0, brugeren 7/12-2026: »i økonomi er de gule timer de dyre – rød er no-go« og »det giver da ikke så meget
     # mening at køre fuld varme på imens at det stadig er relativt dyrt«): varmen købes i periodens billigste tredjedel af de
-    # frie timer – aldrig i en gul. I de øvrige frie timer – de dyre – må rummet gå brugerens almindelige tal for røde timer under gulvet, og
-    # usikkerheden købes ikke dér. Samme regel som den vandbårne plan (0.80.0).
+    # frie timer – aldrig i en gul. I de øvrige frie timer – de dyre – må rummet gå så langt under gulvet, som huset siger
+    # (``dear``, 0.100.4 – før tallet for røde timer), og usikkerheden købes ikke dér. Samme regel som den vandbårne plan.
     _free = [i for i in range(n) if not hours[i].blocked]
     cheap_h = cheap_hours(hours, _free) if economy > 0 and _free else set(_free)
 
-    def dear(i: int) -> bool:
+    def is_dear(i: int) -> bool:
         return economy > 0 and not hours[i].blocked and i not in cheap_h
 
     def under(i: int) -> float:
         """Så langt rummet må gå under gulvet i timen: røde timer (brugerens tal) og – på økonomi – de dyre."""
-        # i en dyr time: brugerens almindelige tal for røde timer – ikke økonomiens større tal, som kun gælder de røde
-        return red_allowance if dear(i) else allowance(economy, red_allowance, hours[i].blocked)
+        # i en dyr time: husets tal for de dyre timer – ikke økonomiens større tal, som kun gælder de røde
+        if is_dear(i):
+            return red_allowance if dear is None else max(0.0, dear)
+        return allowance(economy, red_allowance, hours[i].blocked)
 
     def need(r: PlanRoom, i: int) -> float:
         # Brugerens valg: i blokerede (røde) timer må rummet gå op til ``red_allowance`` under gulvet for at spare
         # usikkerheden købes ikke i en dyr time – heller ikke for den første billige time lige efter (dens varme ville ligge
         # i den dyre time før)
-        return r.t_min + (0.0 if dear(i) or (i > 0 and dear(i - 1)) else _mg(r, i)) + pre[i] - under(i)
+        return r.t_min + (0.0 if is_dear(i) or (i > 0 and is_dear(i - 1)) else _mg(r, i)) + pre[i] - under(i)
 
     def floor_at(r: PlanRoom, i: int) -> float:
         return r.t_min - under(i)
@@ -2074,9 +2085,17 @@ def _air_plan_once(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 
                 out.update(range(b, j))
         return out
 
+    direct = [r for r in planned if r.name not in via and not r.cap_own]
+
+    def lacks(sim: dict[str, list[float]], j: int) -> bool:
+        """Er et rum, varmepumpen selv når, under sit gulv i timen (ikke kun under usikkerheden) – eller er timen blokeret?"""
+        return hours[j].blocked or any(sim[r.name][j] < floor_at(r, j) - 0.05 for r in direct)
+
     def new_over_cap(sim: dict[str, list[float]], base: dict[str, list[float]]) -> bool:
-        """Kommer et rum over loftet (eller længere over) end uden den nye portion?"""
-        return any(t > r.t_max + 1e-6 and t > b + 1e-6 for r in capped for t, b in zip(sim[r.name], base[r.name]))
+        """Kommer et rum over loftet (eller længere over) end uden den nye portion? Et loft, varmepumpen selv holder, er
+        ingen grund til at stoppe, mens et rum mangler varme (se ``PlanRoom.cap_own``)."""
+        return any(t > r.t_max + 1e-6 and t > b + 1e-6 and not (r.cap_own and lacks(base, j))
+                   for r in capped for j, (t, b) in enumerate(zip(sim[r.name], base[r.name])))
 
     skip: set[tuple[str, int]] = set()
     full: set[int] = set()
@@ -2195,6 +2214,7 @@ def _air_plan_once(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 
             sim = sim2
             held.add(j)
     plan.rooms = sim  # rummenes egne forudsigelser, som de er
+    plan.lacking = {j for j in range(n) if lacks(sim, j)}
     view = seen(sim)  # … og som varmepumpen ser dem: det er dem, den står til ansvar for
     lab = label or (lambda ts: f"om {(ts - hours[0].ts) // 3600} t")
     back: dict[str, int] = {}
@@ -2253,7 +2273,7 @@ def _air_plan_once(hours: list[PlanHour], rooms: list[PlanRoom], e_min: float = 
             setpoint = sp if sp is not None else round(2 * (max((need(r, i) for r in planned), default=21.0) + 1.0)) / 2
         plan.hours.append({"ts": h.ts, "heat_kw": e, "el_kw": e, "flow": None, "setpoint": setpoint,
                            "price": round(h.price, 3), "t_out": round(h.t_out, 1), "blocked": h.blocked, "cop": None, **({"est": True} if h.est else {}),
-                           **({"dyr": True} if dear(i) else {}),
+                           **({"dyr": True} if is_dear(i) else {}),
                            "cost": round(e * h.price, 2), "preload": round(pq[i], 2), "hold": i in held,
                            **({"nød": True} if i in held and h.emergency else {}), **_wind_out(h),
                            **({"ude_faktor": round(fo[i], 2)} if og else {})})

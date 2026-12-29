@@ -5665,6 +5665,47 @@ async def test_emergency_heat_on_the_air_source_is_announced_too(ha: HomeAssista
         assert c.commands[air]["on"] and c.commands[air]["red_hold"], minute
 
 
+async def test_yellow_hours_and_the_units_own_ceiling_reach_the_air_plan(ha: HomeAssistant, monkeypatch) -> None:
+    """0.100.4: et rum lå 1,0 °C under gulvet i de gule timer, og varmepumpen holdt pause, fordi planen for luft-luft brugte
+    tallet for de røde timer. Nu gælder husets eget tal for de dyre timer (0,0) i planen, stigen og pausen – og er evnen
+    lært, er loftet ved enheden termostatens."""
+    from custom_components.varmemodel import air_runtime
+    from custom_components.varmemodel.planner import Plan, PlanHour
+
+    h0 = int(time.time() // 3600 * 3600)
+    c, s, air = await _air_ref_entry(ha)
+    c.settings[f"{air}.air_priority"] = "economy"
+    c.settings[f"{air}.air_economy"] = "2.5"
+    c.settings[f"{air}.air_ref"] = "Reposen"
+    c.settings[f"{air}.air_ref_max"] = "24.0"
+    c.rooms["sensor.rum_2"] = {"value": 0.4, "r2": 0.6, "extra": {"sources": {"Luft-luft": {"now": 0.7, "delayed": 0.0}}, "accuracy_6h_k": 0.3}}
+    c.rooms["sensor.rum_3"] = {"value": 0.4, "r2": 0.6, "extra": {"sources": {"Luft-luft": {"now": 0.7, "delayed": 0.0}}, "accuracy_6h_k": 0.3}}
+    hours = [PlanHour(ts=h0 + k * 3600, price=2.0, t_out=5.0, zone="y") for k in range(6)]
+    seen: dict = {}
+
+    def plan(hs, rooms, *_a, **k):  # noqa: ANN001, ANN002, ANN003, ANN202
+        seen.update(k, rooms={r.name: r for r in rooms})
+        p = Plan(hours=[{"ts": h.ts, "heat_kw": 0.4, "el_kw": 0.4, "price": 2.0, "t_out": 5.0, "blocked": False, "dyr": True} for h in hs])
+        p.rooms = {r.name: [19.0] * len(hs) for r in rooms}
+        return p
+
+    monkeypatch.setattr(air_runtime, "make_air_plan", plan)
+    out = await c._air_plan(s, hours, time.time(), h0)  # noqa: SLF001
+    assert seen["dear"] == 0.0 and c.air[air]["dyr_dip"] == 0.0
+    assert not seen["rooms"]["Reposen"].cap_own  # evnen er ikke lært endnu: planen holder selv loftet
+    assert "i gule holdes gulvet" in out["plan"]["reason"]
+    c.settings["dear_allowance"] = 0.5
+    c.air[air]["evne"] = {"rows": [[h0 - k * 3600, 5.0, 0.36, None] for k in range(1, 60)]}
+
+    async def known(*_a) -> None:  # noqa: ANN002 – historikken er tom i prøven
+        return None
+
+    monkeypatch.setattr(c, "_capacity_learn", known)
+    out = await c._air_plan(s, hours, time.time(), h0)  # noqa: SLF001
+    assert seen["dear"] == 0.5 and c.air[air]["dyr_dip"] == 0.5 and seen["rooms"]["Reposen"].cap_own
+    assert "i gule 0.5 °C" in out["plan"]["reason"]
+
+
 async def test_air_ladder_holds_the_floor_on_economy(ha: HomeAssistant) -> None:
     """0.49.2 (brugeren 30/11-2026: »Imens der må varmes skal gulvet rammes i alle rum«): på økonomi måler stigen rummene mod
     gulvet, mens der må varmes – også når kilden må gå 2,0 °C under gulvet i røde timer. 0.49.0 målte mod gulvet minus 2,0 og

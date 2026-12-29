@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from custom_components.varmemodel.capacity import band, bands, full_hours, merge
@@ -136,3 +138,55 @@ def test_no_bridge_into_a_block() -> None:
     hours, rooms = _pause_input()
     hours[1].blocked = True
     assert make_air_plan(hours, rooms, 0.35, 0.38, running=True).hours[0]["heat_kw"] == make_air_plan(hours, rooms, 0.35, 0.38).hours[0]["heat_kw"]
+
+
+# 0.100.4: et rum, varmepumpen selv når, er under sit gulv – så står den ikke stille uden for en blokering
+
+
+def _cold_input(t_now: float = 19.0) -> tuple[list[PlanHour], list[PlanRoom]]:
+    """Et koldt rum, og rummet ved enheden 0,1 °C under sit loft: hver time med varme sender det over i regnestykket."""
+    hours = [PlanHour(ts=i * H, price=2.0, t_out=5.0, blocked=i >= 9) for i in range(12)]
+    return hours, [PlanRoom(name="stue", t_now=t_now, t_min=20.0, heat_now=0.6, heat_delayed=0.0, cool_per_hk=0.01, margin=0.2),
+                   PlanRoom(name="gang", t_now=23.2, t_min=-99.0, heat_now=1.2, heat_delayed=0.0, cool_per_hk=0.01, t_max=23.3)]
+
+
+def test_a_cold_room_keeps_the_unit_running_at_its_own_ceiling() -> None:
+    hours, rooms = _cold_input()
+    band = [(0.35, 0.38)] * len(hours)
+    on = lambda p: [h["heat_kw"] > 0 for h in p.hours[:9]]  # noqa: E731
+    hard = make_air_plan(hours, rooms, 0.35, 0.38, e_band=band, running=True)
+    assert not all(on(hard))  # et loft, planen selv skal holde: pauser midt i den frie periode
+    own = [rooms[0], replace(rooms[1], cap_own=True)]
+    p = make_air_plan(hours, own, 0.35, 0.38, e_band=band, running=True)
+    assert all(on(p)) and not any(h["heat_kw"] for h in p.hours[9:])  # termostaten holder loftet; aldrig i en blokering
+    assert p.rooms["stue"][8] > hard.rooms["stue"][8] + 0.1
+
+
+def test_a_warm_room_still_leaves_room_for_a_pause() -> None:
+    hours, rooms = _cold_input(t_now=20.4)
+    band = [(0.35, 0.38)] * len(hours)
+    own = [rooms[0], replace(rooms[1], cap_own=True)]
+    a, b = (make_air_plan(hours, r, 0.35, 0.38, e_band=band, running=True) for r in (rooms, own))
+    warm = [i for i in range(9) if a.rooms["stue"][i] >= 20.0]
+    assert warm and [a.hours[i]["heat_kw"] for i in warm] == [b.hours[i]["heat_kw"] for i in warm]  # over gulvet: loftet gælder som før
+
+
+def test_yellow_hours_hold_the_floor_when_the_house_says_so() -> None:
+    hours = [PlanHour(ts=i * H, price=2.5 if i < 4 else 1.0, t_out=3.0, zone="y" if i < 4 else "g") for i in range(12)]
+    room = [PlanRoom(name="stue", t_now=19.8, t_min=20.0, heat_now=0.9, heat_delayed=0.0, cool_per_hk=0.004, margin=0.2)]
+    kw = {"economy": 2.5, "red_allowance": 1.0}
+    first = lambda p: sum(h["heat_kw"] for h in p.hours[:3])  # noqa: E731
+    assert first(make_air_plan(hours, room, 0.3, 0.8, **kw)) == 0  # uden eget tal: tallet for de røde timer
+    assert first(make_air_plan(hours, room, 0.3, 0.8, **kw, dear=0.0)) > 0  # 0: gulvet holdes, også mens strømmen er gul
+    assert first(make_air_plan(hours, room, 0.3, 0.8, **kw, dear=1.0)) == 0
+
+
+def test_dump_carries_the_ceiling_the_unit_holds_itself() -> None:
+    hours, rooms = _cold_input()
+    kw = {"e_band": [(0.35, 0.38)] * len(hours), "running": True, "dear": 0.0}
+    own = [rooms[0], replace(rooms[1], cap_own=True)]
+    d = air_plan_input_dump(hours, own, 0.35, 0.38, **kw)
+    assert [h["heat_kw"] for h in air_plan_from_dump(d).hours] == [h["heat_kw"] for h in make_air_plan(hours, own, 0.35, 0.38, **kw).hours]
+    for r in d["rooms"]:
+        r.pop("cap_own")  # en diagnostik fra før 0.100.4 kan stadig genkøres
+    assert air_plan_from_dump(d).hours

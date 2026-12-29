@@ -160,6 +160,7 @@ from .const import (
     CONF_BOOST_HOURS,
     CONF_CLIMATE,
     CONF_COMFORT_OFFSET,
+    CONF_DEAR_ALLOWANCE,
     CONF_DEFROST,
     CONF_ELECTRICITY,
     CONF_EL_POWER,
@@ -2170,14 +2171,18 @@ class AirControl:
         plan_rooms = [replace(r, t_now=round(r.t_now - lifts[r.name], 2)) if r.name in lifts else r for r in show]
         # »Varmest ved enheden« er også planens loft for rummet ved enheden (0.89.2): planen lægger ikke mere varme, end
         # der er plads til dér – ellers lovede den varme, som pausen ved loftet siden tog fra den. Målt som planen ser
-        # rummet: uden varmepumpens egen luft på føleren
+        # rummet: uden varmepumpens egen luft på føleren. Er evnen lært, er timens el målt, mens termostaten holdt igen ved
+        # loftet – så er det dens, og det stopper ikke planen, mens et rum er under gulvet (0.100.4; målt: ved loftet kører
+        # den jævnt videre uden egne stop). ``rest_at_top`` holder heller ingen pause, mens et rum mangler varme
         ref_max, ref_room = _num(self.air_setting(s, AIR_REF_MAX)), self._air_ref(s)[1]
         if ref_max is not None:
-            plan_rooms = [replace(r, t_max=min(r.t_max if r.t_max is not None else 99.0,
-                                               round(ref_max - self._air_lift(ast, eid_of.get(r.name)), 2)))
+            plan_rooms = [replace(r, cap_own=e_band is not None,
+                                  t_max=min(r.t_max if r.t_max is not None else 99.0,
+                                            round(ref_max - self._air_lift(ast, eid_of.get(r.name)), 2)))
                           if r.name == ref_room else r for r in plan_rooms]
         pkw = dict(past_q=past, comfort=self.setting(CONF_COMFORT_OFFSET), red_allowance=self.setting(CONF_RED_ALLOWANCE),
-                   economy=self.economy_for(s), eff_curve=curve if len(curve) >= 3 else None, red_spans=self.red_spans,
+                   dear=self.setting(CONF_DEAR_ALLOWANCE), economy=self.economy_for(s),
+                   eff_curve=curve if len(curve) >= 3 else None, red_spans=self.red_spans,
                    hold_hours=self._hold_hours(s, hours), near_prev=bool(ast.get("plan_near")), e_band=e_band,
                    # varmepumpen kører nu: huller frem til planens næste kørsel fyldes, når det er billigere end stop og start
                    running=run_on and bool(hours) and not hours[0].blocked)
@@ -2197,8 +2202,11 @@ class AirControl:
         p.reason += wind_note(p.hours)
         ast["dyr_dip"] = 0.0
         if (eco := self.economy_for(s)) > 0:
-            dip = self.setting(CONF_RED_ALLOWANCE)
-            p.reason += (f" – økonomi: i røde timer må rummene gå {eco:.1f} °C under gulvet, i gule {dip:.1f} °C; varmen købes i de billigste timer")
+            # (0.100.4) husets eget tal for de dyre timer, som i den vandbårne plan – før tallet for de røde, så et rum lå 1,0 °C
+            # under gulvet, mens varmepumpen holdt pause
+            dip = max(0.0, self.setting(CONF_DEAR_ALLOWANCE))
+            p.reason += (f" – økonomi: i røde timer må rummene gå {eco:.1f} °C under gulvet, "
+                         + (f"i gule {dip:.1f} °C" if dip > 0 else "i gule holdes gulvet") + "; varmen købes i de billigste timer")
             # (0.81.0) I en dyr time går stigen og pausen efter samme grænse som planen – ellers kørte stigen på øverste trin
             # for et rum lige under gulvet, mens planen ventede på de billige timer
             ast["dyr_dip"] = dip if p.hours and p.hours[0].get("dyr") else 0.0
