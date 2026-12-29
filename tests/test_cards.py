@@ -82,3 +82,43 @@ def test_the_same_for_an_air_source(tmp_path: Path) -> None:
     pre = {"fra": AT(1), "til": AT(2), "blokering_fra": AT(2), "blokering_til": AT(5), "kwh": 0.4}
     t = box(tmp_path, kind="Luft-luft", next_on=AT(1), preload_window=pre, pause={"holder": True})
     assert "opvarmning før rød" in t and "varme nok" not in t
+
+
+def reach(tmp_path: Path, steps: tuple[str, ...] = ("HighMid", "powerful"), **step: Any) -> str:
+    """Teksten i afsnittet »Hvor langt når varmen?« på luft-luft-fanen – tom, når det ikke er der."""
+    fan = lambda x, y: {"Loft": {"grader_pr_kwh_el": 0.8, "grader_pr_time": x, "usikkerhed_t": 0.03, "målinger": 90, "døgn": 9},  # noqa: E731
+                        "Repos": {"grader_pr_kwh_el": 0.6, "grader_pr_time": y, "usikkerhed_t": 0.05, "målinger": 90, "døgn": 9}}
+    att = {"trin": 0, "føler": "Repos", "maks_blæser": "powerful",
+           "trin_liste": [{"trin": k, "blæser": f, "setpunkt": 21.0, "niveau": 0.0, "w": 300 + 50 * k} for k, f in enumerate(steps)],
+           "rum_pr_blæser": {"HighMid": fan(0.25, 0.20), "High": fan(0.21, 0.45), "powerful": fan(0.30, 0.19)},
+           "luftstrøm": {"Loft": {"bedst": "powerful", "bedst_c_t": 0.302, "mindst": "High", "mindst_c_t": 0.208, "sikker": True}}, **step}
+    ent = {"status": "hus", "plan_now": "kilde", "air_step": "kilde"}
+    states = [{"entity_id": "sensor.status", "state": "ok", "attributes": {}},
+              {"entity_id": "sensor.plan_now", "state": "heat", "attributes": {"plan": [], "kind": "air_air"}},
+              {"entity_id": "sensor.air_step", "state": "0", "attributes": att}]
+    dump = [states, {"entities": [{"ei": f"sensor.{k}", "pl": "varmemodel", "di": d, "tk": k} for k, d in ent.items()]},
+            [{"id": "hus", "name": "Hus"}, {"id": "kilde", "name": "Kvistpumpen", "via_device_id": "hus", "model": "Luft-luft"}],
+            {"views": [{"title": "Varme", "cards": [{"type": "custom:varmemodel-anlaeg-card", "source": "Kvistpumpen"}]}]}]
+    (tmp_path / "dump.json").write_text(json.dumps([{"result": x} for x in dump]), encoding="utf-8")
+    res = subprocess.run([NODE, ROOT / "tools" / "render_check.js", tmp_path / "dump.json", "--html", tmp_path / "ud.json"],  # noqa: S603
+                         capture_output=True, text=True, timeout=60, check=False)
+    assert res.returncode == 0, res.stdout + res.stderr
+    html = " ".join(x["html"] for x in json.loads((tmp_path / "ud.json").read_text(encoding="utf-8")) if x["type"].endswith("anlaeg-card"))
+    m = re.search(r'<div class="b" data-s="reach">(.*?)<!--/reach-->', html, re.S)
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]*>", " ", m[1])).replace(" :", ":").strip() if m else ""
+
+
+def test_the_card_shows_how_far_the_heat_reaches(tmp_path: Path) -> None:
+    """0.100.5 (brugeren 29/12-2026: »det burde modellen både vise og have lært«): synligt på kortet, ikke i en fold-ud."""
+    t = reach(tmp_path)
+    assert t.startswith("Hvor langt når varmen?") and "HighMid High powerful" in t
+    assert re.search(r"Loft 0,25 °C ±0,03 0,21 °C ±0,03 0,30 °C ±0,03", t) and re.search(r"Repos \(ved enheden\) 0,20 °C ±0,05 0,45 °C", t)
+    assert "Loft får mest på powerful: 0,30 °C i timen mod 0,21 på High. Mangler rummet varme, vælges powerful." in t
+    # blæseren er ikke tilladt nu: det står der
+    t = reach(tmp_path, ("HighMid", "High"), **{"maks_blæser": "High"})
+    assert "Maks. blæser er sat til High, så powerful bruges ikke nu." in t
+    # forskellen er ikke større end usikkerheden
+    t = reach(tmp_path, luftstrøm={"Loft": {"bedst": "powerful", "bedst_c_t": 0.26, "mindst": "High", "mindst_c_t": 0.24, "sikker": False}})
+    assert "Loft: ingen sikker forskel mellem blæserne endnu." in t
+    # tal fra før 0.100.5 har ikke varmen pr. time: intet afsnit
+    assert reach(tmp_path, rum_pr_blæser={"High": {"Loft": {"grader_pr_kwh_el": 0.8, "målinger": 9}}}) == ""

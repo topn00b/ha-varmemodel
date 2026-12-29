@@ -5836,6 +5836,60 @@ async def test_air_ladder_by_data_chooses_powerful_on_a_lower_setpoint(ha: HomeA
     assert v["trin_liste"][v["mål_trin"]]["blæser"] == "powerful" and v["trin_liste"][v["mål_trin"]]["setpunkt"] == 19.5
 
 
+async def test_far_room_keeps_powerful_when_the_heat_stays_at_the_unit(ha: HomeAssistant) -> None:
+    """0.100.5: rummet ved enheden får mest på High, det fjerne på powerful. Mangler det fjerne rum varme, er powerful på
+    stigen, og en start begynder dér – uanset hvad der er lært som starttrin, mens rummet ved enheden bestemte."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from custom_components.varmemodel.air_control import stat_update
+    from custom_components.varmemodel.planner import PlanRoom
+
+    c, s, air = await _air_ref_entry(ha)
+    c.settings[f"{air}.air_priority"] = "economy"
+    c.settings[f"{air}.air_ref"] = "Reposen"
+    attrs = {**LL_ATTRS, "preset_modes": ["none", "powerful"]}
+    ha.states.async_set("climate.ll", "off", {**attrs, "current_temperature": 21.0, "temperature": 20, "fan_mode": "High"})
+    c.settings[f"{air}.air_fan_day"] = c.settings[f"{air}.air_fan_night"] = "powerful"
+    c.settings[f"{air}.air_fan_min"] = "Mid"
+    p = SimpleNamespace(hours=[{"blocked": False, "t_out": 6.0, "el_kw": None} for _ in range(6)],
+                        rooms={"Loft": [19.0] * 6, "Reposen": [21.2] * 6})
+    unit = PlanRoom("Reposen", 21.2, 20.5, 1.0, 0.0, 0.02, margin=0.3)
+    far = PlanRoom("Loft", 19.0, 20.0, 0.7, 0.0, 0.02, margin=0.3, t_max=22.5)
+    t = time.time()
+    c._air_step(s, "climate.ll", p, [unit, far], True, False, t)  # noqa: SLF001
+    a = c.air[air]
+    lv = [x["niveau"] for x in a["view"]["trin_liste"]]
+    watt = {"Mid": 294, "High": 340, "powerful": 380}
+    a["wsp"] = _w_by_level(a["view"]["trin_liste"], {f"{x['blæser']}|{x['setpunkt']:.1f}": watt[x["blæser"]] for x in a["view"]["trin_liste"]})
+    a["wsp_n"] = {k: 10 for k in a["wsp"]}
+    a["eff"] = {f"{f} +{x:.1f}": [3.0, 10.0, 10] for f in watt for x in lv}
+    st: dict = {}
+    for fan, at_unit, away, kwh in (("Mid", 0.05, 0.0625, 0.075), ("High", 0.112, 0.0525, 0.085), ("powerful", 0.048, 0.075, 0.095)):
+        for k in range(48):
+            st[fan] = stat_update(st.get(fan, {}), "Reposen", at_unit, kwh, 1000 + k // 12)
+            st[fan] = stat_update(st[fan], "Loft", away + 0.01 * (1, -1)[k % 2], kwh + 0.05 * (1, -1, -1, 1)[k % 4], 1000 + k // 12)
+    a["room_stats"] = st
+    a["start"] = {"5": "Mid +0.0"}  # det, der kørte sidst ved den udetemperatur – ikke det, der når rummet
+    a.update(on=False)
+    a.pop("rung", None)
+    d = c._air_step(s, "climate.ll", p, [unit, far], True, False, t + 7200)  # noqa: SLF001 – en start
+    v = a["view"]
+    # Mid giver rummet mest pr. kWh el og bliver på stigen; High giver mindst for mere el og udgår – starten er powerful
+    assert v["efter_data"]["rum"] == {"Loft": 1.0} and {x["blæser"] for x in v["trin_liste"]} == {"Mid", "powerful"}
+    assert d["preset"] == "powerful" and "den når bedst ud til Loft" in v["grund"]
+    f = v["rum_pr_blæser"]
+    assert f["powerful"]["Loft"]["grader_pr_time"] == pytest.approx(0.30, abs=0.01)
+    assert f["High"]["Loft"]["grader_pr_time"] == pytest.approx(0.21, abs=0.01)
+    assert f["High"]["Reposen"]["grader_pr_time"] > 2 * f["powerful"]["Reposen"]["grader_pr_time"]
+    assert v["luftstrøm"]["Loft"]["bedst"] == "powerful" and v["luftstrøm"]["Loft"]["sikker"] and "Reposen" not in v["luftstrøm"]
+    # kun rummet ved enheden mangler varme: dér er High bedst, og stigen må gerne vælge den
+    warm = [replace(unit, t_now=20.2), replace(far, t_now=20.6)]
+    a.update(rung="powerful +0.0", changed=t + 7200, on=True)
+    c._air_step(s, "climate.ll", p, warm, True, False, t + 14400)  # noqa: SLF001
+    assert a["view"]["efter_data"]["rum"] == {"Reposen": 1.0}
+
+
 async def test_air_ladder_by_data_with_ventilation_rooms(ha: HomeAssistant) -> None:
     """0.69.0: stigen efter data sammen med ventilationens rum. Mangler luften ved enheden varme for at kunne forsyne et
     ventilationsrum, vejer rummet ved enheden med i valget af trin – med trinnets egen virkning, for blæsernes varme læres kun i
@@ -5877,12 +5931,14 @@ async def test_air_ladder_by_data_with_ventilation_rooms(ha: HomeAssistant) -> N
     assert v["efter_data"] is None and v["venter_på_data"] is None and len(v["trin_liste"]) == 12
     assert "Reposen er 0,3 °C for kold til at forsyne Loft (gulv + 1 °C)" in v["grund"] and "et trin op" in v["grund"]
     assert v["margen"] == {"Loft": -0.5} and v["ved_enheden"] == {"Loft": {"rum": "Reposen", "margen": -0.3, "kræver": 20.5}}
-    # et rum, varmepumpen selv når, mangler også varme: stigen efter data – rummet ved enheden vejer med (trinnets virkning)
+    # et rum, varmepumpen selv når, mangler også varme: stigen efter data – og det vælger blæseren (0.100.5: rummet ved enheden
+    # får sin varme alligevel, og på lav blæser bliver den dér)
     a.update(rung="High +-0.5", changed=t + 1900, on=True)
     d = c._air_step(s, "climate.ll", p, [vent, unit, direct], True, False, t + 3800)  # noqa: SLF001
     v = a["view"]
-    assert set(v["efter_data"]["rum"]) == {"Reposen", "Stue"} and round(v["efter_data"]["rum"]["Reposen"], 1) == 0.6
-    assert d["preset"] == "powerful" and "for kold til at forsyne Loft" in v["grund"] and "Reposen og Stue" in v["grund"]
+    assert v["efter_data"]["rum"] == {"Stue": 1.0}
+    assert d["preset"] == "powerful" and "for kold til at forsyne Loft" in v["grund"] and "til Stue" in v["grund"]
+    assert set(v["luftstrøm"]) == {"Stue"}  # værelset bag ventilationen vælger ikke blæseren
     # er der varmt nok ved enheden, vejer kun det rum, varmepumpen selv når – og værelset er ventilationens opgave
     a.update(rung="High +-0.5", changed=t + 3800, on=True)
     c._air_step(s, "climate.ll", p, [vent, replace(unit, t_now=21.2), direct], True, False, t + 5700)  # noqa: SLF001

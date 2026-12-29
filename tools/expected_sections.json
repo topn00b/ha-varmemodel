@@ -2,6 +2,7 @@
  "_om": "Funktionslisten: hvert korts afsnit (overskriftens begyndelse). Tjekkes af node tools/render_check.js <hassdump.json> --expect tools/expected_sections.json før hver udgivelse. Fjernes et afsnit med vilje, rettes listen i samme commit.",
  "custom:varmemodel-anlaeg-card": [
   "Fremløb",
+  "Hvor langt når varmen?",
   "Indstillinger",
   "Isvagt",
   "Opvarmning efter prioritet",

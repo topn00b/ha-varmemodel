@@ -644,3 +644,60 @@ def test_fact_weights_uses_rooms_where_the_fans_differ():
     # ingen forskel målt nogen steder: rummet tættest på målet, uden fakta (den faste stige)
     w, facts = fact_weights({"Reposen": 0.6, "Kvist": 1.4}, {"High": st({"Kvist": 0.5})}, ["High", "powerful"])
     assert w == {"Reposen": 1.0} and not facts["Reposen"]
+
+
+def test_fans_are_compared_per_running_hour_not_per_kwh() -> None:
+    """0.100.5: et fjernt rum fik 0,30 °C i timen på powerful og 0,21 på High (målt i et hus over tre uger), men pr. kWh el
+    druknede forskellen i, at forbruget svinger fra kvarter til kvarter – så stod der »ingen forskel«. Det, der når rummet i
+    timen, er luftstrømmen, og den måles pr. driftstime."""
+    from custom_components.varmemodel.air_control import fan_facts, stat_mean_se, stat_per_hour, stat_update
+
+    st: dict = {}
+    for fan, gain, kwh in (("High", 0.0525, 0.085), ("powerful", 0.075, 0.095)):
+        for k in range(80):
+            wig = (1, -1, -1, 1)[k % 4]
+            st[fan] = stat_update(st.get(fan, {}), "Fjern", gain + 0.012 * (1, -1)[k % 2], kwh + 0.055 * wig, 1000 + k // 16)
+    (mh, sh, kh), (mp, sp, kp) = (stat_per_hour(st[f]["Fjern"]) for f in ("High", "powerful"))
+    assert abs(mh - 0.21) < 0.01 and abs(mp - 0.30) < 0.01 and abs(kh - 0.34) < 0.02 and abs(kp - 0.38) < 0.02
+    assert mp - mh > 4 * (sh + sp)  # pr. time er forskellen sikker …
+    (a, sa, *_), (b, sb, *_) = (stat_mean_se(st[f]["Fjern"]) for f in ("High", "powerful"))
+    assert b - a < 2 * (sa + sb)  # … pr. kWh el er den ikke
+    f = fan_facts(st, ["High", "powerful"], "Fjern")
+    assert abs(f["powerful"] * kp - mp) < 1e-9 and abs(f["High"] * kh - mh) < 1e-9  # en sikker forskel tæller helt
+    # tal lært før 0.100.5 (seks felter): kvartererne tælles som de er
+    old = {fan: {"Fjern": v["Fjern"][:6]} for fan, v in st.items()}
+    assert all(abs(stat_per_hour(old[f]["Fjern"])[0] - stat_per_hour(st[f]["Fjern"])[0]) < 1e-6 for f in st)
+    g = fan_facts(old, ["High", "powerful"], "Fjern")
+    assert g["powerful"] * kp > g["High"] * kh + 0.02  # (usikkerheden er et skøn for de gamle tal – og lidt for stor)
+    assert len(stat_update(old["High"], "Fjern", 0.05, 0.08, 1006)["Fjern"]) == 8
+
+
+def test_the_room_at_the_unit_does_not_choose_the_fan_for_the_far_room() -> None:
+    """0.100.5 (brugeren 29/12-2026: »det er et spørgsmål om airflow«): på lav blæser bliver varmen ved enheden, så rummet dér
+    får mest på High og det fjerne mest på powerful. Målingen dér var den eneste sikre, og så blev powerful valgt fra, mens det
+    fjerne rum manglede varme. Nu tæller rummet ved enheden kun, når det er det eneste, der mangler."""
+    from custom_components.varmemodel.air_control import fact_weights
+
+    stats = _stats({"High": [1.3, 1.4] * 8, "powerful": [0.5, 0.45] * 8}, "Reposen")
+    for fan, row in _stats({"High": [0.1, 1.3, 0.2, 1.2] * 4, "powerful": [0.3, 1.1, 0.0, 1.4] * 4}, "Kvist").items():
+        stats[fan].update(row)
+    fans = ["High", "powerful"]
+    w, _ = fact_weights({"Reposen": -0.4, "Kvist": -1.0}, stats, fans)
+    assert w == {"Reposen": 0.4 / 1.4, "Kvist": 1.0 / 1.4}  # før: begge
+    for m in ({"Reposen": -0.4, "Kvist": -1.0}, {"Reposen": 0.3, "Kvist": -1.0}, {"Reposen": 0.1, "Kvist": 0.8}):
+        w, facts = fact_weights(m, stats, fans, {"Reposen"})
+        assert w == {"Kvist": 1.0} and facts["Kvist"]["High"] == facts["Kvist"]["powerful"]  # intet sikkert: den faste stige
+    w, facts = fact_weights({"Reposen": -0.4, "Kvist": 0.2}, stats, fans, {"Reposen"})
+    assert w == {"Reposen": 1.0} and facts["Reposen"]["High"] > facts["Reposen"]["powerful"]
+    assert fact_weights({"Reposen": 0.5}, stats, fans, {"Reposen"})[0] == {"Reposen": 1.0}  # det eneste rum
+
+
+def test_air_reach_names_the_fan_that_reaches_a_room() -> None:
+    from custom_components.varmemodel.air_control import air_reach
+
+    st = _stats({"High": [0.60, 0.64] * 12, "powerful": [0.78, 0.82] * 12, "Mid": [0.9] * 3}, "Fjern")
+    r = air_reach(st, "Fjern")
+    assert (r["bedst"], r["mindst"], r["sikker"]) == ("powerful", "High", True)  # Mid er målt i for få kvarterer
+    assert abs(r["bedst_c_t"] - 0.48) < 0.01 and abs(r["mindst_c_t"] - 0.372) < 0.01
+    assert not air_reach(_stats({"High": [0.1, 1.3] * 6, "powerful": [0.3, 1.2] * 6}, "Fjern"), "Fjern")["sikker"]
+    assert air_reach(_stats({"High": [0.6] * 12}, "Fjern"), "Fjern") is None and air_reach({}, "Fjern") is None

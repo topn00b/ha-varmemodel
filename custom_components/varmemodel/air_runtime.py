@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import datetime, timedelta
 from functools import partial
+from collections.abc import Sequence
 import logging
 import math
 from statistics import median
@@ -30,8 +31,10 @@ from .air_control import (
     POWERFUL,
     W_MIN_N,
     W_SETTLE,
+    air_reach,
     band,
     best_ratio,
+    block_too_close,
     build_ladder,
     choose_step,
     down_from,
@@ -39,8 +42,9 @@ from .air_control import (
     eff_per_kwh,
     eff_update,
     efficient_step,
-    fan_options,
     fact_weights,
+    fan_options,
+    far_fan,
     is_night,
     jet_lift,
     jet_share,
@@ -50,12 +54,13 @@ from .air_control import (
     monotone,
     power_defrosts,
     preload_per_room,
-    block_too_close,
     rest_at_top,
     room_gain,
     self_stops,
     split_label,
+    spring_at,
     stat_mean_se,
+    stat_per_hour,
     stat_update,
     steepest_up,
     stop_depth,
@@ -72,7 +77,6 @@ from .air_control import (
     vent_speed_need,
     vent_speed_pick,
     vent_spring,
-    spring_at,
     vent_spring_parts,
     vent_state,
     w_count,
@@ -1082,7 +1086,8 @@ class AirControl:
         room_stats = a.get("room_stats") or {}
         fan_of = [x.preset or x.fan or "" for x in ladder]
         fans_l = list(dict.fromkeys(fan_of))
-        weights, facts = fact_weights(margins, room_stats, fans_l)
+        near = {ref_name, *via_of.values()}  # rummet ved enheden – det, varmepumpen hænger i
+        weights, facts = fact_weights(margins, room_stats, fans_l, near)
         mw: list[float | None] = list(lw)
         for f_ in fans_l:
             ks = sorted((k for k in range(len(ladder)) if fan_of[k] == f_ and lw[k] is not None), key=lambda k: ladder[k].setpoint)
@@ -1213,6 +1218,14 @@ class AirControl:
                     # varmer blot hurtigere op ved enheden og giver en kortere kørsel
                     start, start_learned = 0, False
                     a["soft_note"] = "rummene har overskud: laveste trin"
+            if by_data and prev is None and start is not None and any(margins.get(r, 0.0) < 0 for r in weights):
+                # (0.100.5) mangler et rum varme, begynder kørslen på den blæser, der når det bedst – starttrinnet er lært af
+                # det, der kørte, ikke af, hvor varmen kom hen
+                far_f = far_fan(weights, facts, room_stats, list(dict.fromkeys(x.preset or x.fan or "" for x in ladder)))
+                k_far = next((k for k, x in enumerate(ladder) if far_f and (x.preset or x.fan or "") == far_f), None)
+                if k_far is not None and k_far > start:
+                    start, start_learned = k_far, False
+                    a["soft_note"] = f"starter på {far_f}: den når bedst ud til {' og '.join(sorted(weights))}"
             if prev is None and margins and all(v < 0 for v in margins.values()):
                 if by_data:
                     # efter data: det trin, der giver rummene mest varme pr. kWh el (aldrig under det lærte starttrin)
@@ -1351,7 +1364,7 @@ class AirControl:
                         for r_, gr in zip([r for r in meas if r.name in tp], gains):
                             re_[sl[0]] = eff_update(re_.get(sl[0], {}), r_.name, gr, kwh)
                             # med usikkerhed og døgn: det, stigen efter data må bygge på (``fan_facts``)
-                            rs_[sl[0]] = stat_update(rs_.get(sl[0], {}), r_.name, gr, kwh, day)
+                            rs_[sl[0]] = stat_update(rs_.get(sl[0], {}), r_.name, gr, kwh, day, (now - prev_e[1]) / 3600)
         a["e"] = [e_now, now, act, vkey, wk] if (e_now is not None or p_w is not None) else None
         a["tp"] = {r.name: r.t_now for r in meas}
         w = a.get("w", {})
@@ -1405,7 +1418,10 @@ class AirControl:
                                      # den sikre forskel mellem bedste og dårligste blæser pr. rum (°C pr. kWh el, ud over usikkerheden)
                                      "forskel": {r: v for r, v in spread.items() if v > 1e-9}} if by_data else None),
                      "venter_på_data": data_wait,
-                     "rum_pr_blæser": self._room_fan_view(a.get("room_eff") or {}, room_stats),
+                     "rum_pr_blæser": self._room_fan_view(a.get("room_eff") or {}, room_stats, order),
+                     # (0.100.5) hvilken blæser når ud til hvert rum, varmepumpen selv varmer? Rummet ved enheden er ikke med (dér
+                     # bliver varmen på lav blæser), og ventilationens rum heller ikke: de vælger ikke blæseren
+                     "luftstrøm": {r.name: x for r in meas if r.name not in {*near, *via_of} and (x := air_reach(room_stats, r.name))} or None,
                      "ventilation": None if vent is None else ("til" if vent else "fra"),
                      "ventilation_entitet": s.conf.get(CONF_ASSIST), "ventilation_hastighed_entitet": s.conf.get(CONF_ASSIST_SPEED),
                      "ventilation_virkning_pct": self._vent_effect(a.get("eff", {})),
@@ -1448,17 +1464,20 @@ class AirControl:
 
     @staticmethod
     def _room_fan_view(room_eff: dict[str, dict[str, list[float]]],
-                       stats: dict[str, dict[str, list[float]]] | None = None) -> dict[str, dict[str, Any]] | None:
+                       stats: dict[str, dict[str, list[float]]] | None = None, order: Sequence[str] = ()) -> dict[str, dict[str, Any]] | None:
         """Rummenes varme pr. kWh el for hver blæser – så det kan ses, om et fjernt rum får del i varmen. Med statistikken
         (0.50.1): middel, usikkerhed (± 2 standardfejl), kvarterer og døgn – det, stigen må bygge på (se ``fan_facts``).
-        Ellers de løbende tal (°C pr. kWh el og antal kvarterer)."""
+        Ellers de løbende tal (°C pr. kWh el og antal kvarterer). ``order``: blæserne fra lav til høj."""
         if stats:
             out: dict[str, dict[str, Any]] = {}
-            for fan, rooms in stats.items():
+            for fan, rooms in sorted(stats.items(), key=lambda x: order.index(x[0]) if x[0] in order else -1):
                 for room, v in rooms.items():
                     if (r := stat_mean_se(v)) is not None:
+                        t = stat_per_hour(v)
                         out.setdefault(fan, {})[room] = {"grader_pr_kwh_el": round(r[0], 3), "usikkerhed": round(2 * r[1], 3),
-                                                          "målinger": r[2], "døgn": r[3]}
+                                                          "målinger": r[2], "døgn": r[3],
+                                                          **({"grader_pr_time": round(t[0], 3), "usikkerhed_t": round(2 * t[1], 3),
+                                                              "kwh_pr_time": round(t[2], 2)} if t else {})}
             return out or None
         out = {fan: {room: {"grader_pr_kwh_el": round(v[0] / v[1], 3), "målinger": int(v[2])} for room, v in rooms.items() if v[1] > 0}
                for fan, rooms in room_eff.items()}

@@ -25,6 +25,7 @@ op til 300 W forskelligt ved samme temperatur, så et lånt tal ville være et g
 
 from __future__ import annotations
 
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 import math
 from statistics import median
@@ -316,14 +317,26 @@ def need_weights(margins: dict[str, float]) -> dict[str, float]:
     return {r: 1 / len(near) for r in near}
 
 
-def stat_update(st: dict[str, list[float]], key: str, gain: float, kwh: float, day: int) -> dict[str, list[float]]:
+def _stat_full(v: list[float] | None) -> list[float]:
+    """Statistikken med alle otte felter. Tal lært før 0.100.5 har ikke timerne og Σ varme²/time: kvartererne er kendt (og
+    vægtet som de andre), og forbruget pr. time giver det sidste."""
+    if not v or len(v) < 6:
+        return [0.0, 0.0, 0, 0.0, 0, -1, 0.0, 0.0]
+    if len(v) >= 8:
+        return list(v[:8])
+    h = 0.25 * (1.0 - FACT_DECAY ** float(v[2])) / (1.0 - FACT_DECAY)
+    return [*v[:6], h, v[3] * v[1] / h if h > 0 else 0.0]
+
+
+def stat_update(st: dict[str, list[float]], key: str, gain: float, kwh: float, day: int, h: float = 0.25) -> dict[str, list[float]]:
     """Læg et kvarters varme i rummet (°C) og el (kWh) til statistikken for ``key``: [Σ varme, Σ el, kvarterer, Σ varme²/el,
-    døgn, sidste døgn] – vægtet med ``FACT_DECAY``. ``day`` er døgnets nummer; døgn tæller forskellige døgn med målinger."""
+    døgn, sidste døgn, Σ timer, Σ varme²/time] – vægtet med ``FACT_DECAY``. ``day`` er døgnets nummer; døgn tæller
+    forskellige døgn med målinger. ``h``: målingens længde i timer (0.100.5)."""
     new = {k: list(v) for k, v in st.items()}
-    v = new.get(key)
-    g, e, n, q, d, last = v[:6] if v and len(v) >= 6 else [0.0, 0.0, 0, 0.0, 0, -1]
+    g, e, n, q, d, last, hh, qh = _stat_full(new.get(key))
     new[key] = [round(g * FACT_DECAY + gain, 5), round(e * FACT_DECAY + kwh, 5), int(n) + 1,
-                round(q * FACT_DECAY + (gain * gain / kwh if kwh > 0 else 0.0), 6), int(d) + (1 if int(day) != int(last) else 0), int(day)]
+                round(q * FACT_DECAY + (gain * gain / kwh if kwh > 0 else 0.0), 6), int(d) + (1 if int(day) != int(last) else 0), int(day),
+                round(hh * FACT_DECAY + h, 5), round(qh * FACT_DECAY + (gain * gain / h if h > 0 else 0.0), 6)]
     return new
 
 
@@ -337,25 +350,63 @@ def stat_mean_se(v: list[float] | None) -> tuple[float, float, int, int] | None:
     return m, (var / n_eff) ** 0.5, int(v[2]), int(v[4])
 
 
-def fan_facts(stats: dict[str, dict[str, list[float]]], fans: list[str], room: str) -> dict[str, float] | None:
-    """Blæsernes varme i rummet (°C pr. kWh el) – kun det, data viser sikkert. Blæsere med mindst ``EFF_MIN_N`` kvarterer på
-    mindst ``FACT_DAYS`` døgn sammenlignes med rummets fælles middel over dem: kun den del af en blæsers forskel, der er
-    større end ``FACT_SE`` standardfejl, tæller. En blæser uden det grundlag regnes højst så god som den dårligste målte –
-    den er ikke bevist bedre. None, når færre end to blæsere har grundlaget – så er der intet at vælge imellem på fakta."""
-    q: dict[str, tuple[float, float, int, int]] = {}
+def stat_per_hour(v: list[float] | None) -> tuple[float, float, float] | None:
+    """(°C pr. driftstime, standardfejl, kWh el pr. time) for en statistik fra ``stat_update`` – det, luftstrømmen bringer ud
+    til rummet i timen (0.100.5). None uden drift."""
+    g, e, n, _q, _d, _l, h, qh = _stat_full(v)
+    if h <= 0 or e <= 0:
+        return None
+    m = g / h
+    n_eff = max(1.0, min(float(n), 2.0 / (1.0 - FACT_DECAY)))
+    return m, (max(0.0, qh / h - m * m) / n_eff) ** 0.5, e / h
+
+
+def _measured_fans(stats: dict[str, dict[str, list[float]]], fans: Iterable[str], room: str) -> dict[str, tuple[float, float, float]]:
+    """Blæserne med grundlag i rummet (mindst ``EFF_MIN_N`` kvarterer på mindst ``FACT_DAYS`` døgn): ``stat_per_hour`` for hver."""
+    out: dict[str, tuple[float, float, float]] = {}
     for f in fans:
-        r = stat_mean_se((stats.get(f) or {}).get(room))
-        if r and r[2] >= EFF_MIN_N and r[3] >= FACT_DAYS:
-            q[f] = r
+        v = (stats.get(f) or {}).get(room)
+        r = stat_per_hour(v)
+        if v and r and v[2] >= EFF_MIN_N and v[4] >= FACT_DAYS:
+            out[f] = r
+    return out
+
+
+def air_reach(stats: dict[str, dict[str, list[float]]], room: str) -> dict[str, Any] | None:
+    """Hvilken blæser når rummet bedst, og hvilken mindst (°C pr. driftstime) – og er forskellen større end usikkerheden?
+    Til kortet (0.100.5). None, når færre end to blæsere er målt nok."""
+    q = _measured_fans(stats, stats, room)
     if len(q) < 2:
         return None
-    g_ = sum(stats[f][room][0] for f in q)
-    e_ = sum(stats[f][room][1] for f in q)
-    pooled = g_ / e_ if e_ > 0 else sum(v[0] for v in q.values()) / len(q)
+    hi, lo = max(q, key=lambda f: q[f][0]), min(q, key=lambda f: q[f][0])
+    return {"bedst": hi, "bedst_c_t": round(q[hi][0], 3), "mindst": lo, "mindst_c_t": round(q[lo][0], 3),
+            "sikker": q[hi][0] - q[lo][0] > FACT_SE * (q[hi][1] ** 2 + q[lo][1] ** 2) ** 0.5}
+
+
+def fan_facts(stats: dict[str, dict[str, list[float]]], fans: list[str], room: str) -> dict[str, float] | None:
+    """Blæsernes varme i rummet (°C pr. kWh el) – kun det, data viser sikkert. Blæsere med mindst ``EFF_MIN_N`` kvarterer på
+    mindst ``FACT_DAYS`` døgn sammenlignes med rummets fælles middel over dem: en blæsers eget tal tæller, når forskellen er
+    større end ``FACT_SE`` standardfejl – ellers det fælles. En blæser uden det grundlag regnes højst så god som den dårligste
+    målte – den er ikke bevist bedre. None, når færre end to blæsere har grundlaget – så er der intet at vælge imellem på fakta.
+
+    Sammenligningen er pr. driftstime (0.100.5 – brugeren 29/12-2026: »det er et spørgsmål om airflow«): det, der når et fjernt
+    rum, er luftstrømmen, og forbruget svinger så meget fra kvarter til kvarter, at forskellen drukner pr. kWh el. Svaret er
+    stadig pr. kWh el (ved blæserens eget forbrug), så trinene regnes med deres el som før. Uden sikker forskel er alle ens.
+    (Før 0.100.5 talte kun det af forskellen, der lå ud over usikkerheden: så lidt blev der tilbage, at 10 W mere eller mindre
+    på et trin vendte rækkefølgen.)"""
+    q = _measured_fans(stats, fans, room)
+    if len(q) < 2:
+        return None
+    full = {f: _stat_full(stats[f][room]) for f in q}
+    pooled = sum(v[0] for v in full.values()) / sum(v[6] for v in full.values())
     out: dict[str, float] = {}
-    for f in q:
-        d, lim = q[f][0] - pooled, FACT_SE * q[f][1]
-        out[f] = pooled + (d - lim if d > lim else d + lim if d < -lim else 0.0)
+    for f, (m, se, _k) in q.items():
+        out[f] = m if abs(m - pooled) > FACT_SE * se else pooled
+    if max(out.values()) - min(out.values()) > 1e-9:
+        out = {f: x / q[f][2] for f, x in out.items()}
+    else:
+        same = sum(v[0] for v in full.values()) / sum(v[1] for v in full.values())
+        out = {f: same for f in q}
     worst = min(out.values())
     for f in fans:
         out.setdefault(f, worst)
@@ -363,10 +414,17 @@ def fan_facts(stats: dict[str, dict[str, list[float]]], fans: list[str], room: s
 
 
 def fact_weights(margins: dict[str, float], stats: dict[str, dict[str, list[float]]],
-                 fans: list[str]) -> tuple[dict[str, float], dict[str, dict[str, float] | None]]:
+                 fans: list[str], unit: Collection[str] = ()) -> tuple[dict[str, float], dict[str, dict[str, float] | None]]:
     """Rummenes vægte og blæsernes fakta til stigens rækkefølge (0.89.4). Først de rum, der mangler mest (``need_weights``).
     Viser data ingen forskel mellem blæserne dér (fx rummet ved enheden), afgør de øvrige rum, enheden varmer for, og hvor
-    forskellen er målt – så stigens rækkefølge ikke skifter, hver gang et andet rum er tættest på sit mål."""
+    forskellen er målt – så stigens rækkefølge ikke skifter, hver gang et andet rum er tættest på sit mål.
+
+    ``unit`` (0.100.5): rummet ved enheden. Det får sin varme på alle blæsere – mest på de lave, for så bliver den dér. Det
+    vælger derfor kun blæseren, når det er det eneste rum, der mangler varme; ellers afgør de rum, luften skal ud til."""
+    far = {r: m for r, m in margins.items() if r not in unit}
+    if far and not (min(far.values()) >= 0 > min(margins.values())):
+        margins = far
+
     def split(m: dict[str, float]) -> tuple[dict[str, float], dict[str, dict[str, float] | None]]:
         w = need_weights(m)
         return w, {r: fan_facts(stats, fans, r) for r in w}
@@ -380,6 +438,19 @@ def fact_weights(margins: dict[str, float], stats: dict[str, dict[str, list[floa
         if rest:
             return split(rest)
     return weights, facts
+
+
+def far_fan(weights: dict[str, float], facts: dict[str, dict[str, float] | None], stats: dict[str, dict[str, list[float]]],
+            fans: list[str]) -> str | None:
+    """Blæseren, der bringer mest varme pr. driftstime ud til de rum, der vejer (0.100.5) – af det, data viser sikkert
+    (``fan_facts``). None, når der ingen sikker forskel er."""
+    def reach(f: str) -> float:
+        return sum(wt * (facts.get(r) or {}).get(f, 0.0) * ((stat_per_hour((stats.get(f) or {}).get(r)) or (0.0, 0.0, 0.0))[2])
+                   for r, wt in weights.items())
+
+    if not any(fr and max(fr.values()) - min(fr.values()) > 1e-9 for fr in facts.values()):
+        return None
+    return max(fans, key=reach, default=None)
 
 
 def monotone(ys: list[float]) -> list[float]:
