@@ -1093,7 +1093,9 @@ class AirControl:
             ks = sorted((k for k in range(len(ladder)) if fan_of[k] == f_ and lw[k] is not None), key=lambda k: ladder[k].setpoint)
             for k, v_ in zip(ks, monotone([float(lw[k] or 0.0) for k in ks])):
                 mw[k] = round(v_)
-        heat = [useful_heat(mw[k], le[k], fan_of[k], facts, weights) for k in range(len(ladder))]
+        w_of = {f_: [float(mw[k] or 0.0) for k in range(len(ladder)) if fan_of[k] == f_ and mw[k]] for f_ in fans_l}
+        w_fan = {f_: sum(v_) / len(v_) for f_, v_ in w_of.items() if v_}
+        heat = [useful_heat(mw[k], le[k], fan_of[k], facts, weights, w_fan.get(fan_of[k])) for k in range(len(ladder))]
         spread = {r: round(max(f_.values()) - min(f_.values()), 3) for r, f_ in facts.items() if f_}
         w_miss = [k for k in range(len(ladder)) if wl[k][1] != "trin"]
         w_ok = not w_miss
@@ -1221,7 +1223,7 @@ class AirControl:
             if by_data and prev is None and start is not None and any(margins.get(r, 0.0) < 0 for r in weights):
                 # (0.100.5) mangler et rum varme, begynder kørslen på den blæser, der når det bedst – starttrinnet er lært af
                 # det, der kørte, ikke af, hvor varmen kom hen
-                far_f = far_fan(weights, facts, room_stats, list(dict.fromkeys(x.preset or x.fan or "" for x in ladder)))
+                far_f = far_fan(weights, facts, list(dict.fromkeys(x.preset or x.fan or "" for x in ladder)))
                 k_far = next((k for k, x in enumerate(ladder) if far_f and (x.preset or x.fan or "") == far_f), None)
                 if k_far is not None and k_far > start:
                     start, start_learned = k_far, False
@@ -1415,7 +1417,7 @@ class AirControl:
                      # stigen efter data (0.50.0): de rum, trinene er sorteret efter (vægt), og hvor mange trin der er fravalgt
                      "efter_data": ({"rum": {r: round(v, 2) for r, v in weights.items()}, "trin_i_alt": n_all,
                                      "fravalgt": n_all - len(ladder),
-                                     # den sikre forskel mellem bedste og dårligste blæser pr. rum (°C pr. kWh el, ud over usikkerheden)
+                                     # den sikre forskel mellem bedste og dårligste blæser pr. rum (°C pr. driftstime)
                                      "forskel": {r: v for r, v in spread.items() if v > 1e-9}} if by_data else None),
                      "venter_på_data": data_wait,
                      "rum_pr_blæser": self._room_fan_view(a.get("room_eff") or {}, room_stats, order),

@@ -384,15 +384,14 @@ def air_reach(stats: dict[str, dict[str, list[float]]], room: str) -> dict[str, 
 
 
 def fan_facts(stats: dict[str, dict[str, list[float]]], fans: list[str], room: str) -> dict[str, float] | None:
-    """Blæsernes varme i rummet (°C pr. kWh el) – kun det, data viser sikkert. Blæsere med mindst ``EFF_MIN_N`` kvarterer på
+    """Blæsernes varme i rummet (°C pr. driftstime) – kun det, data viser sikkert. Blæsere med mindst ``EFF_MIN_N`` kvarterer på
     mindst ``FACT_DAYS`` døgn sammenlignes med rummets fælles middel over dem: en blæsers eget tal tæller, når forskellen er
     større end ``FACT_SE`` standardfejl – ellers det fælles. En blæser uden det grundlag regnes højst så god som den dårligste
     målte – den er ikke bevist bedre. None, når færre end to blæsere har grundlaget – så er der intet at vælge imellem på fakta.
 
     Sammenligningen er pr. driftstime (0.100.5 – brugeren 29/12-2026: »det er et spørgsmål om airflow«): det, der når et fjernt
-    rum, er luftstrømmen, og forbruget svinger så meget fra kvarter til kvarter, at forskellen drukner pr. kWh el. Svaret er
-    stadig pr. kWh el (ved blæserens eget forbrug), så trinene regnes med deres el som før. Uden sikker forskel er alle ens.
-    (Før 0.100.5 talte kun det af forskellen, der lå ud over usikkerheden: så lidt blev der tilbage, at 10 W mere eller mindre
+    rum, er luftstrømmen, og forbruget svinger så meget fra kvarter til kvarter, at forskellen drukner pr. kWh el. Uden sikker
+    forskel er alle ens. (Før 0.100.5 talte kun det af forskellen, der lå ud over usikkerheden: så lidt blev der tilbage, at 10 W mere eller mindre
     på et trin vendte rækkefølgen.)"""
     q = _measured_fans(stats, fans, room)
     if len(q) < 2:
@@ -402,11 +401,6 @@ def fan_facts(stats: dict[str, dict[str, list[float]]], fans: list[str], room: s
     out: dict[str, float] = {}
     for f, (m, se, _k) in q.items():
         out[f] = m if abs(m - pooled) > FACT_SE * se else pooled
-    if max(out.values()) - min(out.values()) > 1e-9:
-        out = {f: x / q[f][2] for f, x in out.items()}
-    else:
-        same = sum(v[0] for v in full.values()) / sum(v[1] for v in full.values())
-        out = {f: same for f in q}
     worst = min(out.values())
     for f in fans:
         out.setdefault(f, worst)
@@ -440,17 +434,12 @@ def fact_weights(margins: dict[str, float], stats: dict[str, dict[str, list[floa
     return weights, facts
 
 
-def far_fan(weights: dict[str, float], facts: dict[str, dict[str, float] | None], stats: dict[str, dict[str, list[float]]],
-            fans: list[str]) -> str | None:
+def far_fan(weights: dict[str, float], facts: dict[str, dict[str, float] | None], fans: list[str]) -> str | None:
     """Blæseren, der bringer mest varme pr. driftstime ud til de rum, der vejer (0.100.5) – af det, data viser sikkert
     (``fan_facts``). None, når der ingen sikker forskel er."""
-    def reach(f: str) -> float:
-        return sum(wt * (facts.get(r) or {}).get(f, 0.0) * ((stat_per_hour((stats.get(f) or {}).get(r)) or (0.0, 0.0, 0.0))[2])
-                   for r, wt in weights.items())
-
     if not any(fr and max(fr.values()) - min(fr.values()) > 1e-9 for fr in facts.values()):
         return None
-    return max(fans, key=reach, default=None)
+    return max(fans, key=lambda f: sum(wt * (facts.get(r) or {}).get(f, 0.0) for r, wt in weights.items()), default=None)
 
 
 def monotone(ys: list[float]) -> list[float]:
@@ -471,22 +460,25 @@ def monotone(ys: list[float]) -> list[float]:
 
 
 def useful_heat(w: float | None, eff: float | None, fan: str, facts: dict[str, dict[str, float] | None],
-                weights: dict[str, float]) -> float | None:
-    """Den varme (°C pr. time), trinnet giver de rum, der mangler den: trinnets el (kWh el/t) × varmen i hvert rum pr. kWh el.
-    For et rum med fakta om blæserne (``fan_facts``) bruges blæserens tal dér; ellers trinnets virkning (snit af rummene). Et
-    rum, der blev koldere end ventet (negativ virkning), får 0. None uden lært forbrug eller virkning."""
+                weights: dict[str, float], w_fan: float | None = None) -> float | None:
+    """Den varme (°C pr. time), trinnet giver de rum, der mangler den. For et rum med fakta om blæserne (``fan_facts``) er det
+    blæserens tal dér; ``w_fan`` er blæserens snit på stigen, og på samme blæser følger varmen trinnets el i forhold til det.
+    Blæserne holdes altså op mod hinanden på det, der når rummet – ikke på trinnenes el, hvor ti watt til eller fra kunne vende
+    rækkefølgen (0.100.6). Uden fakta: trinnets el × dets virkning (snit af rummene, °C pr. kWh el). Et rum, der blev koldere
+    end ventet (negativ virkning), får 0. None uden lært forbrug eller virkning."""
     if w is None or w <= 0 or not weights:
         return None
     tot = 0.0
     for r, wt in weights.items():
         fr = facts.get(r)
-        e = fr.get(fan) if fr else None
-        if e is None:
-            e = eff
-        if e is None:
+        x = fr.get(fan) if fr else None
+        if x is not None:
+            tot += wt * max(0.0, x) * (w / w_fan if w_fan else 1.0)
+        elif eff is not None:
+            tot += wt * max(0.0, eff) * w / 1000
+        else:
             return None
-        tot += wt * max(0.0, e)
-    return w / 1000 * tot
+    return tot
 
 
 RATIO_GAIN = 0.05  # så meget mere varme pr. kWh el skal et højere trin give, før et lavere trin udgår (som planens 5 %)

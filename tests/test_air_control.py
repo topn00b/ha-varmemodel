@@ -362,7 +362,8 @@ def test_ladder_by_data_prefers_the_fan_that_reaches_the_cold_room() -> None:
     f = fan_facts(st, ["HighMid", "High", "powerful"], "Fjern")
     # tydelig forskel: powerful højt, High lavt (begge trukket mod det fælles middel med usikkerheden); HighMid uden målinger
     # er ikke bevist bedre end den dårligste målte
-    assert f["powerful"] > 0.6 and f["High"] < 0.2 and f["HighMid"] == f["High"]
+    # (pr. driftstime ved 0,6 kWh el i timen: 0,44 og 0,03)
+    assert f["powerful"] > 0.4 and f["High"] < 0.1 and f["HighMid"] == f["High"]
     # for få døgn (alt målt på ét døgn) eller kun én blæser: ingen fakta
     assert fan_facts(_stats({"High": [0.05] * 20, "powerful": [0.7] * 20}, "Fjern", days=1), ["High", "powerful"], "Fjern") is None
     assert fan_facts(_stats({"powerful": [0.7] * 20}, "Fjern"), ["High", "powerful"], "Fjern") is None
@@ -663,12 +664,12 @@ def test_fans_are_compared_per_running_hour_not_per_kwh() -> None:
     (a, sa, *_), (b, sb, *_) = (stat_mean_se(st[f]["Fjern"]) for f in ("High", "powerful"))
     assert b - a < 2 * (sa + sb)  # … pr. kWh el er den ikke
     f = fan_facts(st, ["High", "powerful"], "Fjern")
-    assert abs(f["powerful"] * kp - mp) < 1e-9 and abs(f["High"] * kh - mh) < 1e-9  # en sikker forskel tæller helt
+    assert abs(f["powerful"] - mp) < 1e-9 and abs(f["High"] - mh) < 1e-9  # en sikker forskel tæller helt
     # tal lært før 0.100.5 (seks felter): kvartererne tælles som de er
     old = {fan: {"Fjern": v["Fjern"][:6]} for fan, v in st.items()}
     assert all(abs(stat_per_hour(old[f]["Fjern"])[0] - stat_per_hour(st[f]["Fjern"])[0]) < 1e-6 for f in st)
     g = fan_facts(old, ["High", "powerful"], "Fjern")
-    assert g["powerful"] * kp > g["High"] * kh + 0.02  # (usikkerheden er et skøn for de gamle tal – og lidt for stor)
+    assert g["powerful"] > g["High"] + 0.02  # (usikkerheden er et skøn for de gamle tal – og lidt for stor)
     assert len(stat_update(old["High"], "Fjern", 0.05, 0.08, 1006)["Fjern"]) == 8
 
 
@@ -690,6 +691,29 @@ def test_the_room_at_the_unit_does_not_choose_the_fan_for_the_far_room() -> None
     w, facts = fact_weights({"Reposen": -0.4, "Kvist": 0.2}, stats, fans, {"Reposen"})
     assert w == {"Reposen": 1.0} and facts["Reposen"]["High"] > facts["Reposen"]["powerful"]
     assert fact_weights({"Reposen": 0.5}, stats, fans, {"Reposen"})[0] == {"Reposen": 1.0}  # det eneste rum
+
+
+def test_ten_watts_do_not_decide_which_fan_reaches_the_far_room() -> None:
+    """0.100.6: et hus kørte tre en halv time på HighMid med et koldt rum, for på det ene trin, der var tilbage på stigen, var
+    HighMid målt til 346 W og powerful til 356. Varmen blev regnet af trinnets el, så powerful »gav mindre for mere« og
+    udgik. Blæserne holdes op mod hinanden på det, der når rummet i timen; el afgør kun mellem trin på samme blæser."""
+    from custom_components.varmemodel.air_control import fan_facts, stat_update, useful_heat, useful_ladder
+
+    st: dict = {}
+    for fan, gain, kwh in (("HighMid", 0.0622, 0.075), ("High", 0.052, 0.085), ("powerful", 0.0755, 0.095)):
+        for k in range(100):
+            st[fan] = stat_update(st.get(fan, {}), "Fjern", gain + 0.02 * (1, -1)[k % 2], kwh, 1000 + k // 20)
+    facts, w = {"Fjern": fan_facts(st, ["HighMid", "High", "powerful"], "Fjern")}, {"Fjern": 1.0}
+    for steps in ([("HighMid", 346), ("High", 360), ("powerful", 356)],
+                  [("HighMid", 294), ("HighMid", 346), ("High", 364), ("High", 380), ("powerful", 356), ("powerful", 390)]):
+        mean = {f: sum(x for g, x in steps if g == f) / sum(1 for g, _ in steps if g == f) for f, _ in steps}
+        ws = [float(x) for _, x in steps]
+        heat = [useful_heat(x, 0.8, f, facts, w, mean[f]) or 0.0 for f, x in steps]
+        lad = [steps[k] for k in useful_ladder(ws, heat)]
+        assert lad[-1] == max((x for x in steps if x[0] == "powerful"), key=lambda x: x[1])
+        assert not any(f == "High" for f, _ in lad)
+    # et rum uden fakta: trinnets virkning × dets el, som før
+    assert useful_heat(500, 0.4, "Mid", {}, w, 400.0) == 0.2
 
 
 def test_air_reach_names_the_fan_that_reaches_a_room() -> None:

@@ -5823,7 +5823,7 @@ async def test_air_ladder_by_data_chooses_powerful_on_a_lower_setpoint(ha: HomeA
     # (0.89.0) slukket er også et trin: Mid og High giver rummet under en tiendedel af powerfuls varme pr. kWh el, så de er
     # ikke trin »ned« – de udgår, og det trin, der kørte (High), findes igen som powerful på samme niveau; derfra et trin op
     assert (d["preset"], d["setpoint"]) == ("powerful", 21.5) and a["rung"] == "powerful +0.5"
-    assert v["efter_data"]["rum"] == {"Loft": 1.0} and v["efter_data"]["fravalgt"] == 8 and v["efter_data"]["forskel"]["Loft"] > 0.6
+    assert v["efter_data"]["rum"] == {"Loft": 1.0} and v["efter_data"]["fravalgt"] == 8 and v["efter_data"]["forskel"]["Loft"] > 0.3
     assert v["venter_på_data"] is None and v["rum_pr_blæser"]["powerful"]["Loft"]["døgn"] == 4
     assert [(x["blæser"], x["setpunkt"]) for x in v["trin_liste"]] == [("powerful", 19.5), ("powerful", 20.5), ("powerful", 21.5),
                                                                        ("powerful", 22.5)]
@@ -5883,6 +5883,14 @@ async def test_far_room_keeps_powerful_when_the_heat_stays_at_the_unit(ha: HomeA
     assert f["High"]["Loft"]["grader_pr_time"] == pytest.approx(0.21, abs=0.01)
     assert f["High"]["Reposen"]["grader_pr_time"] > 2 * f["powerful"]["Reposen"]["grader_pr_time"]
     assert v["luftstrøm"]["Loft"]["bedst"] == "powerful" and v["luftstrøm"]["Loft"]["sikker"] and "Reposen" not in v["luftstrøm"]
+    # trinnenes el er næsten ens (målt i et hus: 346, 360 og 356 W): powerful bliver øverst, for den når rummet bedst (0.100.6)
+    w0 = dict(a["wsp"])
+    near = {"Mid": 346, "High": 360, "powerful": 356}
+    a["wsp"] = {k: near[k.split("|")[0]] for k in w0}
+    a.update(rung="powerful +0.0", changed=t + 7200, on=True)
+    d = c._air_step(s, "climate.ll", p, [unit, far], True, False, t + 9000)  # noqa: SLF001
+    assert d["preset"] == "powerful" and a["view"]["trin_liste"][-1]["blæser"] == "powerful"
+    a["wsp"] = w0
     # kun rummet ved enheden mangler varme: dér er High bedst, og stigen må gerne vælge den
     warm = [replace(unit, t_now=20.2), replace(far, t_now=20.6)]
     a.update(rung="powerful +0.0", changed=t + 7200, on=True)

@@ -21,7 +21,7 @@ Rene funktioner uden Home Assistant. Alle tal kommer fra kalibreringen:
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
@@ -1857,6 +1857,18 @@ def _air_gap(q: list[float], hours: list[PlanHour], running: bool) -> tuple[int,
     return None
 
 
+def gap_text(idx: Iterable[int], hours: list[PlanHour], lab: Callable[[int], str]) -> str:
+    """Timerne som tidsrum: »kl. 12–13 og i morgen kl. 06–07« – ét for hver sammenhængende række (0.100.6)."""
+    spans: list[list[int]] = []
+    for j in sorted(idx):
+        if spans and j == spans[-1][1] + 1:
+            spans[-1][1] = j
+        else:
+            spans.append([j, j])
+    txt = [f"{lab(hours[a].ts)}–{lab(hours[b].ts + 3600).split('kl. ')[-1]}" for a, b in spans]
+    return txt[0] if len(txt) == 1 else ", ".join(txt[:-1]) + " og " + txt[-1]
+
+
 def _air_join_runs(pick: Plan, hours: list[PlanHour], rooms: list[PlanRoom], e_min: float, e_max: float, near: bool,
                    grund: str | None, kw: dict[str, Any], running: bool, base: dict[int, float] | None = None) -> Plan:
     """Sammenhængende drift (0.72.0 – brugeren 7/12-2026: varmepumpen »tænder og slukker hele tiden, det er dårligt for
@@ -1895,12 +1907,11 @@ def _air_join_runs(pick: Plan, hours: list[PlanHour], rooms: list[PlanRoom], e_m
     alt, extra, saved, used = best
     used = {j: v for j, v in used.items() if j not in (base or {})} or used
     lab = kw.get("label") or (lambda ts: f"om {(ts - hours[0].ts) // 3600} t")
-    clk = lambda ts: lab(ts).split("kl. ")[-1]  # noqa: E731
     a_, b_ = min(used), max(used) + 1
     alt.method = {**(pick.method or {}), "fortsat": {"fra_ts": hours[a_].ts, "til_ts": hours[a_].ts + (b_ - a_) * 3600,
                                                      "timer": len(used), "ekstra_kr": extra, "sparede_starter": saved,
                                                      "start_kr": AIR_START_KR}}
-    why = (f"kører uden stop {lab(hours[a_].ts)}–{clk(hours[a_].ts + (b_ - a_) * 3600)} på laveste effekt: "
+    why = (f"kører uden stop {gap_text(used, hours, lab)} på laveste effekt: "
            + (f"{saved} stop med ny start ville kun spare {extra:.1f} kr" if extra > 0
               else "det koster ikke mere end at stoppe og starte igen"))
     head, _, rest = alt.reason.partition(" – ")

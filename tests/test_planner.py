@@ -1886,3 +1886,15 @@ def test_the_hour_that_has_begun_is_kept_in_the_replay_dump() -> None:
     assert d["hours"][0]["left"] == 0.25 and "left" not in d["hours"][1]
     assert [x["heat_kw"] for x in plan_from_dump(d).hours] == [x["heat_kw"] for x in make_plan(hours, model, [room], 20.5, 0, running=False).hours]
 
+
+
+def test_filled_gaps_in_two_periods_are_told_apart() -> None:
+    """0.100.6: to fyldte huller, ét før og ét efter en blokering, stod som »kører uden stop kl. 12–07« – hen over de timer,
+    hvor varmepumpen er slukket."""
+    from custom_components.varmemodel.planner import gap_text
+
+    lab = lambda ts: f"{'i morgen ' if ts >= 24 * 3600 else ''}kl. {ts // 3600 % 24:02d}"  # noqa: E731
+    hs = hours(32)
+    assert gap_text({12}, hs, lab) == "kl. 12–13" and gap_text({12, 13, 14}, hs, lab) == "kl. 12–15"
+    assert gap_text({12, 30}, hs, lab) == "kl. 12–13 og i morgen kl. 06–07"
+    assert gap_text({3, 4, 9, 12}, hs, lab) == "kl. 03–05, kl. 09–10 og kl. 12–13"
