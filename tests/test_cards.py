@@ -122,3 +122,55 @@ def test_the_card_shows_how_far_the_heat_reaches(tmp_path: Path) -> None:
     assert "Loft: ingen sikker forskel mellem blæserne endnu." in t
     # tal fra før 0.100.5 har ikke varmen pr. time: intet afsnit
     assert reach(tmp_path, rum_pr_blæser={"High": {"Loft": {"grader_pr_kwh_el": 0.8, "målinger": 9}}}) == ""
+
+
+def drawings(tmp_path: Path, kind: str = "Luft-vand", room: dict[str, Any] | None = None, devices: tuple[str, ...] = ("foeler", "foeler")) -> list[str]:
+    """Anlæg-kortet, bred og smal: et rum, hvis temperatur og fugt kommer fra hver sin entitet på de to enheder."""
+    ent = {"status": "hus", "plan_now": "kilde", "room": "rum"}
+    states = [{"entity_id": "sensor.status", "state": "ok", "attributes": {}},
+              {"entity_id": "sensor.plan_now", "state": "heat", "attributes": {"plan": [], "kind": "hydronic" if kind == "Luft-vand" else "air_air"}},
+              {"entity_id": "sensor.room", "state": "0.4", "attributes": {"temperaturføler": "sensor.temp", "i_plan": True, "gulv": 20.0, **(room or {})}},
+              {"entity_id": "sensor.temp", "state": "21.4", "attributes": {"device_class": "temperature"}},
+              {"entity_id": "sensor.fugt", "state": "63.4", "attributes": {"device_class": "humidity"}},
+              {"entity_id": "sensor.fugt_valgt", "state": "58", "attributes": {"device_class": "humidity"}}]
+    ents = [{"ei": f"sensor.{k}", "pl": "varmemodel", "di": d, "tk": k} for k, d in ent.items()]
+    ents += [{"ei": "sensor.temp", "pl": "x", "di": devices[0]}, {"ei": "sensor.fugt", "pl": "x", "di": devices[1]}, {"ei": "sensor.fugt_valgt", "pl": "x", "di": "andet"}]
+    dump = [states, {"entities": ents},
+            [{"id": "hus", "name": "Hus"}, {"id": "kilde", "name": "Kilde", "via_device_id": "hus", "model": kind},
+             {"id": "rum", "name": "Alrum", "via_device_id": "kilde", "model": "Rum"}, {"id": "foeler", "name": "Føler"}, {"id": "andet", "name": "Andet"}],
+            {"views": [{"title": "Varme", "cards": [{"type": "custom:varmemodel-anlaeg-card", "source": "Kilde"}]}]}]
+    (tmp_path / "dump.json").write_text(json.dumps([{"result": x} for x in dump]), encoding="utf-8")
+    res = subprocess.run([NODE, ROOT / "tools" / "render_check.js", tmp_path / "dump.json", "--html", tmp_path / "ud.json"],  # noqa: S603
+                         capture_output=True, text=True, timeout=60, check=False)
+    assert res.returncode == 0, res.stdout + res.stderr
+    return [x["html"] for x in json.loads((tmp_path / "ud.json").read_text(encoding="utf-8")) if x["type"].endswith("anlaeg-card")]
+
+
+@pytest.mark.parametrize("kind", ["Luft-vand", "Luft-luft"])
+def test_the_rooms_humidity_stands_by_the_temperature(tmp_path: Path, kind: str) -> None:
+    """0.100.7 (brugeren 31/12-2026: »Kan der komme RF på ved temperaturene«): fugten fra den samme føler som temperaturen
+    findes af sig selv; et tryk åbner dens historik."""
+    out = drawings(tmp_path, kind)
+    assert len(out) >= 2  # bred og smal
+    for html in out:
+        assert "Alrum" in html and re.search(r'data-e="sensor\.fugt"[^>]*>RF 63 %<', html), html[:200]
+
+
+def test_the_chosen_humidity_sensor_comes_first(tmp_path: Path) -> None:
+    for html in drawings(tmp_path, room={"fugtføler": "sensor.fugt_valgt"}):
+        assert re.search(r'data-e="sensor\.fugt_valgt"[^>]*>RF 58 %<', html) and "RF 63 %" not in html
+
+
+def test_no_humidity_without_a_sensor(tmp_path: Path) -> None:
+    for html in drawings(tmp_path, devices=("foeler", "andet")):
+        assert "Alrum" in html and "RF " not in html
+
+
+def test_the_tiles_never_overlap(tmp_path: Path) -> None:
+    """Felterne blev højere: rammerne om rummene må ikke ligge oven i hinanden, og ingen tekst må stå uden for sin ramme."""
+    for html in drawings(tmp_path):
+        boxes = [tuple(float(x) for x in m) for m in re.findall(r'<rect x="([\d.]+)" y="([\d.]+)" width="([\d.]+)" height="([\d.]+)" rx="8" class="room"', html)]
+        assert boxes and boxes[0][3] >= 74
+        x, y, w, ht = boxes[0]
+        inside = [float(m[1]) for m in re.findall(r'<text x="([\d.]+)" y="([\d.]+)"', html) if x <= float(m[0]) <= x + w and y <= float(m[1]) <= y + ht]
+        assert len(inside) >= 5 and max(inside) <= y + ht - 4

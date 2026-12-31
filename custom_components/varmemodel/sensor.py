@@ -810,6 +810,8 @@ class RoomSensor(RoomEntity, SensorEntity):
         e = r.get("extra") or {}
         return {
             "temperaturføler": self.source,
+            # rummets valgte fugtføler (0.100.7) – uden et valg finder kortet den, der sidder i samme enhed som temperaturen
+            "fugtføler": next((x.get("humidity") for x in self.coordinator.rooms_cfg if x["key"] == self.source), None),
             # gulvets entitet: hjælperen – eller Varmemodels eget tal for rummet (0.47.0), som kortet ændrer gulvet i
             "min_entitet": ((cfg := next((x for x in self.coordinator.rooms_cfg if x["key"] == self.source), {})).get("min_entity")
                             or self.coordinator._floor_eids.get(self.source)),

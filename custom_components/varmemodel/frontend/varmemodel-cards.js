@@ -15,7 +15,7 @@
  */
 (() => {
   'use strict';
-  const VERSION = '0.100.6';
+  const VERSION = '0.100.7';
 
   // ------------------------------------------------------------------ hjælpere
   const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : null; };
@@ -167,6 +167,15 @@
   // Almindelig måling (ingen model): tryk = historik
   const M = (h, e, d = 1, unit = '', cls = '') => `<span class="v ${cls}" data-e="${esc(e || '')}">${fmt(sv(h, e), d)}${unit ? ' ' + unit : ''}</span>`;
 
+  // Rummets luftfugtighed (0.100.7): sidder der en fugtføler i samme enhed som temperaturføleren, er det den. Er der flere,
+  // er det ikke til at vide hvilken – så skal den vælges på rummet
+  function rhOf(h, tE) {
+    const dev = tE && ((h.entities || {})[tE] || {}).device_id; if (!dev) return null;
+    const l = Object.values(h.entities).filter((e) => e.device_id === dev && ((h.states[e.entity_id] || {}).attributes || {}).device_class === 'humidity');
+    return l.length === 1 ? l[0].entity_id : null;
+  }
+  const rhTxt = (d) => `RF ${d.rh === null ? '–' : fmt(d.rh, 0)} %`;
+
   // Et rum: målt, forudsagt for 6 timer siden (ramt/over/under) og de næste timer
   function room(h, vm, r) {
     const a = at(h, r.model); const pa = at(h, vm.plan);
@@ -183,7 +192,8 @@
     const valve = a.telestat || null;
     const vs = valve === 'altid åben' ? 'on' : valve ? (st(h, valve) || {}).state : null;
     const passive = a.i_plan === false && !valve && r.src.kind === 'hydronic';
-    return { r, a, tE, t, est, fc, pl, f3: fc && fc.length > 2 ? fc[2] : null, f6: fc && fc.length > 5 ? fc[5] : null, low, lowT, chk, status, cls, valve, vs, passive };
+    const hE = a['fugtføler'] || rhOf(h, tE); const rh = hE ? sv(h, hE) : null;
+    return { r, a, tE, t, hE, rh, est, fc, pl, f3: fc && fc.length > 2 ? fc[2] : null, f6: fc && fc.length > 5 ? fc[5] : null, low, lowT, chk, status, cls, valve, vs, passive };
   }
   // Planens næste skift (on/off) inden for forudsigelsen og rummets temperatur i det øjeblik (0.94.0)
   function turns(d, max = 2) {
@@ -1358,7 +1368,8 @@
   svg.an [data-e]{cursor:pointer}
   svg.an .sen{fill:#14a89a}svg.an .tag{fill:#fff;font-size:14px;font-weight:700;text-anchor:middle}
   svg.an .rn{font-size:17px;font-weight:600}svg.an .rt{font-size:21px;font-weight:700}
-  svg.an .vt{fill:var(--secondary-text-color);font-size:13px}
+  svg.an .vt{fill:var(--secondary-text-color);font-size:13px}svg.an .rf{font-size:15px;font-weight:600}
+  svg.an .rt.st{font-size:27px}svg.an .rf.st{font-size:19px}svg.an .vt.st{font-size:14px}
   svg.an .gulv{fill:var(--primary-color);cursor:pointer;text-decoration:underline dotted}
   svg.an .act{cursor:pointer}svg.an .act rect{fill:var(--card-background-color);stroke:var(--primary-color);stroke-width:2}
   svg.an .act text{font-size:14px;font-weight:600}svg.an .act.on rect{fill:${OR};stroke:${OR}}svg.an .act.on text{fill:#fff}
@@ -1401,6 +1412,7 @@
   .bt{position:relative;border-radius:12px;padding:10px 12px;background:color-mix(in srgb,var(--c) 16%,var(--card-background-color));border:1px solid color-mix(in srgb,var(--c) 45%,transparent);border-left:5px solid var(--c);min-height:118px;display:flex;flex-direction:column;gap:4px;min-width:0}
   .bh{display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap}.bn{font-weight:600;cursor:pointer}
   .bv{font-size:30px;font-weight:700;line-height:1.1;cursor:pointer;color:var(--primary-text-color)}
+  .bvr{display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap}.brf{font-size:18px;font-weight:600;cursor:pointer;white-space:nowrap}
   .sp{width:100%;height:44px;display:block}.spm{fill:none;stroke-width:2.2}.spc{fill:none;stroke-width:2.2;stroke-dasharray:4 3;opacity:.85}
   .spf{stroke:var(--secondary-text-color);stroke-width:1;stroke-dasharray:2 3;opacity:.7}.spn{stroke:var(--divider-color);stroke-width:1}
   .bf{display:flex;justify-content:space-between;gap:6px;font-size:12px;color:var(--secondary-text-color);margin-top:auto;flex-wrap:wrap}
@@ -1781,18 +1793,22 @@
         if (bindsFlow) g += `<text x="${x + 30 + d.r.name.length * 9.5 + (flag ? 10 : 0)}" y="${y + (two ? 20 : 24)}" fill="${OR}" font-size="14"><title>Bestemmer fremløbet (tættest på gulvet)</title>◆</text>`;
         if (sub1) g += TX(x + 22, y + 37, sub1 + arrow, 'vt');
         g += TX(x + 22, y + (two ? 51 : 41), sub2, 'vt', col ? ` style="fill:${col}"` : '');
-        g += TX(x + 215, y + ht / 2 + 8, tTxt(d), 'rt c', ` data-e="${esc(d.tE)}"${d.est ? ` style="fill:${YE}"` : col ? ` style="fill:${col}"` : ''}`);
-        g += G(x + 215, y + ht - 5, 'vt c');
-        fc.forEach((s, i) => { g += TX(x + w - 12, y + ht / 2 - 4 + i * 17, s, 'vt r', nameEx); });
+        // (0.100.7) til højre: temperatur og fugt på samme linje og planens næste skift under dem; gulvet står i venstre side
+        g += TX(x + 196, y + 31, tTxt(d), 'rt', ` data-e="${esc(d.tE)}"${d.est ? ` style="fill:${YE}"` : col ? ` style="fill:${col}"` : ''}`);
+        if (d.hE) g += TX(x + w - 12, y + 30, rhTxt(d), 'rf r', ` data-e="${esc(d.hE)}"`);
+        g += G(x + 22, y + (two ? 68 : 59), 'vt');
+        fc.forEach((s, i) => { g += TX(x + w - 12, y + 51 + i * 17, s, 'vt r', nameEx); });
       } else {
         g += TX(x + 16, y + 26, d.r.name, 'rn', nameEx);
         if (flag) g += TX(x + 24 + d.r.name.length * 9.5, y + 26, '!', 'flg', nameEx);
+        // (0.100.7) højere felt: temperatur og fugt stort på samme linje, så gulvet og planens næste skift, og nederst forudsigelsen
         if (sub1) g += TX(x + w - 12, y + 26, sub1.replace('telestat ', ''), 'vt r');
-        g += TX(x + 16, y + 58, tTxt(d), 'rt', ` data-e="${esc(d.tE)}"${d.est ? ` style="fill:${YE}"` : col ? ` style="fill:${col}"` : ''}`);
-        if (tn.length) tn.forEach((z, i) => { g += TX(x + w - 12, y + 57 + i * 14, `${z.on ? 'on' : 'off'} ${hh(new Date(z.t).getHours())}: ${fmt(z.v)}°`, 'vt r', nameEx + ' style="font-size:12px"'); });
-        else if (fc.length) g += TX(x + w - 12, y + 56, `${fmt(d.f3)} → ${fmt(d.f6)}`, 'vt r', nameEx);
-        g += G(x + w - 12, y + 42, 'vt r');
-        g += TX(x + 16, y + (tn.length > 1 ? 84 : 80), sub2, 'vt', col ? ` style="fill:${col}"` : '');
+        g += TX(x + 16, y + 61, tTxt(d), 'rt st', ` data-e="${esc(d.tE)}"${d.est ? ` style="fill:${YE}"` : col ? ` style="fill:${col}"` : ''}`);
+        if (d.hE) g += TX(x + w - 12, y + 60, rhTxt(d), 'rf st r', ` data-e="${esc(d.hE)}"`);
+        if (tn.length) tn.forEach((z, i) => { g += TX(x + w - 12, y + 85 + i * 17, `${z.on ? 'on' : 'off'} ${hh(new Date(z.t).getHours())}: ${fmt(z.v)}°`, 'vt st r', nameEx); });
+        else if (fc.length) g += TX(x + w - 12, y + 85, `${fmt(d.f3)} → ${fmt(d.f6)}`, 'vt st r', nameEx);
+        g += G(x + 16, y + 85, 'vt st');
+        g += TX(x + 16, y + ht - 11, sub2, 'vt st', col ? ` style="fill:${col}"` : '');
       }
       return g;
     }
@@ -1898,7 +1914,7 @@
           const ds = s.rooms.map((r) => room(h, vm, r)); const chk = ds.filter((d) => d.chk); const hit = chk.filter((d) => d.status === 'ramt').length;
           g += TX(rx, y, `${s.name}${chk.length ? ` · forudsigelse ramt ${hit}/${chk.length}` : ''}`, 'hdr'); y += 14;
           const rows = [];
-          for (const d of ds) { const ht = d.passive ? 44 : 58; g += this.roomRow(h, vm, d, rx, y, 400, ht, false); rows.push(y + ht / 2); y += ht + 8; }
+          for (const d of ds) { const ht = 76; g += this.roomRow(h, vm, d, rx, y, 400, ht, false); rows.push(y + ht / 2); y += ht + 8; }
           y += 26; return rows;
         };
         for (const s of air) {
@@ -1914,11 +1930,11 @@
         g += this.legend(20, y + 10, 3, air.length) + TX(20, y + 80, 'Tryk på en værdi for detaljer og historik', 'm');
         return { w: 760, h: y + 100, g };
       }
-      if (main) for (const rw of block(main, 58)) if (rw.d.valve && rw.d.valve !== 'altid åben') g += PATH(`M1100 ${rw.y} H1148`, rw.d.vs === 'on' ? 'hot' : 'idle');
+      if (main) for (const rw of block(main, 76)) if (rw.d.valve && rw.d.valve !== 'altid åben') g += PATH(`M1100 ${rw.y} H1148`, rw.d.vs === 'on' ? 'hot' : 'idle');
       for (const s of air) {
         y = Math.max(y, 600);
         const by = y - 6; const sc = this.sc(s.name);
-        const rows = block(s, 48);
+        const rows = block(s, 76);
         g += BOX(900, by, 200, 170, s.name, sc.model || 'luft-luft');
         const cl = sc.climate ? st(h, sc.climate) : null;
         const ctx = !cl ? '–' : cl.state === 'off' ? 'off' : `${cl.state === 'heat' ? 'on' : cl.state}${cl.attributes.temperature != null ? ' · mål ' + fmt(num(cl.attributes.temperature)) : ''}`;
@@ -2032,7 +2048,8 @@
         const ci = X.indexOf(b[0]) + 1, ce = X.indexOf(b[2]) + 1, ri = Y.indexOf(b[1]) + 1, re = Y.indexOf(b[3]) + 1;
         return `<div class="bt" style="grid-column:${ci}/${ce};grid-row:${ri}/${re};--c:${col}">`
           + `<div class="bh"><span class="bn" data-e="${esc(d.r.model)}">${esc(rr.label || rr.name)}${flag}${dia ? ' ' + dia : ''}</span>${chip}</div>`
-          + `<div class="bv" data-e="${esc(d.tE || d.r.model)}">${t === null ? '–' : `${k === 0 && d.est ? '≈' : ''}${fmt(t)}°`}${k ? `<span class="mut sm"> om ${k} t</span>` : ''}</div>`
+          + `<div class="bvr"><div class="bv" data-e="${esc(d.tE || d.r.model)}">${t === null ? '–' : `${k === 0 && d.est ? '≈' : ''}${fmt(t)}°`}${k ? `<span class="mut sm"> om ${k} t</span>` : ''}</div>`
+          + `${d.hE && !k ? `<span class="brf" data-e="${esc(d.hE)}">${rhTxt(d)}</span>` : ''}</div>`
           + `<div class="sm"${scol ? ` style="color:${scol}"` : ''}>${esc(chk)}${tr ? ` <span class="mut">· ${tr}</span>` : ''}</div>`
           + spark
           + `<div class="bf">${gTxt}`
@@ -2462,8 +2479,10 @@
         const ds = s.rooms.map((r) => room(h, vm, r)); const chk = ds.filter((d) => d.chk); const hit = chk.filter((d) => d.status === 'ramt').length;
         g += TX(18, y, `${s.name}${chk.length ? ` · ramt ${hit}/${chk.length}` : ''}`, 'hdr'); y += 14;
         let i = 0;
-        for (const d of ds) { g += this.roomRow(h, vm, d, 10 + (i % 2) * 255, y + Math.floor(i / 2) * 98, 245, 90, true); i++; }
-        y += Math.ceil(ds.length / 2) * 98 + 30;
+        // to skift i planen fylder en linje mere: så er alle felter lige høje
+        const ht = ds.some((d) => turns(d).length > 1) ? 134 : 118;
+        for (const d of ds) { g += this.roomRow(h, vm, d, 10 + (i % 2) * 255, y + Math.floor(i / 2) * (ht + 8), 245, ht, true); i++; }
+        y += Math.ceil(ds.length / 2) * (ht + 8) + 30;
       };
       if (main) block(main);
       for (const s of air) {
